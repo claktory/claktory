@@ -1071,7 +1071,7 @@ impl Factory {
         };
         let outcome = match (&step, elsewhere.or(refused_click)) {
             (_, Some(refused)) => Err(refused),
-            (Step::Read { limit }, None) => page.read(*limit).await.map(Some),
+            (Step::Read { limit }, None) => page.read_hiding(*limit, &self.redaction_for(agent).current()).await.map(Some),
             (Step::Scroll { direction, pages }, None) => match lease(until) {
                 Ok(_held) => page.scroll(&mut hand, *direction, *pages).await.map(Some),
                 Err(refused) => Err(refused),
@@ -1110,10 +1110,6 @@ impl Factory {
                 Err(refused) => Err(refused),
             },
         };
-        let mut outcome = outcome;
-        if let Ok(Some(Answer::Page(read))) = &mut outcome {
-            read.hide_cut_values(&self.redaction_for(agent).current());
-        }
         // What a read showed that's new takes a person's time to read
         // before the next change.
         if let Ok(Some(Answer::Page(read))) = &outcome {

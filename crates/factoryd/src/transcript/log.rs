@@ -244,10 +244,7 @@ impl<M: Serialize> WholeSegment<'_, M> {
 /// it (so a name linked to the old file keeps the old), then removes the
 /// segment's file of the other form, if there's one.
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut partial = path.as_os_str().to_owned();
-    partial.push(".tmp");
-    std::fs::write(&partial, bytes)?;
-    std::fs::rename(&partial, path)?;
+    crate::factory::replace_file(path, bytes, None)?;
     if let Some((number, lines)) = path.file_name().and_then(number)
         && let Some(dir) = path.parent()
     {
@@ -261,7 +258,34 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Appends `bytes`, whole lines, to the JSON Lines segment at `path`.
+/// Only to a file of its own in the conversation's folder, never through a
+/// link or another name left at its name.
 pub(crate) fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+    let folder = factory_agent::own_files::OwnFolder::new(path.parent().unwrap_or(path));
+    let mut file = folder.open(path, factory_agent::own_files::How::Append)?;
     file.write_all(bytes)
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    /// A line Claktory adds to a conversation never goes through a link,
+    /// or another name of the person's file, left at its segment's name.
+    #[test]
+    fn a_line_is_never_added_through_a_link_left_at_a_segments_name() {
+        let base = std::env::temp_dir().join(format!("transcript-append-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("agents/ana");
+        std::fs::create_dir_all(&dir).expect("its folder");
+        let person = base.join("zshrc");
+        std::fs::write(&person, "the person's\n").expect("a file of the person's");
+        let segment = dir.join("segment-0001.jsonl");
+        std::os::unix::fs::symlink(&person, &segment).expect("a link");
+        assert!(super::append(&segment, b"{\"line\":1}\n").is_err());
+        std::fs::remove_file(&segment).expect("the link");
+        std::fs::hard_link(&person, &segment).expect("another name");
+        assert!(super::append(&segment, b"{\"line\":1}\n").is_err());
+        assert_eq!(std::fs::read_to_string(&person).expect("the person's file"), "the person's\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -67,6 +67,7 @@ import 'needs_you_history.dart'
         NeedsYouTabs,
         historyByAgent,
         historyEnded,
+        historyTitle,
         historyPage,
         historyWhere,
         historyWho;
@@ -557,13 +558,24 @@ class FocusSession extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// The card on the stage has a conversation behind it for Context to
+  /// show; Claktory's own alerts, a device waiting to be allowed and the
+  /// rest have none, so they take no Conversation toggle and the stage
+  /// keeps the whole width, the setting left for the next card with one.
+  bool get hasConversation {
+    final item = current;
+    return item != null && focusWatchOf(item) != null;
+  }
+
   /// Whether the conversation shows now, beside the stage or over it.
   bool get conversationOpen =>
-      _conversationBeside ? conversationShown : _contextOpen;
+      hasConversation &&
+      (_conversationBeside ? conversationShown : _contextOpen);
 
   /// The Conversation toggle and ⇧⌘C: beside the stage, the setting for
   /// this kind of request; over it, for now.
   void toggleConversationOpen() {
+    if (!hasConversation) return;
     if (_conversationBeside) {
       toggleConversation();
     } else {
@@ -1138,13 +1150,17 @@ class FocusSession extends ChangeNotifier {
     _handoff = null;
   }
 
-  /// The answer to [key] didn't go (refused, or the connection dropped):
-  /// the card stays, with the card's own error, and nothing moves on.
+  /// The answer to [key] didn't go (refused, the connection dropped, or
+  /// a Can't do this that asks what's in the way first): the card stays,
+  /// with the card's own error, nothing moves on, and what the press
+  /// meant to do with the card is forgotten.
   void notSent(String key) {
     _acted.remove(key);
     _saidNo.remove(key);
     _resolvedHere.remove(key);
     _replies.remove(key);
+    _couldnt.remove(key);
+    _stepping.remove(key);
     if (_outcomes[key]?.state == FocusOutcomeState.sending) {
       _outcomes.remove(key);
       notifyListeners();
@@ -1336,6 +1352,9 @@ class FocusSession extends ChangeNotifier {
     // rises to the top of its kind as one that came in, marked until it's
     // opened; the one showing stays put.
     for (final key in keys.difference(_waiting)) {
+      // Waiting again (its step rewritten by its agent, say): what a Can't
+      // do this from here said of it is over.
+      _couldnt.remove(key);
       // At its next step: no longer on its way.
       if (_stepping.remove(key) &&
           _outcomes[key]?.state == FocusOutcomeState.sending) {
@@ -1599,6 +1618,7 @@ bool focusRepliedTo(Entry? entry) {
   if (entry.hasAppGrant()) return entry.appGrant.replied;
   if (entry.hasAppAccess()) return entry.appAccess.replied;
   if (entry.hasComputerRequest()) return entry.computerRequest.replied;
+  if (entry.hasOrgCreateRequest()) return entry.orgCreateRequest.replied;
   if (entry.hasUpdateRequest()) return entry.updateRequest.replied;
   if (entry.hasProviderRequest()) return entry.providerRequest.replied;
   return false;
@@ -1853,7 +1873,10 @@ class _NeedsYouFocusState extends State<NeedsYouFocus> {
                         ),
                         // Folded: over the stage's right side, as the
                         // chip's panel floats.
-                        if (!wide && session.contextOpen && !_pending)
+                        if (!wide &&
+                            session.contextOpen &&
+                            session.hasConversation &&
+                            !_pending)
                           Positioned(
                             top: titleBarHeight + Space.s,
                             right: Space.s,
@@ -1878,7 +1901,10 @@ class _NeedsYouFocusState extends State<NeedsYouFocus> {
                       ],
                     ),
                   ),
-                  if (wide && session.conversationShown && !_pending)
+                  if (wide &&
+                      session.conversationShown &&
+                      session.hasConversation &&
+                      !_pending)
                     Container(
                       width: contextWidth,
                       decoration: BoxDecoration(
@@ -1886,7 +1912,13 @@ class _NeedsYouFocusState extends State<NeedsYouFocus> {
                           left: BorderSide(color: palette.hairline),
                         ),
                       ),
-                      child: FocusContext(session: session),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          FocusContextHeader(session: session),
+                          Expanded(child: FocusContext(session: session)),
+                        ],
+                      ),
                     ),
                 ],
               ),
@@ -2040,9 +2072,9 @@ class FocusQueue extends StatelessWidget {
           // Under the queue, folded: items that wait on the person with no
           // request, which focus mode has no card for.
           if (!session.history)
-            const Padding(
-              padding: EdgeInsets.fromLTRB(Space.s, 0, Space.s, Space.s),
-              child: UnaskedFold(compact: true),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(Space.s, 0, Space.s, Space.s),
+              child: UnaskedFold(compact: true, open: session.items.isEmpty),
             ),
         ],
       ),
@@ -2533,7 +2565,7 @@ class _HistoryQueueRow extends StatelessWidget {
         .firstOrNull;
     final who = historyWho(workspace, record);
     final ended = historyEnded(workspace, record);
-    final title = record.title;
+    final title = historyTitle(workspace, record);
     final decided = record.decidedMs.toInt();
     return Semantics(
       button: true,
@@ -2794,6 +2826,14 @@ class _QueueRow extends StatelessWidget {
                 child: Center(
                   child: agent != null
                       ? AgentCharacter(agent: agent, size: 24)
+                      // Claktory's own: its cog, as its alert card has it.
+                      : item.kind == NeedsYouKind.alert ||
+                            item.kind == NeedsYouKind.alertGroup
+                      ? CogGlyph(
+                          color: waiting
+                              ? palette.textMuted
+                              : palette.textFaint,
+                        )
                       : ExtensionGlyph(
                           icon: _glyph(item),
                           name: '',
@@ -2934,6 +2974,8 @@ class _QueueRow extends StatelessWidget {
     NeedsYouKind.lidStuck => 'laptop-minimal',
     NeedsYouKind.protectedPlace => 'folder-lock',
     NeedsYouKind.join => 'server',
+    NeedsYouKind.accountPage => 'shield-alert',
+    NeedsYouKind.orgRequest => 'users',
     NeedsYouKind.chat => 'message-circle',
     NeedsYouKind.signIn => 'user',
     _ => 'arrow-left-right',
@@ -3569,6 +3611,7 @@ class _StageHeader extends StatelessWidget {
                         leaveFocusModeForConversation(context, item!);
 
                     final open = session.conversationOpen;
+                    final toggle = showContextButton && session.hasConversation;
                     final whose = agent == null
                         ? 'conversation'
                         : "${agent.name}'s conversation";
@@ -3576,7 +3619,7 @@ class _StageHeader extends StatelessWidget {
                         '${open ? 'Hide' : 'Show'} $whose · ⇧⌘C';
                     final labels = [
                       if (go) focusOpenLabel(item),
-                      if (showContextButton) 'Conversation',
+                      if (toggle) 'Conversation',
                     ];
                     // ˄ ˅ always; "2 of 5" only while it fits too.
                     final (at, of) = session.position;
@@ -3680,7 +3723,7 @@ class _StageHeader extends StatelessWidget {
                                     color: color,
                                   ),
                                 ),
-                        if (showContextButton)
+                        if (toggle)
                           focusTip(
                             conversationTip,
                             words
@@ -3840,7 +3883,9 @@ class _HistoryStageState extends State<_HistoryStage> {
   NeedsYouRecord get _record => widget.record;
 
   /// The card it was, as its conversation has it: an agent's or a chat's.
-  NeedsYouItem? get _item => _record.seq <= 0
+  /// None for one closed with nobody's decision (its conversation
+  /// cleared): its card would read as declined.
+  NeedsYouItem? get _item => _record.seq <= 0 || _record.closedReason.isNotEmpty
       ? null
       : _record.chatId.isNotEmpty
       ? NeedsYouItem.chat(_record.chatId, _record.seq.toInt())
@@ -3863,6 +3908,7 @@ class _HistoryStageState extends State<_HistoryStage> {
     NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_APP_GRANT,
     NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_APP_ACCESS,
     NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_COMPUTER_REQUEST,
+    NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_ORG_CREATE_REQUEST,
     NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_UPDATE_REQUEST,
     NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_PROVIDER_REQUEST,
     NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_COMMAND,
@@ -3996,6 +4042,15 @@ class _HistoryStageState extends State<_HistoryStage> {
                         key: const ValueKey('focus-history-ended'),
                         style: type.label.copyWith(color: palette.textMuted),
                       ),
+                      // Why it closed with nobody's decision, in
+                      // Claktory's words.
+                      if (record.closedReason.isNotEmpty) ...[
+                        const SizedBox(height: Space.xs),
+                        Text(
+                          record.closedReason,
+                          style: type.body.copyWith(color: palette.textMuted),
+                        ),
+                      ],
                       const SizedBox(height: Space.l),
                     ],
                     if (item != null && card != null)
@@ -4962,7 +5017,10 @@ class _StageCard extends StatelessWidget {
                           Align(
                             alignment: AlignmentDirectional.centerEnd,
                             child: Button(
-                              label: needsYouActionLabel(item),
+                              label: needsYouActionLabel(
+                                item,
+                                session.backend.workspace.workspace,
+                              ),
                               primary: true,
                               onPressed: () => actOnNeedsYouItem(context, item),
                             ),
@@ -5790,6 +5848,68 @@ class _NothingLeft extends StatelessWidget {
 /// isn't an answer to the card. It's watched without selecting it
 /// (WatchTranscript, §9.8), so moving through the queue changes nothing
 /// on the person's other devices. A system item says what waits on it.
+/// The header of [FocusContext] beside the stage: as tall as the stage's,
+/// its divider running on from the stage's, with the conversation's glyph
+/// and "Conversation" (no Close: the stage's Conversation toggle hides it).
+/// Where the window draws its caption buttons, it keeps clear of them, the
+/// rest of it dragging the window as the stage's header does.
+class FocusContextHeader extends StatelessWidget {
+  const FocusContextHeader({super.key, required this.session});
+
+  final FocusSession session;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final item = session.current;
+    final agent = item?.kind == NeedsYouKind.entry
+        ? session.backend.workspace.workspace.agents
+              .where((agent) => agent.id == item!.agentId)
+              .firstOrNull
+        : null;
+    return WindowDrag(
+      child: Container(
+        constraints: const BoxConstraints(minHeight: titleBarHeight + Space.l),
+        padding: const EdgeInsets.fromLTRB(Space.xl, Space.s, Space.m, Space.s),
+        decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(color: palette.hairline)),
+        ),
+        child: CaptionGap(
+          child: Row(
+            children: [
+              SizedBox(
+                width: 14,
+                child: Center(
+                  child: agent != null
+                      ? AgentCharacter(agent: agent, size: 14)
+                      : ExtensionGlyph(
+                          icon: 'message-square-text',
+                          name: '',
+                          color: palette.textMuted,
+                          size: 14,
+                        ),
+                ),
+              ),
+              const SizedBox(width: Space.s),
+              Expanded(
+                child: Semantics(
+                  header: true,
+                  child: Text(
+                    'Conversation',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyles.label.copyWith(color: palette.text),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class FocusContext extends StatefulWidget {
   const FocusContext({super.key, required this.session});
 
@@ -6161,7 +6281,9 @@ List<FocusCommand> focusCommands(
           ? 'Hide Conversation'
           : 'Show Conversation',
       activator: focusConversationKey,
-      run: typing ? null : session.toggleConversationOpen,
+      run: typing || !session.hasConversation
+          ? null
+          : session.toggleConversationOpen,
     ),
     FocusCommand(
       id: 'focus.list',

@@ -1,11 +1,14 @@
 pub mod bash;
+pub mod slots;
 pub mod confine;
 pub mod task_logs;
 pub mod checks;
 pub mod asking;
 pub mod diff;
+pub mod fileio;
 pub mod fs;
 pub mod images;
+pub mod own_links;
 pub mod protected;
 pub mod nested_sandbox;
 
@@ -71,6 +74,11 @@ pub struct Tool {
     /// Absolute directories no file tool may address at all, inside `cwd`
     /// or not, by any path or link (see `denied`).
     denied: Vec<Denied>,
+    /// Asked before each file tool's call, with its path (see `guarded`).
+    guard: Option<FileGuard>,
+    /// Whether and how each file tool's call is contained (see
+    /// `contained_files`).
+    contain: Option<crate::sandbox::Contain>,
     handler: Option<Handler>,
     background: Option<bash::Background>,
     /// Runs it on another computer instead (`elsewhere`).
@@ -117,11 +125,16 @@ pub fn elsewhere_files(tools: &mut [Tool], elsewhere: Arc<dyn Elsewhere>) {
     }
 }
 
-/// The tool `placed` is, made on this computer to run a call sent here.
-pub fn there(placed: Placed, background: Option<bash::Background>) -> Option<Tool> {
+/// The tool `placed` is, made on this computer to run a call sent here;
+/// a file tool contained as `contain` says (`contained_files`), and bash
+/// as its `background` says.
+pub fn there(placed: Placed, background: Option<bash::Background>, contain: Option<crate::sandbox::Contain>) -> Option<Tool> {
     let mut tool = coding_tools(&placed.cwd, &placed.extra_dirs, background).into_iter().find(|tool| tool.kind == placed.kind)?;
     tool.read_only = placed.read_only;
     tool.denied = placed.denied;
+    if let Some(contain) = &contain {
+        contained_files(std::slice::from_mut(&mut tool), contain);
+    }
     Some(tool)
 }
 
@@ -152,6 +165,8 @@ impl Tool {
             extra_dirs: Vec::new(),
             read_only: Vec::new(),
             denied: Vec::new(),
+            guard: None,
+            contain: None,
             handler: None,
             background: None,
             elsewhere: None,
@@ -181,6 +196,8 @@ impl Tool {
             extra_dirs: Vec::new(),
             read_only: Vec::new(),
             denied: Vec::new(),
+            guard: None,
+            contain: None,
             handler: Some(handler),
             background: None,
             elsewhere: None,
@@ -224,9 +241,30 @@ impl Tool {
             };
             return elsewhere.run(Call { tool, args, cancel, detach, update, secrets }).await;
         }
-        let mut cwd = &self.cwd;
         let file = matches!(self.kind, ToolKind::ReadFile | ToolKind::ReadImage | ToolKind::WriteFile | ToolKind::EditFile);
-        if file && !self.denied.is_empty() {
+        let (cwd, contained) = if file { self.checked_file(args).await? } else { (self.cwd.as_path(), None) };
+        let io = contained.as_ref().map_or(fileio::Io::Here, fileio::Io::Contained);
+        let redactor = || secrets.map(|secrets| secrets.redaction.current()).unwrap_or_default();
+        match self.kind {
+            ToolKind::ReadFile => fs::read_file(cwd, args, cancel, io, &redactor()).await,
+            ToolKind::ReadImage => images::read_image(cwd, args, cancel, io).await,
+            ToolKind::WriteFile => fs::write_file(cwd, args, cancel, io).await,
+            ToolKind::EditFile => fs::edit_file(cwd, args, cancel, io, &redactor()).await,
+            ToolKind::Bash => {
+                let folders: Vec<&Path> =
+                    std::iter::once(&self.cwd).chain(&self.extra_dirs).chain(&self.read_only).map(PathBuf::as_path).collect();
+                bash::run(&self.cwd, &folders, args, cancel, detach, update, self.background.as_ref(), secrets).await
+            }
+            ToolKind::Custom => match &self.handler {
+                Some(handler) => handler(args.clone()).await,
+                None => Err(Error::Other(format!("{} has no handler", self.spec.name))),
+            },
+        }
+    }
+
+    async fn checked_file(&self, args: &Value) -> Result<(&Path, Option<crate::sandbox::Contained>), Error> {
+        let mut cwd = &self.cwd;
+        if !self.denied.is_empty() {
             let address: FilePath = serde_json::from_value(args.clone())?;
             if let Some(denied) = is_denied(&fs::resolve(&self.cwd, &address.path), &self.denied).await {
                 let failure = match &denied.why {
@@ -236,7 +274,16 @@ impl Tool {
                 return Err(AgentError::new(failure).into());
             }
         }
-        if file && !(self.extra_dirs.is_empty() && self.read_only.is_empty()) {
+        if let Some(guard) = &self.guard {
+            let address: FilePath = serde_json::from_value(args.clone())?;
+            let target = fs::resolve(&self.cwd, &address.path);
+            let real = real_path(&target).await;
+            let writes = matches!(self.kind, ToolKind::WriteFile | ToolKind::EditFile);
+            if let Err(why) = guard(&target, &real, writes) {
+                return Err(Error::Other(why));
+            }
+        }
+        if !(self.extra_dirs.is_empty() && self.read_only.is_empty()) {
             let address: FilePath = serde_json::from_value(args.clone())?;
             let target = fs::resolve(&self.cwd, &address.path);
             // The most specific directory the path is in decides whether it may change.
@@ -256,22 +303,21 @@ impl Tool {
                 }
             }
         }
-        let redactor = || secrets.map(|secrets| secrets.redaction.current()).unwrap_or_default();
-        match self.kind {
-            ToolKind::ReadFile => fs::read_file(cwd, args, cancel, &redactor()).await,
-            ToolKind::ReadImage => images::read_image(cwd, args, cancel).await,
-            ToolKind::WriteFile => fs::write_file(cwd, args, cancel).await,
-            ToolKind::EditFile => fs::edit_file(cwd, args, cancel, &redactor()).await,
-            ToolKind::Bash => {
-                let folders: Vec<&Path> =
-                    std::iter::once(&self.cwd).chain(&self.extra_dirs).chain(&self.read_only).map(PathBuf::as_path).collect();
-                bash::run(&self.cwd, &folders, args, cancel, detach, update, self.background.as_ref(), secrets).await
-            }
-            ToolKind::Custom => match &self.handler {
-                Some(handler) => handler(args.clone()).await,
-                None => Err(Error::Other(format!("{} has no handler", self.spec.name))),
-            },
+        let contained = crate::sandbox::decide(self.contain.as_ref()).map_err(Error::Other)?;
+        Ok((cwd, contained))
+    }
+
+    pub async fn open_for_worker_read(
+        &self,
+        args: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<(PathBuf, zeroize::Zeroizing<Vec<u8>>), Error> {
+        if self.kind != ToolKind::ReadFile || self.elsewhere.is_some() {
+            return Err(Error::Other("Only the worker’s file reader can return opened text.".to_owned()));
         }
+        let (cwd, contained) = self.checked_file(args).await?;
+        let io = contained.as_ref().map_or(fileio::Io::Here, fileio::Io::Contained);
+        fs::open_for_worker_read(cwd, args, cancel, io).await
     }
 }
 
@@ -335,6 +381,15 @@ pub fn coding_tools(cwd: &Path, extra_dirs: &[PathBuf], background: Option<bash:
     tools
 }
 
+/// Makes the file tools do their reading and writing as `contain` says at
+/// each call: inside the agent's sandbox while its commands are
+/// contained (`fileio`).
+pub fn contained_files(tools: &mut [Tool], contain: &crate::sandbox::Contain) {
+    for tool in tools.iter_mut().filter(|tool| matches!(tool.kind, ToolKind::ReadFile | ToolKind::ReadImage | ToolKind::WriteFile | ToolKind::EditFile)) {
+        tool.contain = Some(contain.clone());
+    }
+}
+
 /// Gives bash its `secrets` parameter, for an agent that can be given
 /// secrets: it names secrets granted to the agent, whose variables are set
 /// in that command's environment only (see `Tool::execute_with`). Without
@@ -359,6 +414,26 @@ pub fn secrets(tools: &mut [Tool]) {
                 tool.spec.description = format!("{} {hint}", tool.spec.description).into();
             }
         }
+    }
+}
+
+/// Gives bash its `heavy` parameter, for an agent whose commands run on a
+/// computer with build slots (`Background::slots`): a background build or
+/// test suite waits for one. Without it, bash's schema is as it always was.
+pub fn heavy(tools: &mut [Tool]) {
+    for tool in tools.iter_mut().filter(|tool| tool.kind == ToolKind::Bash) {
+        if let Some(properties) = tool.spec.parameters.get_mut("properties").and_then(Value::as_object_mut) {
+            properties.insert("heavy".into(), json!({"anyOf": [{"type": "boolean"}, {"type": "string", "enum": ["release"]}, {"type": "null"}]}));
+        }
+        let description = tool.spec.description.to_string();
+        if description.contains(HEAVY_HINT) {
+            continue;
+        }
+        tool.spec.description = match description.split_once(HEAVY_BEFORE) {
+            Some((before, after)) => format!("{before}{HEAVY_HINT} {HEAVY_BEFORE}{after}"),
+            None => format!("{description} {HEAVY_HINT}"),
+        }
+        .into();
     }
 }
 
@@ -415,6 +490,10 @@ fn on_path(program: &str, path: &str) -> bool {
 
 /// What bash's description says of save_as.
 const SAVE_AS_HINT: &str = "save_as saves the command's whole output (stdout, at most 64 KiB) as a new secret granted to you alone, never shown to you: for a key a command makes with a secret you hold, such as a narrower key for the job. It runs in the foreground only.";
+const HEAVY_HINT: &str = "For a build or a test suite, add heavy: true as well: it waits for one of the computer's build slots (first come, first served; tasks_list shows its place), so only a few run at once, and its time limit counts the wait; heavy: \"release\" is only for a release's build, which goes first.";
+/// Where `HEAVY_HINT` goes in bash's description: after what it says of
+/// run_in_background.
+const HEAVY_BEFORE: &str = "Never wait with sleep:";
 const SECRETS_HINT: &str = "secrets names secrets granted to you: their variables are set for that command only, and their values are hidden in all output; never print or save a value yourself.";
 
 /// Lets read_file also read the absolute directories `dirs`, and keeps write_file and edit_file
@@ -446,6 +525,38 @@ impl From<PathBuf> for Denied {
 pub fn denied(tools: &mut [Tool], dirs: &[Denied]) {
     for tool in tools {
         tool.denied = dirs.to_vec();
+    }
+}
+
+/// Decides, at each call of a file tool, whether it may touch a path:
+/// `(as written, made absolute; its real place, through links and its
+/// nearest existing parent; whether it writes)`. Err: why not, for the
+/// agent. The embedder's own rules (Claktory's keys and settings).
+pub type FileGuard = Arc<dyn Fn(&Path, &Path, bool) -> Result<(), String> + Send + Sync>;
+
+/// Has every file tool ask `guard` before each call.
+pub fn guarded(tools: &mut [Tool], guard: &FileGuard) {
+    for tool in tools {
+        tool.guard = Some(guard.clone());
+    }
+}
+
+/// Where `target` really is: its canonical path, or its nearest existing
+/// parent's with the rest added.
+async fn real_path(target: &Path) -> PathBuf {
+    let mut existing = target.to_path_buf();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = tokio::fs::canonicalize(&existing).await {
+            return rest.iter().rev().fold(real, |path: PathBuf, name| path.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent.to_path_buf();
+            }
+            _ => return target.to_path_buf(),
+        }
     }
 }
 

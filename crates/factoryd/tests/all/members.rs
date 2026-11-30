@@ -208,7 +208,7 @@ async fn a_person_who_loses_their_grant_is_closed_and_a_pass_that_runs_out_ends_
 }
 
 /// Sends `body` on `socket` as request `id`: the answer to it.
-async fn ask(socket: &mut Socket, id: u64, body: client_message::Body) -> Option<Body> {
+pub(crate) async fn ask(socket: &mut Socket, id: u64, body: client_message::Body) -> Option<Body> {
     use futures_util::SinkExt;
     use prost::Message as _;
     let message = ClientMessage { id, body: Some(body) };
@@ -399,4 +399,47 @@ async fn a_members_held_answer_goes_only_while_its_device_and_grant_still_do() {
         expected.sort_by_key(|outcome| *outcome as i32);
         assert_eq!(seen, expected, "{name}: {rows:?}");
     }
+}
+
+/// While its agents' commands aren't contained, a Claktory is out of its
+/// organization: a device let in by another person's grant is closed and
+/// turned away, told why, until they're contained again; its own person's
+/// device stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_visitor_is_held_out_while_the_claktorys_commands_arent_contained_and_its_owner_stays() {
+    let claktory = claktory().await;
+    let org = feed::found_for_tests(&claktory.factory).expect("founded");
+    let (ana, bo) = (new_device().await, new_device().await);
+    let listed = people(
+        json!([
+            {"email": "ana@urcompany.com", "sub": "g-ana", "devices": [{"key": key_of(&ana).hex()}]},
+            {"email": "bo@urcompany.com", "sub": "g-bo", "devices": [{"key": key_of(&bo).hex()}]}
+        ]),
+        &[],
+    );
+    feed::publish(&claktory.factory, "people", Scope::Everyone, listed).expect("people");
+    let place = format!("claktory:{}", claktory.here.hex());
+    let grants = json!({"grants": [
+        {"who": person("cto@urcompany.com", org), "bundle": "admin", "place": place},
+        {"who": person("ana@urcompany.com", org), "bundle": "owner", "place": place},
+        {"who": person("bo@urcompany.com", org), "bundle": "visitor", "place": place},
+    ]});
+    feed::publish(&claktory.factory, "grants", Scope::Place(Place::Claktory(claktory.here)), grants).expect("grants");
+    let pass = |device: &Endpoint, email: &str, sub: &str| factoryd::org::pass_for_tests(&claktory.factory, key_of(device), email, sub, None);
+    let (ana_pass, bo_pass) = (pass(&ana, "ana@urcompany.com", "g-ana"), pass(&bo, "bo@urcompany.com", "g-bo"));
+    let owners = dial(&ana, &claktory.local, &claktory.local.addresses).await.expect("listed");
+    let mut owner = open(&owners).await;
+    assert!(matches!(hello(&mut owner, &ana_pass).await, Some(Body::Welcome(_))));
+    let visitors = dial(&bo, &claktory.local, &claktory.local.addresses).await.expect("listed");
+    let mut visitor = open(&visitors).await;
+    assert!(matches!(hello(&mut visitor, &bo_pass).await, Some(Body::Welcome(_))));
+
+    factoryd::sandbox::contain_for_test(&claktory.factory, false);
+    assert_eq!(told(&mut visitor).await, Some(ErrorCode::Unreachable), "the visitor is closed, told why");
+    refused(knock(&claktory, &bo, &bo_pass).await, ErrorCode::Unreachable, "a visitor while it's out");
+    let answered = ask(&mut owner, 20, client_message::Body::CreatePairing(v1::CreatePairing::default())).await;
+    assert!(matches!(answered, Some(Body::Error(ref error)) if error.code() == ErrorCode::NoGrant), "the owner's device is still answered: {answered:?}");
+
+    factoryd::sandbox::contain_for_test(&claktory.factory, true);
+    assert!(matches!(knock(&claktory, &bo, &bo_pass).await, Some(Body::Welcome(_))), "the visitor isn't let in again");
 }

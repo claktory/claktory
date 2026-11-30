@@ -590,6 +590,10 @@ impl ActiveRelayActor {
         if let Some(token) = self.relay_map.get(&self.url).and_then(|config| config.auth_token.clone()) {
             client_builder = client_builder.auth_token(token);
         }
+        // Claktory: and its Authorization, made at the connection itself.
+        if let Some(authorization) = self.relay_map.get(&self.url).and_then(|config| config.authorization.clone()) {
+            client_builder = client_builder.authorization(authorization);
+        }
         async move {
             match time::timeout(CONNECT_TIMEOUT, client_builder.connect()).await {
                 Ok(Ok(client)) => Ok(client),

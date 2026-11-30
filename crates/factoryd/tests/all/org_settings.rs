@@ -91,6 +91,8 @@ async fn a_member_shows_its_organization_and_uses_only_the_providers_it_allows()
     let here = here.expect("here");
     assert_eq!(here.managed, ["updates", "devices", "relays", "lookup", "containment"]);
     assert_eq!((here.pipes.as_str(), here.owner_name.as_str()), ("", ""), "pipes not set, no owner");
+    assert!(here.provider_kinds.is_empty(), "no providers.kinds held, so none offered by name");
+    assert_eq!(here.role, "member");
 
     // Its owner, by the name the people list gives them.
     let people = serde_json::json!({"people": [{"email": "ana@urcompany.com", "sub": "1077", "name": "Ana Lima"}]});
@@ -102,6 +104,7 @@ async fn a_member_shows_its_organization_and_uses_only_the_providers_it_allows()
         .await;
     let org_own = settings::org_here_for_tests(&org_claktory).expect("the org Claktory's");
     assert_eq!(org_own.managed, ["devices", "relays", "lookup", "containment"], "the org Claktory updates as its person chooses");
+    assert_eq!(org_own.role, "org", "the organization's own Claktory says so");
     assert_eq!(held_back(&member), "");
 
     // A provider it doesn't allow: kept signed in, but not offered and
@@ -119,6 +122,7 @@ async fn a_member_shows_its_organization_and_uses_only_the_providers_it_allows()
     let here = settings::org_here_for_tests(&member).expect("here");
     assert_eq!(here.managed, ["pipes", "providers.kinds", "updates", "devices", "relays", "lookup", "containment"]);
     assert_eq!(here.pipes, "org");
+    assert_eq!(here.provider_kinds, ["anthropic"], "the picker offers exactly what signing in allows");
 
     // Allowed again, but only with the organization's email addresses: a
     // key can't sign in.
@@ -132,6 +136,7 @@ async fn a_member_shows_its_organization_and_uses_only_the_providers_it_allows()
     assert_eq!(refused.to_string(), "Urcompany allows only its own email addresses here, so you can't add a key for Scripted.");
     member.start_login("scripted", "oauth", true).await.expect("a subscription signs in");
     member.cancel_login();
+    assert_eq!(settings::org_here_for_tests(&member).expect("here").provider_kinds, ["scripted"]);
 }
 
 /// Scripted models whose subscription accounts the person can rename,

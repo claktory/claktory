@@ -171,13 +171,18 @@ async fn writes_over_directories_and_escapes_are_refused_without_side_effects() 
     std::fs::create_dir_all(tools.path("src/full")).unwrap();
     std::fs::write(tools.path("src/full/keep"), "kept").unwrap();
     let error = run(&tools, "write_file", json!({"path": "src/full", "content": "over a directory"})).await.unwrap_err().to_string();
-    // The new file beside it has a random name: .full.<uuid>.tmp.
-    let root = tools.root().display();
-    assert!(error.starts_with(&format!("EISDIR: illegal operation on a directory, rename '{root}/src/.full.")), "{error}");
+    // Written through a temp name no one could guess, then renamed.
+    let root = tools.root().display().to_string();
+    assert!(error.starts_with(&format!("EISDIR: illegal operation on a directory, rename '{root}/src/full.")), "{error}");
     assert!(error.ends_with(&format!(".tmp' -> '{root}/src/full'")), "{error}");
     assert_eq!(tools.read("src/full/keep"), "kept");
-    let left: Vec<_> = std::fs::read_dir(tools.path("src")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
-    assert_eq!(left, ["full"], "the new file is gone");
+    let left: Vec<String> = std::fs::read_dir(tools.path("src")).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+    assert!(!left.iter().any(|name| name.ends_with(".tmp")), "{left:?}");
+    // Something planted at the old temp name is never written through.
+    std::os::unix::fs::symlink(tools.path("elsewhere"), tools.path("planted.tmp")).unwrap();
+    run(&tools, "write_file", json!({"path": "planted", "content": "x"})).await.unwrap();
+    assert_eq!(tools.read("planted"), "x");
+    assert!(!tools.path("elsewhere").exists());
     // A file at the old temporary name, read-only, is neither used nor in the way.
     std::fs::write(tools.path("locked.tmp"), "stale").unwrap();
     std::fs::set_permissions(tools.path("locked.tmp"), std::os::unix::fs::PermissionsExt::from_mode(0o444)).unwrap();

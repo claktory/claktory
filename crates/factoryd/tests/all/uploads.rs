@@ -195,3 +195,59 @@ async fn a_message_carries_its_files_by_path_and_images_too_when_the_model_reads
     let empty = client.request(send("  ", Vec::new())).await.body;
     assert!(matches!(&empty, Body::Error(_)), "{empty:?}");
 }
+
+/// A link (or another name of one of the person's files) an agent's
+/// command leaves where Claktory keeps an upload in its folder never takes
+/// the person's bytes, or the agent's, anywhere else: not at the upload's
+/// partial file, not as its `.partial` folder, not as the day's folder.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_upload_never_goes_through_a_link_left_in_the_agents_folder() {
+    let dir = temp_dir();
+    let (addr, _factory) = start_with(&dir, Scripted::signed_in()).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_agent("", "Ops", "")).await;
+    let person = dir.join("profile");
+    std::fs::write(&person, "the person's\n").expect("a file of the person's");
+    let uploads = dir.join("home/agents/ops/uploads");
+    let partial = |id: &str| {
+        std::fs::read_dir(uploads.join(".partial"))
+            .expect("the partials")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(id)))
+            .expect("its partial file")
+    };
+
+    for (id, link) in [("u-symlink", true), ("u-hardlink", false)] {
+        assert_eq!(progress(&mut client, start(id, "ops", "a.txt", 5, "text/plain")).await, Ok(0));
+        let at = partial(id);
+        std::fs::remove_file(&at).expect("its partial file");
+        if link {
+            crate::common::symlink(&person, &at).expect("a link");
+        } else {
+            std::fs::hard_link(&person, &at).expect("another name");
+        }
+        assert!(progress(&mut client, chunk(id, 0, b"agent")).await.is_err(), "{id}: a chunk went through a link");
+        let _ = std::fs::remove_file(&at);
+    }
+
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("a folder of the person's");
+    std::fs::remove_dir_all(uploads.join(".partial")).expect("the partials");
+    crate::common::symlink(&elsewhere, &uploads.join(".partial")).expect("a linked folder");
+    assert!(progress(&mut client, start("u-folder", "ops", "a.txt", 5, "text/plain")).await.is_err(), "started in a linked folder");
+    std::fs::remove_file(uploads.join(".partial")).expect("the link");
+
+    let today = std::process::Command::new("date").arg("+%Y-%m-%d").output().expect("date").stdout;
+    let today = String::from_utf8_lossy(&today).trim().to_owned();
+    let _ = std::fs::remove_dir_all(uploads.join(&today));
+    crate::common::symlink(&elsewhere, &uploads.join(&today)).expect("a linked day");
+    assert_eq!(progress(&mut client, start("u-day", "ops", "a.txt", 5, "text/plain")).await, Ok(0));
+    assert_eq!(progress(&mut client, chunk("u-day", 0, b"agent")).await, Ok(5));
+    assert!(finished(&mut client, finish("u-day", &hex(b"agent"))).await.is_err(), "kept in a linked day's folder");
+
+    assert_eq!(std::fs::read_to_string(&person).expect("the person's file"), "the person's\n");
+    assert_eq!(std::fs::read_dir(&elsewhere).expect("the person's folder").count(), 0, "written in the person's folder");
+}

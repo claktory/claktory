@@ -21,10 +21,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+
+use crate::programs::Program;
 
 use crate::home::Home;
 
@@ -148,17 +149,19 @@ pub(crate) enum Made {
 
 /// Makes the checkout if it isn't there. Blocking, for about as long as the
 /// repository has tracked files. A failure is remembered (see `failure`).
-pub(crate) fn ensure(checkout: &Checkout) -> Result<Made, String> {
+/// Its git runs as `run` says: as the agent's commands are, since
+/// the agent can write the repository it reads.
+pub(crate) fn ensure(checkout: &Checkout, run: &Program) -> Result<Made, String> {
     if checkout.exists() {
         return Ok(Made::Existing);
     }
-    let made = make(checkout, true);
+    let made = make(checkout, true, run);
     if let Err(error) = &made {
         set_failure(checkout, Some(error.clone()));
         // Whatever was made of it goes, so the next try starts clean.
-        let _ = git(&checkout.repo, &["worktree", "remove", "--force", &checkout.tree.to_string_lossy()]);
+        let _ = git(&checkout.repo, &["worktree", "remove", "--force", &checkout.tree.to_string_lossy()], run);
         let _ = std::fs::remove_dir_all(&checkout.tree);
-        let _ = git(&checkout.repo, &["worktree", "prune"]);
+        let _ = git(&checkout.repo, &["worktree", "prune"], run);
     } else {
         set_failure(checkout, None);
     }
@@ -166,29 +169,29 @@ pub(crate) fn ensure(checkout: &Checkout) -> Result<Made, String> {
 }
 
 /// Makes it, cloned where `clone` and the filesystem allow, else plain.
-fn make(checkout: &Checkout, clone: bool) -> Result<Made, String> {
+fn make(checkout: &Checkout, clone: bool, run: &Program) -> Result<Made, String> {
     let (repo, tree) = (&checkout.repo, &checkout.tree);
-    let base = git(repo, &["rev-parse", "--verify", "-q", "HEAD"]).map_err(|_| format!("{} has no commits yet", repo.display()))?;
+    let base = git(repo, &["rev-parse", "--verify", "-q", "HEAD"], run).map_err(|_| format!("{} has no commits yet", repo.display()))?;
     // Left over from an attempt that didn't finish.
     if tree.exists() {
-        let _ = git(repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]);
+        let _ = git(repo, &["worktree", "remove", "--force", &tree.to_string_lossy()], run);
         std::fs::remove_dir_all(tree).or_else(ignore_missing).map_err(|error| format!("Can't clear {}: {error}", tree.display()))?;
     }
-    let _ = git(repo, &["worktree", "prune"]);
+    let _ = git(repo, &["worktree", "prune"], run);
     let parent = tree.parent().unwrap_or(tree);
     std::fs::create_dir_all(parent).map_err(|error| format!("Can't make {}: {error}", parent.display()))?;
     let path = tree.to_string_lossy();
     // The branch is kept from an earlier checkout that wasn't landed; the
     // work on it carries on.
     let branch_ref = format!("refs/heads/{}", checkout.branch);
-    let (start, mut args) = match git(repo, &["rev-parse", "--verify", "-q", &branch_ref]) {
+    let (start, mut args) = match git(repo, &["rev-parse", "--verify", "-q", &branch_ref], run) {
         Ok(tip) => (tip, vec!["worktree", "add", "--no-checkout", &path, &checkout.branch]),
         Err(_) => (base, vec!["worktree", "add", "--no-checkout", "-b", &checkout.branch, &path, "HEAD"]),
     };
     args.insert(0, "-c");
     args.insert(1, "core.hooksPath=/dev/null");
-    git(repo, &args)?;
-    let made = if clone && same_volume(repo, parent) && clone_tracked(repo, tree).is_ok() && copy_index(repo, tree).is_ok() {
+    git(repo, &args, run)?;
+    let made = if clone && same_volume(repo, parent) && clone_tracked(repo, tree, run).is_ok() && copy_index(repo, tree, run).is_ok() {
         Made::Cloned
     } else {
         // Nothing cloned stays: git writes every file.
@@ -199,7 +202,7 @@ fn make(checkout: &Checkout, clone: bool) -> Result<Made, String> {
     // changes, or the branch's own commits. The clones are new files with the
     // originals' times and sizes, which is all a minimal stat check compares,
     // so git trusts them instead of writing every file again.
-    git(tree, &["-c", "core.checkStat=minimal", "reset", "-q", "--hard", &start])?;
+    git(tree, &["-c", "core.checkStat=minimal", "reset", "-q", "--hard", &start], run)?;
     let record = Record { repo: repo.clone(), branch: checkout.branch.clone() };
     let text = serde_json::to_string_pretty(&record).map_err(|error| error.to_string())?;
     std::fs::write(checkout.record_path(), text).map_err(|error| format!("Can't write {}: {error}", checkout.record_path().display()))?;
@@ -228,8 +231,10 @@ fn same_volume(a: &Path, b: &Path) -> bool {
 /// Clones the files git tracks in the main checkout into the checkout, as
 /// they are there, a few threads at a time. A tracked file that's missing
 /// there (deleted, not committed) or a submodule is left to git.
-fn clone_tracked(repo: &Path, tree: &Path) -> std::io::Result<()> {
-    let listed = git_command(repo).args(["ls-files", "-z"]).output()?;
+fn clone_tracked(repo: &Path, tree: &Path, run: &Program) -> std::io::Result<()> {
+    let listed = run.output(|command| {
+        command.args(SAFE_GIT).arg("-C").arg(repo).args(["ls-files", "-z"]);
+    })?;
     if !listed.status.success() {
         return Err(std::io::Error::other("git ls-files failed"));
     }
@@ -328,15 +333,21 @@ fn git_path_bytes(path: &[u8]) -> std::io::Result<&Path> {
 
 /// Gives the checkout the main checkout's index, so git sees the cloned
 /// files as what they are and rewrites only those that differ.
-fn copy_index(repo: &Path, tree: &Path) -> Result<(), String> {
-    let from = git_path(repo, "index")?;
-    let to = git_path(tree, "index")?;
+fn copy_index(repo: &Path, tree: &Path, run: &Program) -> Result<(), String> {
+    let from = git_path(repo, "index", run)?;
+    let to = git_path(tree, "index", run)?;
+    // The checkout's git folder is the repository's, under its worktrees;
+    // a `.git` in the checkout pointing elsewhere gets nothing written.
+    let worktrees = std::fs::canonicalize(git_path(repo, "worktrees", run)?).map_err(|error| format!("Can't find the checkouts' git folders: {error}"))?;
+    if !to.parent().and_then(|parent| std::fs::canonicalize(parent).ok()).is_some_and(|parent| parent.starts_with(&worktrees)) {
+        return Err(format!("The checkout's git folder isn't the repository's: {}", to.display()));
+    }
     std::fs::copy(&from, &to).map(|_| ()).map_err(|error| format!("Can't copy {}: {error}", from.display()))
 }
 
 /// A path in a checkout's git folder (`git rev-parse --git-path`).
-fn git_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
-    let path = PathBuf::from(git(dir, &["rev-parse", "--git-path", name])?);
+fn git_path(dir: &Path, name: &str, run: &Program) -> Result<PathBuf, String> {
+    let path = PathBuf::from(git(dir, &["rev-parse", "--git-path", name], run)?);
     Ok(if path.is_absolute() { path } else { dir.join(path) })
 }
 
@@ -354,11 +365,12 @@ fn clear_except_git(tree: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// What factoryd's own git runs with (Gyro's D5): none of what an agent
-/// could plant in a repository's config or `.git` that runs a program
-/// (hooks, an fsmonitor, the ext transport, an ssh command, a credential
-/// helper, a signing program). Until agents' commands are contained (D),
-/// which holds the rest.
+/// What factoryd's own git runs with: none of what an agent could plant
+/// in a repository's config or `.git` that runs a program (hooks, an
+/// fsmonitor, the ext transport, an ssh command, a credential helper, a
+/// signing program). With agents' commands contained, factoryd's git on an
+/// agent's checkout also runs within that agent's bounds (`git`), which
+/// holds the rest, such as a filter.
 pub(crate) const SAFE_GIT: [&str; 12] = [
     "-c",
     "core.hooksPath=/dev/null",
@@ -374,16 +386,31 @@ pub(crate) const SAFE_GIT: [&str; 12] = [
     "gpg.program=",
 ];
 
-/// git in `dir`, as factoryd runs it (`SAFE_GIT`).
-pub(crate) fn git_command(dir: &Path) -> Command {
-    let mut command = Command::new("git");
-    command.args(SAFE_GIT).arg("-C").arg(dir);
-    command
+/// Runs git in `dir` as `run` says: for an agent, inside its
+/// sandbox, so what it planted in the repository runs within its bounds;
+/// outside any while agents' commands are contained, with every filter the
+/// repository names emptied (`no_filters`), since git runs those as it
+/// writes and reads files. Its output, trimmed, or what it said went wrong.
+pub(crate) fn git(dir: &Path, args: &[&str], run: &Program) -> Result<String, String> {
+    git_with(dir, args, run, matches!(run, Program::Trusted(_)), &[])
 }
 
-/// Runs git in `dir`; its output, trimmed, or what it said went wrong.
-pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = git_command(dir).args(args).env("GIT_TERMINAL_PROMPT", "0").output().map_err(|error| format!("Can't run git: {error}"))?;
+/// `git`, with every filter emptied when `filters_off`, and `environment`
+/// added to git's own.
+pub(crate) fn git_with(
+    dir: &Path,
+    args: &[&str],
+    run: &Program,
+    filters_off: bool,
+    environment: &[(&str, &std::ffi::OsStr)],
+) -> Result<String, String> {
+    let filters = if filters_off { no_filters(dir, run)? } else { Vec::new() };
+    let output = run
+        .output(|command| {
+            command.args(SAFE_GIT).arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0").envs(filters);
+            command.envs(environment.iter().copied());
+        })
+        .map_err(|error| format!("Can't run git: {error}"))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     } else {
@@ -392,9 +419,44 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Every filter `dir`'s git config names, emptied, as git's own environment
+/// settings (`GIT_CONFIG_COUNT`, so no name can be misread): git then runs
+/// none of them. `run`: the git that reads the config. Refused when git
+/// can't say which filters there are, so none runs unread.
+pub(crate) fn no_filters(dir: &Path, run: &Program) -> Result<Vec<(String, String)>, String> {
+    let output = run
+        .output(|command| {
+            command.args(SAFE_GIT).arg("-C").arg(dir).args(["config", "-z", "--name-only", "--get-regexp", r"^filter\."]);
+        })
+        .map_err(|error| format!("Can't run git: {error}"))?;
+    // 1: no filter named.
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        let said = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(format!("git can't read the filters {} names: {said}", dir.display()));
+    }
+    let names: std::collections::BTreeSet<String> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|key| std::str::from_utf8(key).ok())
+        .filter_map(|key| key.strip_prefix("filter.").and_then(|rest| rest.rsplit_once('.')).map(|(name, _)| name.to_owned()))
+        .collect();
+    let settings: Vec<(String, &str)> = names
+        .iter()
+        .flat_map(|name| {
+            [("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")].map(|(key, value)| (format!("filter.{name}.{key}"), value))
+        })
+        .collect();
+    let mut environment = vec![("GIT_CONFIG_COUNT".to_owned(), settings.len().to_string())];
+    for (n, (key, value)) in settings.into_iter().enumerate() {
+        environment.push((format!("GIT_CONFIG_KEY_{n}"), key));
+        environment.push((format!("GIT_CONFIG_VALUE_{n}"), value.to_owned()));
+    }
+    Ok(environment)
+}
+
 /// The main checkout's branch, such as "main"; None when it's detached.
-pub(crate) fn main_branch(repo: &Path) -> Option<String> {
-    git(repo, &["symbolic-ref", "--short", "-q", "HEAD"]).ok().filter(|branch| !branch.is_empty())
+pub(crate) fn main_branch(repo: &Path, run: &Program) -> Option<String> {
+    git(repo, &["symbolic-ref", "--short", "-q", "HEAD"], run).ok().filter(|branch| !branch.is_empty())
 }
 
 /// How many of main's latest commits count when looking for files a landing
@@ -409,13 +471,13 @@ const REWINDS_SHOWN: usize = 20;
 /// squashed onto main from a tree based on an older main does this to every
 /// file main changed meanwhile (c9a8000c), and a rebase can't see it: what's
 /// rewound is in its own commit. A real revert does it on purpose.
-fn rewinds(repo: &Path, main_tip: &str, tip: &str) -> Result<Vec<String>, String> {
-    let changed = git(repo, &["diff", "--raw", "-z", "--no-abbrev", "--no-renames", main_tip, tip])?;
+fn rewinds(repo: &Path, main_tip: &str, tip: &str, run: &Program) -> Result<Vec<String>, String> {
+    let changed = git(repo, &["diff", "--raw", "-z", "--no-abbrev", "--no-renames", main_tip, tip], run)?;
     let wanted: HashMap<String, String> = raw_entries(&changed).map(|(_, new, path)| (path.to_owned(), new.to_owned())).collect();
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
-    let history = git(repo, &["log", "-n", REWIND_HISTORY, "--raw", "-z", "--no-abbrev", "--no-renames", "--format=", main_tip])?;
+    let history = git(repo, &["log", "-n", REWIND_HISTORY, "--raw", "-z", "--no-abbrev", "--no-renames", "--format=", main_tip], run)?;
     let mut had: HashMap<&str, HashSet<&str>> = HashMap::new();
     for (old, new, path) in raw_entries(&history) {
         if wanted.contains_key(path) {
@@ -454,28 +516,30 @@ fn raw_entries(raw: &str) -> impl Iterator<Item = (&str, &str, &str)> {
 /// (`rewinds`). Agents land through the queue (`queue::land`), which
 /// rebases first.
 #[cfg(test)]
-pub(crate) fn land(checkout: &Checkout, onto: Option<&str>, allow_rewinds: bool) -> Result<String, String> {
+pub(crate) fn land(checkout: &Checkout, onto: Option<&str>, allow_rewinds: bool, run: &Program) -> Result<String, String> {
     if !checkout.exists() {
         return Err("You have no checkout of your own yet.".to_owned());
     }
     if let Some(onto) = onto {
-        let tip = git(&checkout.tree, &["rev-parse", "HEAD"])?;
-        return land_onto(&checkout.repo, onto, &tip, allow_rewinds, onto);
+        let tip = git(&checkout.tree, &["rev-parse", "HEAD"], run)?;
+        return land_onto(&checkout.repo, onto, &tip, allow_rewinds, onto, run);
     }
-    let Some(main) = main_branch(&checkout.repo) else {
+    let Some(main) = main_branch(&checkout.repo, run) else {
         return Err(format!("The main checkout, {}, isn't on a branch, so there's nothing to land on.", checkout.repo.display()));
     };
-    let tip = git(&checkout.tree, &["rev-parse", "HEAD"])?;
-    land_tip(&checkout.repo, &main, &tip, allow_rewinds)
+    let tip = git(&checkout.tree, &["rev-parse", "HEAD"], run)?;
+    land_tip(&checkout.repo, &main, &tip, allow_rewinds, run)
 }
 
 /// Lands the commit `tip`, which the repository holds: fast-forwards its
-/// main checkout's branch, `main`, to it, as `land` does.
-pub(crate) fn land_tip(repo: &Path, main: &str, tip: &str, allow_rewinds: bool) -> Result<String, String> {
-    let before = git(repo, &["rev-parse", "HEAD"])?;
-    let merge =
-        || git(repo, &["merge", "--ff-only", "-q", tip]).map(drop).map_err(|said| format!("git refused to fast-forward {main}: {said}"));
-    fast_forward(repo, main, main, &before, tip, allow_rewinds, merge)
+/// main checkout's branch, `main`, to it, as `land` does, with git run as
+/// `run` says.
+pub(crate) fn land_tip(repo: &Path, main: &str, tip: &str, allow_rewinds: bool, run: &Program) -> Result<String, String> {
+    let before = git(repo, &["rev-parse", "HEAD"], run)?;
+    let merge = || {
+        git(repo, &["merge", "--ff-only", "-q", tip], run).map(drop).map_err(|said| format!("git refused to fast-forward {main}: {said}"))
+    };
+    fast_forward(repo, main, main, &before, tip, allow_rewinds, run, merge)
 }
 
 /// Lands the commit `tip` on the branch `onto`, which needn't be the main
@@ -483,37 +547,37 @@ pub(crate) fn land_tip(repo: &Path, main: &str, tip: &str, allow_rewinds: bool) 
 /// checkout has checked out, since moving its ref alone would leave that
 /// checkout's files behind it. Checked as `land_tip` does; `rebase` is
 /// what the agent rebases onto to catch up with it.
-pub(crate) fn land_onto(repo: &Path, onto: &str, tip: &str, allow_rewinds: bool, rebase: &str) -> Result<String, String> {
-    if main_branch(repo).as_deref() == Some(onto) {
-        return land_tip(repo, onto, tip, allow_rewinds);
+pub(crate) fn land_onto(repo: &Path, onto: &str, tip: &str, allow_rewinds: bool, rebase: &str, run: &Program) -> Result<String, String> {
+    if main_branch(repo, run).as_deref() == Some(onto) {
+        return land_tip(repo, onto, tip, allow_rewinds, run);
     }
     if !crate::computers::repos::plain_branch(onto) {
         return Err(format!("{onto} isn't a branch name tree_land lands on."));
     }
     let head = format!("refs/heads/{onto}");
-    let Ok(before) = git(repo, &["rev-parse", "-q", "--verify", &format!("{head}^{{commit}}")]) else {
+    let Ok(before) = git(repo, &["rev-parse", "-q", "--verify", &format!("{head}^{{commit}}")], run) else {
         return Err(format!(
             "There's no branch {onto} in {} to land on: tree_land moves a branch that's there, and never makes one.",
             repo.display()
         ));
     };
-    if let Some(at) = checked_out(repo, &head)? {
+    if let Some(at) = checked_out(repo, &head, run)? {
         return Err(format!(
             "Not landed: {onto} is checked out in {}, and moving it would leave that checkout's files behind it. Land once it isn't checked out there.",
             at.display()
         ));
     }
     let moved = || {
-        git(repo, &["update-ref", &head, tip, &before])
+        git(repo, &["update-ref", &head, tip, &before], run)
             .map(drop)
             .map_err(|said| format!("{onto} moved while you landed ({said}): land again."))
     };
-    fast_forward(repo, onto, rebase, &before, tip, allow_rewinds, moved)
+    fast_forward(repo, onto, rebase, &before, tip, allow_rewinds, run, moved)
 }
 
 /// The checkout that has `head` (`refs/heads/…`) checked out, if any.
-fn checked_out(repo: &Path, head: &str) -> Result<Option<PathBuf>, String> {
-    let listed = git(repo, &["worktree", "list", "--porcelain"])?;
+fn checked_out(repo: &Path, head: &str, run: &Program) -> Result<Option<PathBuf>, String> {
+    let listed = git(repo, &["worktree", "list", "--porcelain"], run)?;
     let mut at = None;
     for line in listed.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
@@ -527,6 +591,7 @@ fn checked_out(repo: &Path, head: &str) -> Result<Option<PathBuf>, String> {
 
 /// Moves `branch` from `before` to `tip` with `advance`, when that's a
 /// fast-forward that puts nothing back (`rewinds`) unless `allow_rewinds`.
+#[allow(clippy::too_many_arguments)]
 fn fast_forward(
     repo: &Path,
     branch: &str,
@@ -534,20 +599,21 @@ fn fast_forward(
     before: &str,
     tip: &str,
     allow_rewinds: bool,
+    run: &Program,
     advance: impl FnOnce() -> Result<(), String>,
 ) -> Result<String, String> {
     if tip == before {
         return Ok(format!("Nothing to land: {branch} is already at your branch's tip."));
     }
-    if git(repo, &["merge-base", "--is-ancestor", tip, before]).is_ok() {
+    if git(repo, &["merge-base", "--is-ancestor", tip, before], run).is_ok() {
         return Ok(format!("Nothing to land: your branch's commits are already in {branch}."));
     }
-    if git(repo, &["merge-base", "--is-ancestor", before, tip]).is_err() {
+    if git(repo, &["merge-base", "--is-ancestor", before, tip], run).is_err() {
         return Err(format!(
             "{branch} has moved on since your branch left it. Rebase onto it first (git rebase {rebase}), test, then land again."
         ));
     }
-    let rewound = rewinds(repo, before, tip)?;
+    let rewound = rewinds(repo, before, tip, run)?;
     if !rewound.is_empty() && !allow_rewinds {
         let mut list: Vec<String> = rewound.iter().take(REWINDS_SHOWN).map(|path| format!("- {path}")).collect();
         if rewound.len() > REWINDS_SHOWN {
@@ -559,7 +625,7 @@ fn fast_forward(
             list.join("\n")
         ));
     }
-    let count = git(repo, &["rev-list", "--count", &format!("{before}..{tip}")])?;
+    let count = git(repo, &["rev-list", "--count", &format!("{before}..{tip}")], run)?;
     advance()?;
     let s = if count == "1" { "" } else { "s" };
     Ok(format!("Landed {count} commit{s} on {branch} in {}: {}..{}.", repo.display(), short(before), short(tip)))
@@ -600,43 +666,36 @@ impl Unrebased {
 /// repository holds, unless HEAD has it already: whether it rebased. A
 /// rebase that conflicts is undone, and nothing else in the checkout
 /// changes; one with changes not committed isn't tried.
-pub(crate) fn rebase(tree: &Path, onto: &str) -> Result<bool, Unrebased> {
-    if git(tree, &["merge-base", "--is-ancestor", onto, "HEAD"]).is_ok() {
+pub(crate) fn rebase(tree: &Path, onto: &str, run: &Program) -> Result<bool, Unrebased> {
+    if git(tree, &["merge-base", "--is-ancestor", onto, "HEAD"], run).is_ok() {
         return Ok(false);
     }
-    let under_way = ["rebase-merge", "rebase-apply", "MERGE_HEAD"].iter().any(|name| git_path(tree, name).is_ok_and(|path| path.exists()));
+    let under_way = ["rebase-merge", "rebase-apply", "MERGE_HEAD"].iter().any(|name| git_path(tree, name, run).is_ok_and(|path| path.exists()));
     if under_way {
         return Err(Unrebased::Busy);
     }
-    let changed = git(tree, &["status", "--porcelain", "--untracked-files=no"]).map_err(Unrebased::Failed)?;
+    let changed = git(tree, &["status", "--porcelain", "--untracked-files=no"], run).map_err(Unrebased::Failed)?;
     if !changed.is_empty() {
         return Err(Unrebased::Changes(changed.lines().take(10).map(|line| line.get(3..).unwrap_or(line).to_owned()).collect()));
     }
-    let mut command = git_command(tree);
-    command.args(["rebase", "-q", onto]).env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true");
+    let mut environment: Vec<(&str, &std::ffi::OsStr)> = vec![("GIT_EDITOR", "true".as_ref())];
     // Commits rewritten need a committer; one the person set stays theirs.
-    if git(tree, &["config", "user.email"]).is_err() {
-        command.env("GIT_COMMITTER_NAME", "Claktory").env("GIT_COMMITTER_EMAIL", "claktory@localhost");
+    if git(tree, &["config", "user.email"], run).is_err() {
+        environment.extend([("GIT_COMMITTER_NAME", "Claktory".as_ref()), ("GIT_COMMITTER_EMAIL", "claktory@localhost".as_ref())]);
     }
-    let output = command.output().map_err(|error| Unrebased::Failed(format!("Can't run git: {error}")))?;
-    if output.status.success() {
-        return Ok(true);
-    }
+    let rebased = git_with(tree, &["rebase", "-q", onto], run, matches!(run, Program::Trusted(_)), &environment);
+    let Err(said) = rebased else { return Ok(true) };
     let conflicts: Vec<String> =
-        git(tree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default().lines().take(20).map(str::to_owned).collect();
-    let _ = git(tree, &["rebase", "--abort"]);
-    if conflicts.is_empty() {
-        Err(Unrebased::Failed(String::from_utf8_lossy(&output.stderr).trim().to_owned()))
-    } else {
-        Err(Unrebased::Conflicts(conflicts))
-    }
+        git(tree, &["diff", "--name-only", "--diff-filter=U"], run).unwrap_or_default().lines().take(20).map(str::to_owned).collect();
+    let _ = git(tree, &["rebase", "--abort"], run);
+    if conflicts.is_empty() { Err(Unrebased::Failed(said)) } else { Err(Unrebased::Conflicts(conflicts)) }
 }
 
 /// Undoes a rebase left under way in the checkout at `tree` (one Claktory
 /// started when it stopped).
-pub(crate) fn abort_rebase(tree: &Path) {
-    if ["rebase-merge", "rebase-apply"].iter().any(|name| git_path(tree, name).is_ok_and(|path| path.exists())) {
-        let _ = git(tree, &["rebase", "--abort"]);
+pub(crate) fn abort_rebase(tree: &Path, run: &Program) {
+    if ["rebase-merge", "rebase-apply"].iter().any(|name| git_path(tree, name, run).is_ok_and(|path| path.exists())) {
+        let _ = git(tree, &["rebase", "--abort"], run);
     }
 }
 
@@ -645,29 +704,29 @@ fn short(sha: &str) -> &str {
 }
 
 /// Why a checkout can't go without losing work; None when it can.
-fn keeps_work(checkout: &Checkout) -> Option<String> {
-    match git(&checkout.tree, &["status", "--porcelain"]) {
+fn keeps_work(checkout: &Checkout, run: &Program) -> Option<String> {
+    match git(&checkout.tree, &["status", "--porcelain"], run) {
         Ok(status) if !status.is_empty() => return Some("it has uncommitted changes".to_owned()),
         Ok(_) => {}
         Err(said) => return Some(format!("git can't read it ({said})")),
     }
-    let tip = git(&checkout.tree, &["rev-parse", "HEAD"]).ok()?;
-    let landed = git(&checkout.repo, &["merge-base", "--is-ancestor", &tip, "HEAD"]).is_ok();
+    let tip = git(&checkout.tree, &["rev-parse", "HEAD"], run).ok()?;
+    let landed = git(&checkout.repo, &["merge-base", "--is-ancestor", &tip, "HEAD"], run).is_ok();
     (!landed).then(|| "it has commits that aren't in the main checkout's branch".to_owned())
 }
 
 /// Removes the checkout and its branch if nothing would be lost. Ok(None)
 /// when it went (or wasn't there); Ok(Some(why)) when it's kept.
-pub(crate) fn remove(checkout: &Checkout) -> Result<Option<String>, String> {
+pub(crate) fn remove(checkout: &Checkout, run: &Program) -> Result<Option<String>, String> {
     if !checkout.exists() {
         return Ok(None);
     }
-    if let Some(why) = keeps_work(checkout) {
+    if let Some(why) = keeps_work(checkout, run) {
         return Ok(Some(why));
     }
     let path = checkout.tree.to_string_lossy();
-    git(&checkout.repo, &["worktree", "remove", "--force", &path])?;
-    let _ = git(&checkout.repo, &["branch", "-q", "-D", &checkout.branch]);
+    git(&checkout.repo, &["worktree", "remove", "--force", &path], run)?;
+    let _ = git(&checkout.repo, &["branch", "-q", "-D", &checkout.branch], run);
     let _ = std::fs::remove_dir_all(&checkout.tree);
     let _ = std::fs::remove_file(checkout.record_path());
     Ok(None)
@@ -675,14 +734,14 @@ pub(crate) fn remove(checkout: &Checkout) -> Result<Option<String>, String> {
 
 /// Removes the checkout whatever it holds, keeping its branch: its work
 /// went with its agent to another computer.
-pub(crate) fn discard(checkout: &Checkout) -> Result<(), String> {
+pub(crate) fn discard(checkout: &Checkout, run: &Program) -> Result<(), String> {
     let path = checkout.tree.to_string_lossy();
-    let _ = git(&checkout.repo, &["worktree", "remove", "--force", &path]);
+    let _ = git(&checkout.repo, &["worktree", "remove", "--force", &path], run);
     std::fs::remove_dir_all(&checkout.tree)
         .or_else(ignore_missing)
         .map_err(|error| format!("Can't clear {}: {error}", checkout.tree.display()))?;
     let _ = std::fs::remove_file(checkout.record_path());
-    let _ = git(&checkout.repo, &["worktree", "prune"]);
+    let _ = git(&checkout.repo, &["worktree", "prune"], run);
     Ok(())
 }
 
@@ -707,9 +766,9 @@ fn all_of(home: &Home, agent: &str) -> Vec<Checkout> {
 
 /// Removes `agent`'s checkouts that can go without losing work; those kept
 /// are logged, with why. Blocking.
-pub(crate) fn retire(home: &Home, agent: &str) {
+pub(crate) fn retire(home: &Home, agent: &str, run: &Program) {
     for checkout in all_of(home, agent) {
-        match remove(&checkout) {
+        match remove(&checkout, run) {
             Ok(None) => tracing::info!(agent, tree = %checkout.tree.display(), "removed an own checkout"),
             Ok(Some(why)) => {
                 tracing::warn!(agent, tree = %checkout.tree.display(), branch = %checkout.branch, why, "kept an own checkout")
@@ -722,7 +781,13 @@ pub(crate) fn retire(home: &Home, agent: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
+
+    fn plain() -> Program {
+        Program::Plain("git".to_owned())
+    }
 
     #[test]
     fn a_checkout_is_planned_for_the_repository_around_the_folder() {
@@ -804,7 +869,7 @@ mod tests {
         let (home, repo) = repository();
         let checkout = plan(&home, "builder", &repo).expect("plan");
         assert!(!checkout.exists());
-        let made = ensure(&checkout).expect("made");
+        let made = ensure(&checkout, &plain()).expect("made");
         // APFS clones; elsewhere it depends on the filesystem.
         assert!(made == Made::Cloned || !cfg!(target_os = "macos"), "{made:?}");
         assert!(checkout.exists());
@@ -816,10 +881,36 @@ mod tests {
         assert!(!tree.join("target").exists(), "no build output: what git ignores stays out");
         assert_eq!(std::fs::read_to_string(tree.join("src/deep/mod.rs")).expect("nested"), "nested\n");
         assert!(std::fs::symlink_metadata(tree.join("link.rs")).expect("link").file_type().is_symlink());
-        assert_eq!(ensure(&checkout).expect("again"), Made::Existing);
+        assert_eq!(ensure(&checkout, &plain()).expect("again"), Made::Existing);
         // The main checkout is as it was.
         assert_eq!(std::fs::read_to_string(repo.join("lib.rs")).expect("lib"), "changed, not committed\n");
         assert_eq!(run(&repo, &["git", "branch", "--show-current"]), "main");
+    }
+
+    /// Outside any sandbox while agents' commands are contained (an import
+    /// whose repository came inside a plain folder, `.git` and all), a
+    /// smudge filter and a hook planted in the repository run nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_filter_and_hook_run_nothing_from_a_trusted_git() {
+        let git = crate::programs::trusted_path("git").unwrap_or_else(|| PathBuf::from("/usr/bin/git"));
+        let (home, repo) = repository();
+        let ran = repo.parent().expect("dir").join("RAN");
+        std::fs::write(repo.join(".gitattributes"), "*.rs filter=planted\n").expect("attributes");
+        run(&repo, &["git", "add", ".gitattributes"]);
+        run(&repo, &["git", "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "attributes"]);
+        let script = |what: &str| format!("sh -c 'echo {what} >> {}; cat' --", ran.display());
+        run(&repo, &["git", "config", "filter.planted.smudge", &script("smudge")]);
+        run(&repo, &["git", "config", "filter.planted.clean", &script("clean")]);
+        run(&repo, &["git", "config", "filter.planted.required", "true"]);
+        let hooks = repo.join(".git/hooks");
+        std::fs::write(hooks.join("post-checkout"), format!("#!/bin/sh\necho hook >> {}\n", ran.display())).expect("hook");
+        std::fs::set_permissions(hooks.join("post-checkout"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("mode");
+        let _ = std::fs::remove_file(&ran);
+        let checkout = plan(&home, "builder", &repo).expect("plan");
+        ensure(&checkout, &Program::Trusted(git)).expect("made");
+        assert!(!ran.exists(), "ran: {}", std::fs::read_to_string(&ran).unwrap_or_default());
+        assert_eq!(std::fs::read_to_string(checkout.tree.join("lib.rs")).expect("lib"), "one\n");
     }
 
     /// The person's bar: about two seconds, whatever the build output (this
@@ -833,10 +924,10 @@ mod tests {
         let repo = std::env::var_os("FACTORY_TIMING_REPO").map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
         let checkout = plan(&home, "timing", &repo).expect("plan");
         let started = std::time::Instant::now();
-        let made = ensure(&checkout).expect("made");
+        let made = ensure(&checkout, &plain()).expect("made");
         let took = started.elapsed();
         let files = run(&checkout.tree, &["git", "ls-files"]).lines().count();
-        assert_eq!(remove(&checkout).expect("remove"), None);
+        assert_eq!(remove(&checkout, &plain()).expect("remove"), None);
         eprintln!("{made:?} checkout of {files} files in {took:?}");
         // Making files costs about as long as there are of them (0.1-0.2 ms
         // each on APFS): a few hundred take well under a second.
@@ -849,7 +940,7 @@ mod tests {
     fn where_it_cannot_clone_the_checkout_is_a_plain_one() {
         let (home, repo) = repository();
         let checkout = plan(&home, "builder", &repo).expect("plan");
-        assert_eq!(make(&checkout, false).expect("made"), Made::Plain);
+        assert_eq!(make(&checkout, false, &plain()).expect("made"), Made::Plain);
         assert!(checkout.exists());
         assert_eq!(run(&checkout.tree, &["git", "status", "--porcelain"]), "");
         assert_eq!(std::fs::read_to_string(checkout.tree.join("lib.rs")).expect("lib"), "one\n");
@@ -862,42 +953,43 @@ mod tests {
         // Landing needs a main checkout whose changes don't collide.
         std::fs::write(repo.join("lib.rs"), "one\n").expect("clean");
         let checkout = plan(&home, "builder", &repo).expect("plan");
-        ensure(&checkout).expect("made");
+        ensure(&checkout, &plain()).expect("made");
         let tree = checkout.tree.clone();
 
         std::fs::write(tree.join("new.rs"), "work").expect("work");
-        assert_eq!(remove(&checkout).expect("remove"), Some("it has uncommitted changes".to_owned()));
+        assert_eq!(remove(&checkout, &plain()).expect("remove"), Some("it has uncommitted changes".to_owned()));
         run(&tree, &["git", "add", "new.rs"]);
         run(&tree, &["git", "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "work"]);
-        assert_eq!(remove(&checkout).expect("remove"), Some("it has commits that aren't in the main checkout's branch".to_owned()));
+        assert_eq!(remove(&checkout, &plain()).expect("remove"), Some("it has commits that aren't in the main checkout's branch".to_owned()));
 
         // main moved on: rebase first.
         commit(&repo, "other.rs", "theirs");
-        let refused = land(&checkout, None, false).unwrap_err();
+        let refused = land(&checkout, None, false, &plain()).unwrap_err();
         assert!(refused.contains("Rebase onto it first (git rebase main)"), "{refused}");
         run(&tree, &["git", "-c", "user.name=T", "-c", "user.email=t@t", "rebase", "-q", "main"]);
-        let landed = land(&checkout, None, false).expect("landed");
+        let landed = land(&checkout, None, false, &plain()).expect("landed");
         assert!(landed.starts_with("Landed 1 commit on main"), "{landed}");
         assert_eq!(std::fs::read_to_string(repo.join("new.rs")).expect("landed file"), "work");
-        assert!(land(&checkout, None, false).expect("again").starts_with("Nothing to land"));
+        assert!(land(&checkout, None, false, &plain()).expect("again").starts_with("Nothing to land"));
 
-        assert_eq!(remove(&checkout).expect("remove"), None);
+        assert_eq!(remove(&checkout, &plain()).expect("remove"), None);
         assert!(!tree.exists() && !checkout.exists());
         assert_eq!(run(&repo, &["git", "branch", "--list", &checkout.branch]), "", "its branch went with it");
     }
+
     #[test]
     fn work_lands_on_another_branch_only_by_fast_forward_and_only_when_no_checkout_has_it() {
         let (home, repo) = repository();
         std::fs::write(repo.join("lib.rs"), "one\n").expect("clean");
         let checkout = plan(&home, "builder", &repo).expect("plan");
-        ensure(&checkout).expect("made");
+        ensure(&checkout, &plain()).expect("made");
         let tree = checkout.tree.clone();
         commit(&tree, "new.rs", "work");
 
-        let missing = land(&checkout, Some("org"), false).unwrap_err();
+        let missing = land(&checkout, Some("org"), false, &plain()).unwrap_err();
         assert!(missing.contains("There's no branch org"), "{missing}");
         run(&repo, &["git", "branch", "org", "main"]);
-        let landed = land(&checkout, Some("org"), false).expect("landed");
+        let landed = land(&checkout, Some("org"), false, &plain()).expect("landed");
         assert!(landed.starts_with("Landed 1 commit on org"), "{landed}");
         assert_eq!(run(&repo, &["git", "rev-parse", "org"]), run(&tree, &["git", "rev-parse", "HEAD"]));
         assert_eq!(run(&repo, &["git", "branch", "--show-current"]), "main");
@@ -908,7 +1000,7 @@ mod tests {
             run(&repo, &["git", "-c", "user.name=T", "-c", "user.email=t@t", "commit-tree", "org^{tree}", "-p", "org", "-m", "theirs"]);
         run(&repo, &["git", "update-ref", "refs/heads/org", &theirs]);
         commit(&tree, "more.rs", "more");
-        let refused = land(&checkout, Some("org"), false).unwrap_err();
+        let refused = land(&checkout, Some("org"), false, &plain()).unwrap_err();
         assert!(refused.contains("org has moved on") && refused.contains("git rebase org"), "{refused}");
         assert_eq!(run(&repo, &["git", "rev-parse", "org"]), theirs);
 
@@ -916,13 +1008,13 @@ mod tests {
         run(&tree, &["git", "-c", "user.name=T", "-c", "user.email=t@t", "rebase", "-q", "org"]);
         let other = temp().join("org-checkout");
         run(&repo, &["git", "worktree", "add", "-q", &other.to_string_lossy(), "org"]);
-        let refused = land(&checkout, Some("org"), false).unwrap_err();
+        let refused = land(&checkout, Some("org"), false, &plain()).unwrap_err();
         assert!(refused.contains("org is checked out in"), "{refused}");
         assert_eq!(run(&repo, &["git", "rev-parse", "org"]), theirs);
         run(&repo, &["git", "worktree", "remove", "--force", &other.to_string_lossy()]);
-        assert!(land(&checkout, Some("org"), false).expect("landed").starts_with("Landed 1 commit on org"));
+        assert!(land(&checkout, Some("org"), false, &plain()).expect("landed").starts_with("Landed 1 commit on org"));
 
-        let odd = land(&checkout, Some("--upload-pack=x"), false).unwrap_err();
+        let odd = land(&checkout, Some("--upload-pack=x"), false, &plain()).unwrap_err();
         assert!(odd.contains("isn't a branch name"), "{odd}");
     }
 }

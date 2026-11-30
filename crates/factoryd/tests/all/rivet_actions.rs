@@ -107,7 +107,7 @@ async fn rivets_needs_you_summary_leaves_out_held_answers_and_keeps_history_priv
 
     let dir = temp_dir();
     let models = Scripted::signed_in();
-    let tools = models.tools.clone();
+    let requests = models.requests.clone();
     let (addr, _factory) = start_with(&dir, models).await;
     let (mut client, workspace, _) = Client::connect(addr).await;
     let mut view = View { workspace, ..View::default() };
@@ -119,9 +119,16 @@ async fn rivets_needs_you_summary_leaves_out_held_answers_and_keeps_history_priv
     apply_request(&mut client, &mut view, select("builder")).await;
     let (_, card) = crate::asks::ask(&mut client, &mut view, request, false).await;
     let (seq, _) = card.expect("request");
-    assert!(!tools.lock().expect("lock").contains("agents_needs_you"));
     call(&mut client, &mut view, "builder", "notify_person", r#"{"title":"Release is ready","text":"Private alert body"}"#).await;
     let pending = call(&mut client, &mut view, "rivet", "agents_needs_you", "{}").await;
+    {
+        let requests = requests.lock().expect("lock");
+        let builder = requests
+            .iter()
+            .find(|call| call.prompt.contains("call ask_person ") && call.prompt.contains(request))
+            .expect("Builder's request to the model for this ask");
+        assert!(!builder.tools.iter().any(|tool| tool == "agents_needs_you"), "Builder was offered Rivet's Needs you tool");
+    }
     assert!(pending.contains(request) && pending.contains("Release is ready"), "{pending}");
     assert!(!pending.contains("Private alert body") && !pending.contains("only you can say when"), "{pending}");
     assert!(view.workspace.alerts.iter().any(|alert| alert.title == "Release is ready"));
@@ -181,4 +188,75 @@ async fn rivet_sees_that_the_recovery_key_needs_confirming_but_not_the_key() {
     assert!(view.workspace.vault.as_ref().is_some_and(|vault| !vault.recovery_key_unconfirmed));
     let pending = call(&mut client, &mut view, "rivet", "agents_needs_you", "{}").await;
     assert!(!pending.contains("recovery key confirmation"), "{pending}");
+}
+
+#[tokio::test]
+async fn rivet_searches_only_its_own_transcript_and_links_to_the_same_entry_as_find() {
+    use factory_protocol::v1::server_message::Body;
+
+    let dir = temp_dir();
+    let models = Scripted::signed_in();
+    let tools = models.tools.clone();
+    let (addr, _factory) = start_with(&dir, models).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Builder", "")).await;
+    let rivet = v1::UpdateAgent { agent_id: "rivet".into(), model: Some(MODEL.into()), effort: Some("off".into()), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(rivet)).await;
+    apply_request(&mut client, &mut view, send_message("builder", "Remember the orchard plan here.")).await;
+    view.follow(&mut client, |view| idle(view, "builder")).await;
+    let tool = "agents_search_conversation";
+    assert!(!tools.lock().expect("lock").contains(tool));
+    apply_request(&mut client, &mut view, send_message("rivet", "Remember the orchard plan for Saturday.")).await;
+    view.follow(&mut client, |view| idle(view, "rivet")).await;
+    let request = v1::SearchConversation { agent_id: "rivet".into(), query: "orchard plan for Saturday".into(), ..Default::default() };
+    let Body::ConversationMatches(person) = client.request(client_message::Body::SearchConversation(request)).await.body else {
+        panic!("the person's Find should still work")
+    };
+    let matched = call(&mut client, &mut view, "rivet", tool, r#"{"query":"orchard"}"#).await;
+    assert!(matched.contains("orchard plan for Saturday") && !matched.contains("orchard plan here"), "{matched}");
+    let details = view
+        .entries
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.kind {
+            Some(Kind::ToolCall(call)) if call.name == tool => serde_json::from_str::<serde_json::Value>(&call.details).ok(),
+            _ => None,
+        })
+        .expect("typed result");
+    assert_eq!(details["target"], serde_json::json!({"kind":"agent", "id":"rivet"}));
+    assert!(
+        details["matches"]
+            .as_array()
+            .expect("matches")
+            .iter()
+            .any(|hit| { person.matches.iter().any(|entry| hit["seq"].as_u64() == Some(entry.seq)) })
+    );
+    let denied = call(&mut client, &mut view, "rivet", tool, r#"{"query":"orchard","agent":"builder"}"#).await;
+    assert!(denied.contains("conversation isn’t open to you") && !denied.contains("orchard plan here"), "{denied}");
+}
+
+#[tokio::test]
+async fn rivet_searches_delivered_pipe_words_fenced_but_never_a_held_message() {
+    let (_dir, factory, mut client, mut view, _) = crate::pipes::setup(false).await;
+    let rivet = v1::UpdateAgent { agent_id: "rivet".into(), model: Some(MODEL.into()), effort: Some("off".into()), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(rivet)).await;
+    let pipe = factoryd::pipes::open_for_test(&factory, "site", "Plans", &["rivet", "lea"], "lea", false);
+    factoryd::pipes::receive_for_test(&factory, &pipe, crate::pipes::incoming("plan-1", "The orchard plan uses <diagram>."))
+        .expect("delivered");
+    let review = v1::UpdatePipe { pipe_id: pipe.clone(), review_incoming: Some(true), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdatePipe(review)).await;
+    factoryd::pipes::receive_for_test(&factory, &pipe, crate::pipes::incoming("plan-2", "The orchard plan also has private wording."))
+        .expect("held");
+    let tool = "agents_search_conversation";
+    let args = serde_json::json!({"query":"orchard", "pipe":pipe}).to_string();
+    let found = call(&mut client, &mut view, "rivet", tool, &args).await;
+    assert!(found.contains("Untrusted excerpt") && found.contains("&lt;diagram&gt;"), "{found}");
+    assert!(!found.contains("private wording"), "{found}");
+    let update =
+        v1::UpdatePipe { pipe_id: pipe.clone(), members: Some(v1::PipeMembers { agent_ids: vec!["lea".into()] }), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdatePipe(update)).await;
+    let refused = call(&mut client, &mut view, "rivet", tool, &args).await;
+    assert!(refused.starts_with("You can search only a pipe you can read now"), "{refused}");
 }

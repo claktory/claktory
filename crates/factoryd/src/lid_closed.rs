@@ -204,7 +204,8 @@ impl Clamshell for Kernel {
 }
 
 /// Whether `pmset -g`'s output says SleepDisabled is on: not listed is
-/// off; None when its value isn't 0 or 1.
+/// off; None when its value isn't 0 or 1. Linux has none to read.
+#[cfg(any(not(target_os = "linux"), test))]
 fn sleep_disabled_in(output: &str) -> Option<bool> {
     let value = output.lines().find_map(|line| {
         let mut words = line.split_whitespace();

@@ -640,6 +640,7 @@ pub(super) fn check_in(service: &Service, call: &Call) -> Result<Reply, ApiError
     // One database lock at a time: each held to its statement's end.
     let recovery_key = db::recovery_key(&service.db(), &claktory.account_id)?;
     let authorizations_waiting = db::authorizations_waiting(&service.db(), &claktory.account_id, now)?;
+    let web_waiting = db::web_waiting(&service.db(), &claktory.account_id, now)?;
     let moves_waiting = db::moves_approved(&service.db(), &claktory.id, now)?.into_iter().map(|asked| asked.id).take(10).collect();
     Ok(Reply::json(&CheckedIn {
         relays: service.config.relays.clone(),
@@ -649,6 +650,7 @@ pub(super) fn check_in(service: &Service, call: &Call) -> Result<Reply, ApiError
         periods_ignored: ignored,
         recovery_key,
         authorizations_waiting,
+        web_waiting,
         moves_waiting,
         removed_device_keys,
         removed_cursor,

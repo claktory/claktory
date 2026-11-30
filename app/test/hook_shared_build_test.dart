@@ -35,11 +35,11 @@ void main() {
   test('the path crates are those Cargo.lock has no source for', () {
     expect(
       pathPackages(File('rust/Cargo.lock').readAsStringSync()),
-      containsAll(['claktory_tunnel', 'iroh']),
+      containsAll(['claktory_tunnel', 'iroh', 'iroh-relay']),
     );
     expect(
       pathPackages(File('rust/Cargo.lock').readAsStringSync()),
-      isNot(contains('iroh-relay')),
+      isNot(contains('tokio')),
     );
   });
 

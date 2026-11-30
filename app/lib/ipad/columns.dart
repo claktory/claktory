@@ -209,9 +209,12 @@ class Projection {
 
 /// [root] presented in [room] at [tier]. The focused leaf is always shown;
 /// in [WorkbenchTier.focused] only it, so a switch between the
-/// conversation and the document moves [focused] rather than the layout.
-/// Wider, as many leaves as fit at their least sizes are kept, first the
-/// focused, then the conversation, then the rest in the layout's order.
+/// conversation and the document moves [focused] rather than the layout,
+/// except that the conversation keeps its panels beside it there while
+/// they fit with the conversation at its wide tiers' least
+/// ([WorkbenchGeometry.collaboration]), as on a Mac. Wider, as many leaves
+/// as fit at their least sizes are kept, first the focused, then the
+/// conversation, then the rest in the layout's order.
 Projection project(
   ViewNode root, {
   required WorkbenchTier tier,
@@ -239,14 +242,34 @@ Projection project(
     for (final leaf in all)
       if (!_isChat(leaf) && leaf.id != focus) leaf.id,
   ];
-  final most = tier == WorkbenchTier.focused ? 1 : order.length;
+  final focusedTier = tier == WorkbenchTier.focused;
+  final reading = all.firstWhere((leaf) => leaf.id == focus);
+  final withPanels = focusedTier && (_isChat(reading) || _isPanel(reading));
+  final candidates = !focusedTier
+      ? order
+      : withPanels
+      ? [
+          for (final id in order)
+            if (all.any(
+              (leaf) => leaf.id == id && (_isChat(leaf) || _isPanel(leaf)),
+            ))
+              id,
+        ]
+      : [focus];
+  // Beside a panel in one pane's room, the conversation keeps the width it
+  // has in the wider tiers, not a reading column's least.
+  final besideSlack = focusedTier
+      ? (WorkbenchGeometry.collaboration - WorkbenchGeometry.textColumn) *
+            textFactor
+      : 0.0;
   ViewNode? shown;
   var kept = <String>{focus};
-  for (var count = most; count >= 1; count--) {
-    final keep = order.take(count).toSet();
+  for (var count = candidates.length; count >= 1; count--) {
+    final keep = candidates.take(count).toSet();
     final pruned = _prune(root, keep)!;
+    final slack = count > 1 ? besideSlack : 0.0;
     final fits =
-        minExtent(pruned, true, textFactor) <= room.width &&
+        minExtent(pruned, true, textFactor) + slack <= room.width &&
         minExtent(pruned, false, textFactor) <= room.height;
     if (fits || count == 1) {
       shown = pruned;

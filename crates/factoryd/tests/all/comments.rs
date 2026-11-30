@@ -532,6 +532,49 @@ async fn suggested_changes_are_accepted_or_rejected_and_the_agent_hears_which() 
     assert!(last.body == "Say 'One', capitalized." && !last.draft, "{last:?}");
 }
 
+/// The person accepting a suggestion has Claktory write the file through a
+/// new one beside it; a link left at a name there (an agent's command can
+/// leave one in its folder, even while contained, and Claktory's own write
+/// isn't) never leads that write elsewhere: a file of the person's outside
+/// the folder keeps its words and who may read it, and the change lands in
+/// the file itself.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_accepted_suggestion_never_writes_through_a_link_left_beside_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir();
+    let (addr, _factory) = start_with(&dir, Scripted::signed_in()).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Writer", "")).await;
+    turn_on_comments(&mut client, &mut view).await;
+    let notes = dir.join("site/notes.txt");
+    std::fs::write(&notes, "one\ntwo\nthree\n").expect("write");
+    let path = std::fs::canonicalize(&notes).expect("path").display().to_string();
+    let outside = dir.join("profile");
+    std::fs::write(&outside, "the person's\n").expect("a file of the person's");
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).expect("its mode");
+    // The names a write beside it would take: Claktory's own process's, and a plain temporary one.
+    let links = [dir.join(format!("site/.notes.txt.claktory-{}", std::process::id())), dir.join("site/notes.txt.tmp")];
+    for link in &links {
+        crate::common::symlink(&outside, link).expect("a link");
+    }
+
+    call(&mut client, &mut view, "writer", r#"call comments_suggest {"path":"notes.txt","quote":{"exact":"two"},"replacement":"2"}"#).await;
+    assert!(matches!(apply_request(&mut client, &mut view, decide("t-1", true)).await, Body::Ack(_)));
+    let kept = std::fs::read_to_string(&outside).unwrap_or_default();
+    let mode = std::fs::metadata(&outside).map(|meta| meta.permissions().mode() & 0o777).unwrap_or_default();
+    let written = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    for link in &links {
+        let _ = std::fs::remove_file(link);
+    }
+    assert_eq!(kept, "the person's\n", "accepting a suggestion wrote through a link beside the file");
+    assert_eq!(mode, 0o600, "accepting a suggestion changed who may read a file a link beside it names");
+    assert!(written && text == "one\n2\nthree\n", "the change didn't land in the file itself: {text:?}");
+}
+
 #[tokio::test]
 async fn a_region_of_an_image_is_told_in_words_and_pixels() {
     let dir = temp_dir();
@@ -719,6 +762,65 @@ async fn a_picture_a_shown_markdown_file_shows_is_watched_with_it() {
     })
     .await;
     assert!(!changed.sha256.is_empty() && changed.by_agent_id.is_empty(), "{changed:?}");
+}
+
+/// Nor through a link left in place of a folder on the way to the file: a
+/// suggestion accepted on `conf/notes.txt`, with `conf` swapped for a link
+/// to a folder of the person's holding the same text, never writes the
+/// agent's text there.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_accepted_suggestion_never_writes_through_a_folder_swapped_for_a_link() {
+    let dir = temp_dir();
+    let (addr, _factory) = start_with(&dir, Scripted::signed_in()).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Writer", "")).await;
+    turn_on_comments(&mut client, &mut view).await;
+    std::fs::create_dir_all(dir.join("site/conf")).expect("mkdir");
+    std::fs::write(dir.join("site/conf/notes.txt"), "one\ntwo\nthree\n").expect("write");
+    let persons = dir.join("config");
+    std::fs::create_dir_all(&persons).expect("a folder of the person's");
+    std::fs::write(persons.join("notes.txt"), "one\ntwo\nthree\n").expect("the person's file");
+
+    call(&mut client, &mut view, "writer", r#"call comments_suggest {"path":"conf/notes.txt","quote":{"exact":"two"},"replacement":"agent's words"}"#).await;
+    std::fs::remove_dir_all(dir.join("site/conf")).expect("the folder");
+    crate::common::symlink(&persons, &dir.join("site/conf")).expect("a link");
+    let _ = apply_request(&mut client, &mut view, decide("t-1", true)).await;
+    let kept = std::fs::read_to_string(persons.join("notes.txt")).unwrap_or_default();
+    assert_eq!(kept, "one\ntwo\nthree\n", "accepting a suggestion wrote through a folder swapped for a link");
+}
+
+#[tokio::test]
+async fn an_accepted_suggestion_outside_every_project_never_writes_through_a_folder_swapped_for_a_link() {
+    let dir = temp_dir();
+    let (addr, _factory) = start_with(&dir, Scripted::signed_in()).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Writer", "")).await;
+    turn_on_comments(&mut client, &mut view).await;
+    let conf = dir.join("notes/conf");
+    std::fs::create_dir_all(&conf).expect("mkdir");
+    std::fs::write(conf.join("notes.txt"), "one\ntwo\nthree\n").expect("write");
+    let protected = dir.join("home/.ssh");
+    std::fs::create_dir_all(&protected).expect("a folder agents can't change");
+    std::fs::write(protected.join("notes.txt"), "one\ntwo\nthree\n").expect("the person's file");
+    let path = std::fs::canonicalize(conf.join("notes.txt")).expect("path").display().to_string();
+
+    let suggest = serde_json::json!({"path": path, "quote": {"exact": "two"}, "replacement": "agent's words"});
+    call(&mut client, &mut view, "writer", &format!("call comments_suggest {suggest}")).await;
+    std::fs::remove_dir_all(&conf).expect("the folder");
+    crate::common::symlink(&protected, &conf).expect("a link");
+    let answer = apply_request(&mut client, &mut view, decide("t-1", true)).await;
+    let kept = std::fs::read_to_string(protected.join("notes.txt")).unwrap_or_default();
+    assert_eq!(kept, "one\ntwo\nthree\n", "accepting a suggestion wrote through a folder swapped for a link");
+    let Body::Error(error) = answer else { panic!("accepting it wasn't refused: {answer:?}") };
+    // Refused when the file is written, or, where reading it through the link
+    // already finds it isn't the one suggested on, before.
+    let refusals = ["goes through a link", "The text changed after this was suggested."];
+    assert!(refusals.iter().any(|refusal| error.message.contains(refusal)), "{}", error.message);
 }
 
 /// A review card's file is watched while the card waits, as a pane's is:

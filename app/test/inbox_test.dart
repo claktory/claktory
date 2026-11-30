@@ -84,8 +84,10 @@ void main() {
     return harness;
   }
 
-  testWidgets('Needs you tops the sidebar while anything waits, with how '
-      'many everywhere: agents and pipes', (tester) async {
+  testWidgets('Needs you tops the sidebar, with how many everywhere while '
+      'anything waits (agents and pipes), and none once nothing does', (
+    tester,
+  ) async {
     final harness = await show(
       tester,
       _workspace(
@@ -106,7 +108,8 @@ void main() {
 
     await harness.apply(tester, _workspace());
     await settle(tester);
-    expect(find.text('Needs you'), findsNothing);
+    expect(find.text('Needs you'), findsOneWidget);
+    expect(_labeled('4 things are waiting for your answer'), findsNothing);
   });
 
   test("a proposal's line is its first sentence", () {

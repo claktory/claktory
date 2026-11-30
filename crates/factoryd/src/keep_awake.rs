@@ -48,7 +48,7 @@ pub(crate) enum Power {
     #[default]
     Mains,
     /// `pmset -g ps`: "AC Power" or "Battery Power".
-    #[cfg_attr(windows, allow(dead_code, reason = "keeping awake is a Mac's (`Machine::this`)"))]
+    #[cfg(target_os = "macos")]
     Pmset,
     /// A laptop QA simulates: plugged in while the file says "ac".
     #[cfg_attr(windows, allow(dead_code, reason = "keeping awake is a Mac's (`Machine::this`)"))]
@@ -106,6 +106,7 @@ impl Machine {
     pub(crate) fn plugged_in(&self) -> bool {
         match &self.power {
             Power::Mains => true,
+            #[cfg(target_os = "macos")]
             Power::Pmset => std::process::Command::new("/usr/bin/pmset")
                 .args(["-g", "ps"])
                 .output()
@@ -596,12 +597,9 @@ mod tests {
     use super::*;
 
     fn store() -> (std::path::PathBuf, Store) {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("keep-awake-test-{}-{next}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let store = Store::open(&path).expect("store");
-        (path, store)
+        let dir = crate::test_dir::create(&std::env::temp_dir());
+        let store = Store::open(&dir.join("keep-awake.db")).expect("store");
+        (dir, store)
     }
 
     const LAPTOP: Machine = Machine { available: true, laptop: true, power: Power::Mains, lid: false };

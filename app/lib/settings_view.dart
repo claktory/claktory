@@ -56,6 +56,8 @@ import 'remove_mac.dart';
 import 'report_types.dart' show ReportTypesSettings, reportTypesAvailable;
 import 'org_places.dart' show OrgAccountRows;
 import 'scope.dart';
+import 'security_settings.dart'
+    show SecuritySettings, containmentOffered, securitySection;
 import 'secrets.dart';
 import 'shortcuts.dart' show knowsShortcuts;
 import 'shortcuts_settings.dart';
@@ -1102,6 +1104,23 @@ List<SettingsSection> settingsSectionsOf(
       ],
       children: const [SecretsSettings()],
     ),
+    if (containmentOffered(workspace))
+      SettingsSection(
+        title: 'Security',
+        id: securitySection,
+        group: 2,
+        glyph: lucide('shield'),
+        words: const ['containment', 'contain', 'sandbox', 'commands'],
+        entries: const [
+          SettingEntry("Contain agents' commands", id: 'containment'),
+        ],
+        children: [
+          SettingAnchor(
+            id: 'containment',
+            child: SecuritySettings(workspace: workspace),
+          ),
+        ],
+      ),
     SettingsSection(
       title: 'Devices',
       group: 2,
@@ -3505,6 +3524,9 @@ class _PaneCapState extends State<_PaneCap> with SettingRequests {
 }
 
 /// A switch with its label and a note under it.
+/// A switch with its label and note, as Settings' sections show them.
+typedef SettingSwitch = _Switch;
+
 class _Switch extends StatelessWidget {
   const _Switch({
     required this.label,

@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use iroh_base::{RelayUrl, RelayUrlParseError};
+use iroh_base::{RelayUrl, RelayUrlParseError, SecretKey};
 use serde::{Deserialize, Serialize};
 
 use crate::defaults::DEFAULT_RELAY_QUIC_PORT;
@@ -243,6 +243,62 @@ pub struct RelayConfig {
     /// Set via [`RelayConfig::with_auth_token`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
+    /// Claktory: the `Authorization` header's whole value, made at each
+    /// connection from the endpoint's secret key, in place of the auth
+    /// token's `Bearer`. Set via [`RelayConfig::with_authorization`]; never
+    /// serialized.
+    #[serde(skip)]
+    pub authorization: Option<Authorization>,
+}
+
+/// Claktory: makes a relay connection's `Authorization` header value from
+/// the endpoint's secret key, when it connects (so it can sign the time).
+/// Compared by its tag, what it says rather than when: two made with the
+/// same tag are the same, so a relay map given an equal config again
+/// changes nothing and redials nothing.
+#[derive(Clone)]
+pub struct Authorization {
+    tag: String,
+    make: Arc<dyn Fn(&SecretKey) -> String + Send + Sync>,
+}
+
+impl Authorization {
+    /// The header value for a connection by `key`, now.
+    pub fn header_value(&self, key: &SecretKey) -> String {
+        (self.make)(key)
+    }
+
+    /// What it was made to say, as given to
+    /// [`RelayConfig::with_authorization`].
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+}
+
+impl fmt::Debug for Authorization {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Authorization(..)")
+    }
+}
+
+impl PartialEq for Authorization {
+    fn eq(&self, other: &Self) -> bool {
+        self.tag == other.tag
+    }
+}
+
+impl Eq for Authorization {}
+
+impl PartialOrd for Authorization {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Authorization {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.tag.cmp(&other.tag)
+    }
 }
 
 impl RelayConfig {
@@ -252,6 +308,7 @@ impl RelayConfig {
             url,
             quic,
             auth_token: None,
+            authorization: None,
         }
     }
 
@@ -267,6 +324,24 @@ impl RelayConfig {
         self.auth_token = Some(token.into());
         self
     }
+
+    /// Claktory: has each connection to this relay send `Authorization:`
+    /// with the value `make` gives for the endpoint's secret key then,
+    /// instead of the auth token's `Bearer` (native targets only). `tag`
+    /// names what `make` says (whose, to which relay): configs are equal
+    /// when their tags are, so give a different tag whenever `make` would
+    /// say something else.
+    pub fn with_authorization(
+        mut self,
+        tag: impl Into<String>,
+        make: impl Fn(&SecretKey) -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.authorization = Some(Authorization {
+            tag: tag.into(),
+            make: Arc::new(make),
+        });
+        self
+    }
 }
 
 impl From<RelayUrl> for RelayConfig {
@@ -275,6 +350,7 @@ impl From<RelayUrl> for RelayConfig {
             url: value,
             quic: quic_config(),
             auth_token: None,
+            authorization: None,
         }
     }
 }

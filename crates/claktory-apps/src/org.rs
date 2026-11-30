@@ -4,12 +4,15 @@
 //! host decides nothing here: it only carries the question and the answer.
 
 use factory_protocol::apps::{
-    OrgAnswer, OrgAsk, OrgDecideDevice, OrgDoorPhase, OrgErrorKind, OrgNothing, OrgPublish, OrgRead, frame::Body, org_answer::Answer,
-    org_ask::Ask,
+    OrgAnswer, OrgAsk, OrgDecideDevice, OrgDeploy, OrgDeployRole, OrgDeployState, OrgDoorPhase, OrgErrorKind, OrgNothing, OrgPublish,
+    OrgRead, frame::Body, org_answer::Answer, org_ask::Ask,
 };
 
 use crate::app::State;
-use crate::app::organized::claktory::org::org::{Agent, Belonging, Document, DoorOpen, DoorState, Host, OrgError, Role, WaitingDevice};
+use crate::app::organized::claktory::org::org::{
+    Agent, Belonging, DeployRole, DeployState, Deploying, Document, DoorOpen, DoorState, Host, OrgError, PulledClaktory, PulledList, Role,
+    WaitingDevice,
+};
 
 impl State {
     /// factoryd's answer to `ask`, made in the call running now.
@@ -142,6 +145,69 @@ impl Host for State {
     async fn set_door_grant(&mut self, grant: String) -> wasmtime::Result<Result<(), OrgError>> {
         Ok(match self.org(Ask::SetDoorGrant(grant)).await {
             Ok(Answer::DoorSet(_)) => Ok(()),
+            Ok(_) => Err(unreadable()),
+            Err(error) => Err(error),
+        })
+    }
+
+    async fn pulled(&mut self, topic: String, scope: String) -> wasmtime::Result<Result<Option<PulledList>, OrgError>> {
+        Ok(match self.org(Ask::Pulled(OrgRead { topic, scope })).await {
+            Ok(Answer::Pulled(list)) => Ok(Some(PulledList {
+                current: list.current,
+                signed_at: list.signed_at,
+                every: list.every,
+                claktories: list
+                    .claktories
+                    .into_iter()
+                    .map(|pulled| PulledClaktory {
+                        claktory: pulled.claktory,
+                        holds: pulled.holds,
+                        seen_at: (pulled.seen_at != 0).then_some(pulled.seen_at),
+                        behind: pulled.behind,
+                    })
+                    .collect(),
+            })),
+            Ok(Answer::None(_)) => Ok(None),
+            Ok(_) => Err(unreadable()),
+            Err(error) => Err(error),
+        })
+    }
+
+    async fn deploy(&mut self, name: String, size: String, host: String, role: DeployRole) -> wasmtime::Result<Result<String, OrgError>> {
+        let role = match role {
+            DeployRole::Member => OrgDeployRole::Member,
+            DeployRole::Chat => OrgDeployRole::Chat,
+        };
+        Ok(match self.org(Ask::Deploy(OrgDeploy { name, size, host, role: role.into() })).await {
+            Ok(Answer::Deploying(id)) => Ok(id),
+            Ok(_) => Err(unreadable()),
+            Err(error) => Err(error),
+        })
+    }
+
+    async fn deploys(&mut self) -> wasmtime::Result<Result<Vec<Deploying>, OrgError>> {
+        Ok(match self.org(Ask::Deploys(nothing())).await {
+            Ok(Answer::Deploys(list)) => Ok(list
+                .deploys
+                .into_iter()
+                .map(|deploying| Deploying {
+                    role: match deploying.role() {
+                        OrgDeployRole::Member => DeployRole::Member,
+                        OrgDeployRole::Chat => DeployRole::Chat,
+                    },
+                    state: match deploying.state() {
+                        OrgDeployState::Asking => DeployState::Asking,
+                        OrgDeployState::Started => DeployState::Started,
+                        OrgDeployState::Joined => DeployState::Joined,
+                        OrgDeployState::Failed => DeployState::Failed,
+                    },
+                    id: deploying.id,
+                    name: deploying.name,
+                    host: deploying.host,
+                    why: deploying.why,
+                    at: deploying.at,
+                })
+                .collect()),
             Ok(_) => Err(unreadable()),
             Err(error) => Err(error),
         })

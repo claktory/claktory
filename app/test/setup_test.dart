@@ -5,6 +5,7 @@ import 'package:factory_app/protocol/factory/v1/factory.pb.dart'
 import 'package:factory_app/claktory_problem.dart' show showAddClaktory;
 import 'package:factory_app/controls.dart' show Button;
 import 'package:factory_app/devices.dart' show FactoryChooser;
+import 'package:factory_app/links.dart' show appLinks;
 import 'package:factory_app/name_step.dart' show StepCard;
 import 'package:factory_app/org/join_view.dart' show OrgJoin;
 import 'package:factory_app/scope.dart';
@@ -13,6 +14,7 @@ import 'package:factory_app/shell.dart';
 import 'package:factory_app/update.dart' show AppBuild;
 import 'package:factory_app/zoom.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -757,6 +759,17 @@ void main() {
       );
       expect(setup.stage, SetupStage.choosing);
       expect(find.text('How will you use Claktory?'), findsOneWidget);
+      // On the canvas: never a scrim over the window of a Claktory this
+      // Mac doesn't have yet.
+      final ground = tester.widget<ColoredBox>(
+        find
+            .descendant(
+              of: find.byType(StepCard),
+              matching: find.byType(ColoredBox),
+            )
+            .first,
+      );
+      expect(ground.color.a, 1.0);
       final rows = find.byType(SetupChoice);
       expect(
         [for (final row in tester.widgetList<SetupChoice>(rows)) row.title],
@@ -792,6 +805,55 @@ void main() {
       expect(setup.stage, SetupStage.done);
     });
 
+    testWidgets('the three ways in are reached with Tab in order, none '
+        'focused at first, and Enter or Space opens one', (tester) async {
+      final channel = FakeSetupChannel(
+        results: {
+          'install --check': const InstallResult(result: 'not_installed'),
+          'install': const InstallResult(result: 'installed'),
+        },
+      );
+      final (_, _, setup) = await show(tester, channel, elsewhere: () {});
+      String? focusedRow() {
+        final focus = FocusManager.instance.primaryFocus?.context;
+        if (focus == null) return null;
+        return focus.findAncestorWidgetOfExactType<SetupChoice>()?.title;
+      }
+
+      expect(focusedRow(), isNull);
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      expect(focusedRow(), 'Set up on this Mac');
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      expect(focusedRow(), 'Join an organization');
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      expect(focusedRow(), 'Use a Claktory on another computer');
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pump();
+      expect(focusedRow(), 'Join an organization');
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.pump();
+      expect(find.text('Paste the link your organization gave you.'), findsOne);
+      await tester.tap(find.text('Cancel'));
+      await tester.pump();
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      expect(focusedRow(), 'Set up on this Mac');
+      channel.hold = Completer();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(find.text('Setting up…'), findsWidgets);
+      channel.hold!.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(setup.stage, isNot(SetupStage.choosing));
+    });
+
     testWidgets("an organization's join link opened meanwhile opens Join in "
         'the card, looking the link up, not a dialog over it', (tester) async {
       final channel = FakeSetupChannel(
@@ -816,6 +878,54 @@ void main() {
       expect(tester.widget<OrgJoin>(find.byType(OrgJoin)).link, link);
       await tester.pump(const Duration(seconds: 30));
     });
+
+    testWidgets("a join link Windows opens the app with meanwhile (a slash "
+        "after join, as Windows hands it over) opens Join in the card", (
+      tester,
+    ) async {
+      final channel = FakeSetupChannel(
+        results: {
+          'install --check': const InstallResult(result: 'not_installed'),
+        },
+      );
+      final (_, _, setup) = await show(tester, channel, elsewhere: () {});
+      expect(setup.stage, SetupStage.choosing);
+      appLinks.receive('claktory://join/?link=https://acme.claktory.com/join');
+      await tester.pump();
+      expect(find.byType(SetupChoice), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(StepCard),
+          matching: find.byType(FactoryChooser),
+        ),
+        findsOneWidget,
+      );
+      await tester.pump(const Duration(seconds: 30));
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+    testWidgets("a join link the app was started with opens Join in the "
+        "card once it's asked how it's used, not before", (tester) async {
+      final channel = FakeSetupChannel(
+        results: {
+          'install --check': const InstallResult(result: 'not_installed'),
+        },
+      );
+      appLinks.receive('claktory://join/?link=https://acme.claktory.com/join');
+      final (_, _, setup) = await show(tester, channel, elsewhere: () {});
+      await tester.pump();
+      await tester.pump();
+      expect(setup.stage, SetupStage.choosing);
+      expect(find.byType(SetupChoice), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(StepCard),
+          matching: find.byType(FactoryChooser),
+        ),
+        findsOneWidget,
+      );
+      expect(find.byType(FactoryChooser), findsOneWidget);
+      await tester.pump(const Duration(seconds: 30));
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
     testWidgets('setting up, then a failure with its reason and details', (
       tester,

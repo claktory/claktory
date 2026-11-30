@@ -292,7 +292,7 @@ mod tests {
     }
 
     fn new_vault() -> Vault {
-        let dir = std::env::temp_dir().join(format!("vault-recovery-{}", crypto::hex(&crypto::random::<8>())));
+        let dir = crate::test_dir::create(&std::env::temp_dir());
         Vault::open_or_make(dir.join("vault"))
     }
 

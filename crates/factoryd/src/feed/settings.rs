@@ -130,6 +130,13 @@ pub struct InForce {
     pub domains: Vec<String>,
     /// The organization's Claktories, as its directory lists them.
     pub claktories: Vec<Key>,
+    /// Who owns this Claktory, as its grants say: the person's principal.
+    pub owner: Option<Principal>,
+    /// The people's names by email (lowercased), those that have one.
+    pub names: std::collections::BTreeMap<String, String>,
+    /// The people who may add providers here (`providers`, as the owner
+    /// does), as its grants say: whose own sign-ins stay while they do.
+    pub providers: Vec<Principal>,
 }
 
 impl InForce {
@@ -147,6 +154,13 @@ impl InForce {
             managed: managed(&settings, update.is_some(), role),
             pipes: settings.pipes.map(|pipes| pipes.shown().to_owned()).unwrap_or_default(),
             owner_name: owner_name(documents, here, &people),
+            out: String::new(),
+            provider_kinds: settings.allowed_kinds().map(<[String]>::to_vec).unwrap_or_default(),
+            role: match role {
+                super::Role::Org => "org",
+                super::Role::Member => "member",
+            }
+            .into(),
         };
         InForce {
             role,
@@ -156,6 +170,17 @@ impl InForce {
             emails: people.people.iter().map(|person| person.email.to_ascii_lowercase()).collect(),
             domains: directory.domains.iter().map(|domain| domain.trim_start_matches('@').to_ascii_lowercase()).collect(),
             claktories: directory.places.iter().filter(|place| !place.archived).filter_map(|place| Key::from_hex(&place.id)).collect(),
+            owner: owner(documents, here).and_then(|email| match documents.first() {
+                Some(document) => Key::from_b64(&document.org).and_then(|org| Principal::org_person(&email, org).ok()),
+                None => None,
+            }),
+            names: people
+                .people
+                .iter()
+                .filter(|person| !person.name.trim().is_empty())
+                .map(|person| (person.email.to_ascii_lowercase(), person.name.trim().to_owned()))
+                .collect(),
+            providers: providers(documents, here),
         }
     }
 
@@ -178,24 +203,49 @@ impl InForce {
     }
 }
 
-/// The name of this Claktory's owner, the one person its grants give
-/// `owner` here, as the people list has it; "" when there's none, or no
-/// name is known. Who's connected is cut out later (`grants::workspace`).
-fn owner_name(documents: &[Document], here: Key, people: &super::People) -> String {
-    let Some(grants) =
-        own(documents, "grants", here).and_then(|document| serde_json::from_value::<super::Grants>(document.body.clone()).ok())
-    else {
-        return String::new();
-    };
-    let owner = grants.grants.iter().filter_map(super::GrantRecord::grant).find_map(|grant| match grant {
+/// The email of the Claktory `here`'s owner, the one person its grants
+/// among `documents` give `owner` there; None when there's none.
+pub(super) fn owner(documents: &[Document], here: Key) -> Option<String> {
+    owner_in(&own(documents, "grants", here)?.body, here)
+}
+
+/// The email of the person the `grants` body `grants` gives `owner` of the
+/// Claktory `here`; None when it gives no one.
+pub(super) fn owner_in(grants: &serde_json::Value, here: Key) -> Option<String> {
+    let grants = serde_json::from_value::<super::Grants>(grants.clone()).ok()?;
+    grants.grants.iter().filter_map(super::GrantRecord::grant).find_map(|grant| match grant {
         crate::grants::Grant {
             who: Principal::Person { subject, .. },
             what: crate::grants::What::Bundle(crate::grants::Bundle::Owner),
             place,
         } if place == Place::Claktory(here) => Some(subject),
         _ => None,
-    });
-    let Some(owner) = owner else { return String::new() };
+    })
+}
+
+/// The people the grants among `documents` let add providers on the
+/// Claktory `here`, each once.
+fn providers(documents: &[Document], here: Key) -> Vec<Principal> {
+    let Some(document) = own(documents, "grants", here) else { return Vec::new() };
+    let Ok(grants) = serde_json::from_value::<super::Grants>(document.body.clone()) else { return Vec::new() };
+    let grants: Vec<_> = grants.grants.iter().filter_map(super::GrantRecord::grant).collect();
+    let mut people: Vec<Principal> = grants
+        .iter()
+        .filter(|grant| matches!(grant.who, Principal::Person { issuer: claktory_link::Issuer::Org(_), .. }))
+        .map(|grant| grant.who.clone())
+        .collect();
+    let set = crate::grants::GrantSet::new(grants);
+    people.retain(|who| set.may(who, crate::grants::Permission::Providers, &Place::Claktory(here)) == crate::grants::Decision::Allowed);
+    people.sort_by_key(ToString::to_string);
+    people.dedup();
+    people
+}
+
+/// The name of this Claktory's owner, the one person its grants give
+/// `owner` here, as the people list has it; "" when there's none, or no
+/// name is known. Who's connected is cut out later (`grants::workspace`).
+fn owner_name(documents: &[Document], here: Key, people: &super::People) -> String {
+    let Some(owner) = owner(documents, here) else { return String::new() };
     people
         .people
         .iter()
@@ -217,11 +267,24 @@ impl Pipes {
 }
 
 impl Settings {
+    /// The providers the organization allows here, by id, as its
+    /// `providers.kinds` names them; None when it doesn't say. The one list
+    /// the add-provider picker offers (`OrgHere.provider_kinds`) and signing
+    /// in and using a provider check (`allows`), so they never disagree.
+    pub(crate) fn allowed_kinds(&self) -> Option<&[String]> {
+        self.providers.as_ref()?.kinds.as_deref()
+    }
+
+    /// Whether the organization allows provider `id` here.
+    pub(crate) fn allows(&self, id: &str) -> bool {
+        self.allowed_kinds().is_none_or(|kinds| kinds.iter().any(|kind| kind == id))
+    }
+
     /// The settings `body` holds, field by field: a field that doesn't
     /// read (a value this Claktory doesn't know yet) counts as its
     /// strictest, never as left out, so an organization's newer rule
     /// doesn't open up an older Claktory.
-    fn read(body: &serde_json::Value) -> Settings {
+    pub(super) fn read(body: &serde_json::Value) -> Settings {
         fn field<T: serde::de::DeserializeOwned>(body: &serde_json::Value, name: &str, strictest: T) -> Option<T> {
             match body.get(name) {
                 None | Some(serde_json::Value::Null) => None,
@@ -250,7 +313,7 @@ fn managed(settings: &Settings, update: bool, role: super::Role) -> Vec<String> 
     let providers = settings.providers.as_ref();
     for (key, set) in [
         ("pipes", settings.pipes.is_some()),
-        ("providers.kinds", providers.is_some_and(|providers| providers.kinds.is_some())),
+        ("providers.kinds", settings.allowed_kinds().is_some()),
         ("providers.org_email_only", providers.is_some_and(|providers| providers.org_email_only.is_some())),
         // A member updates only on the organization's word, so one with
         // no update order doesn't update; the org Claktory updates as its
@@ -300,11 +363,12 @@ pub(crate) fn held_back(rules: &Rules, provider: &v1::Provider) -> String {
     };
     let Some(providers) = &in_force.settings.providers else { return String::new() };
     let (org, org_within) = in_force.named();
-    if providers.kinds.as_ref().is_some_and(|kinds| !kinds.contains(&provider.id)) {
+    if !in_force.settings.allows(&provider.id) {
         return format!("{org} doesn't allow {name} here.");
     }
     if providers.org_email_only == Some(true) {
-        for account in &provider.accounts {
+        // The organization chose its seats: its own rule doesn't hold them back.
+        for account in provider.accounts.iter().filter(|account| !account.assigned) {
             let label = &account.label;
             if account.method_id == crate::models::API_KEY && !account.can_sign_out {
                 return format!("{org} allows only its own email addresses here, and a key has none. Remove the key set where Claktory starts ({label}) to use {name}.");
@@ -336,7 +400,7 @@ pub(crate) fn sign_in_refused(rules: &Rules, provider: &v1::Provider, method: &s
         Rules::Organization(in_force) => in_force,
     };
     let providers = in_force.settings.providers.as_ref()?;
-    if providers.kinds.as_ref().is_some_and(|kinds| !kinds.contains(&provider.id)) {
+    if !in_force.settings.allows(&provider.id) {
         return Some(format!("{} doesn't allow {name} here.", in_force.named().0));
     }
     (providers.org_email_only == Some(true) && method == crate::models::API_KEY)
@@ -621,6 +685,9 @@ mod tests {
             emails: vec!["bo@contractor.io".into()],
             domains: vec!["urcompany.com".into()],
             claktories: vec![Key([7; 32])],
+            owner: None,
+            names: Default::default(),
+            providers: Vec::new(),
         }
     }
 

@@ -565,6 +565,50 @@ async fn call(factory: &Arc<Factory>, app: &str, tool: &str, args: &serde_json::
     }
 }
 
+/// Claktory itself calls `tool` of the org app, the app holding the
+/// organization's role here, to carry out what `who` asked for: the app
+/// is held to `who`'s grants, and what it publishes is theirs in History.
+pub(crate) async fn call_org_app(
+    factory: &Arc<Factory>,
+    tool: &str,
+    args: &serde_json::Value,
+    who: claktory_link::Principal,
+) -> Result<String, String> {
+    let app = org::roles(factory)
+        .into_iter()
+        .find(|(_, role)| *role == bundle::OrgRole::Org)
+        .map(|(app, _)| app)
+        .ok_or("The organization's app isn't installed.")?;
+    let host = {
+        let state = factory.apps.state();
+        let running = state.apps.get(&app).is_some_and(|runtime| runtime.running);
+        match (&state.host, running) {
+            (Some(host), true) => host.clone(),
+            _ => return Err("The organization's app isn't running now.".to_owned()),
+        }
+    };
+    let driver = org::Driver { app: app.clone(), who, reads_only: false, surface: None, device: None };
+    let driven = org::drive(factory, driver);
+    let asked = wire::Call {
+        app_id: app,
+        tool: tool.to_owned(),
+        args: args.to_string(),
+        caller: String::new(),
+        caller_project: String::new(),
+        caller_admin: false,
+        caller_tainted: false,
+        driven: driven.token,
+    };
+    let answer = host.ask(Body::Call(asked), CALL_DEADLINE).await;
+    drop(driven);
+    match answer? {
+        Body::CallResult(result) if result.is_error => Err(result.text),
+        Body::CallResult(result) => Ok(result.text),
+        Body::Done(done) => Err(if done.error.is_empty() { "The organization's app didn't answer.".to_owned() } else { done.error }),
+        _ => Err("The organization's app answered something Claktory can't read.".to_owned()),
+    }
+}
+
 // ---- Running them ----
 
 impl Factory {

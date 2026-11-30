@@ -5,7 +5,7 @@
 
 use crate::common::{Client, View, apply_request, create_agent, create_project, send_message, start, temp_dir};
 use factory_protocol::v1::{self, AgentStatus, client_message::Body as Request, entry::Kind};
-use factoryd::authority::{REAL_SIGN_IN, VAULT_HOLDS_SECRETS, nothing_real, test_person_may_for_tests};
+use factoryd::authority::{REAL_CLAKTORY_REACHABLE, REAL_SIGN_IN, VAULT_HOLDS_SECRETS, nothing_real, test_person_may_for_tests};
 use serde_json::json;
 
 fn idle(view: &View) -> bool {
@@ -32,6 +32,7 @@ fn approve(seq: u64) -> Request {
 async fn the_test_person_answers_a_question_but_never_executes_a_command() {
     let dir = temp_dir();
     let (addr, factory) = start(&dir).await;
+    factoryd::sandbox::set_user_home_for_test(&factory, &dir.join("user"));
     factoryd::browser_host::persons_data_deleted_for_test(factory.home().root());
     let (mut client, workspace, _) = Client::connect(addr).await;
     let mut view = View { workspace, ..View::default() };
@@ -55,6 +56,7 @@ async fn the_test_person_answers_a_question_but_never_executes_a_command() {
 async fn the_test_person_is_turned_away_while_the_vault_or_the_browser_holds_something_real() {
     let dir = temp_dir();
     let (addr, factory) = start(&dir).await;
+    factoryd::sandbox::set_user_home_for_test(&factory, &dir.join("user"));
     let home = factory.home().root().to_owned();
     assert_eq!(nothing_real(&home), Err(REAL_SIGN_IN), "the person's own browser, never read, may be signed in anywhere");
     factoryd::browser_host::persons_data_deleted_for_test(&home);
@@ -77,4 +79,54 @@ async fn the_test_person_is_turned_away_while_the_vault_or_the_browser_holds_som
     assert_eq!(nothing_real(&home), Err(VAULT_HOLDS_SECRETS));
     let after = test_person_may_for_tests(&factory, &send_message("builder", "Carry on.")).await;
     assert_eq!(after, Err(VAULT_HOLDS_SECRETS), "a connection let in before is refused too");
+}
+
+/// Mode bits for `path`.
+fn chmod(path: &std::path::Path, mode: u32) {
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).expect("chmod");
+}
+
+/// What this Claktory reads or writes for the test person it would read or
+/// write in the person's own Claktory too, wherever it can reach it: so the
+/// test person is let in only while none of that Claktory's keys can be
+/// opened here and its settings can't be opened to write, as from a
+/// Claktory started by a contained command. Looking writes nothing there.
+#[tokio::test]
+async fn the_test_person_is_turned_away_while_this_claktory_can_reach_the_persons_own() {
+    let dir = temp_dir();
+    let (_addr, factory) = start(&dir).await;
+    let home = factory.home().root().to_owned();
+    factoryd::browser_host::persons_data_deleted_for_test(&home);
+    let user = dir.join("user");
+    factoryd::sandbox::set_user_home_for_test(&factory, &user);
+    assert_eq!(nothing_real(&home), Ok(()), "the person has no Claktory of their own here");
+
+    let theirs = user.join(".factory");
+    std::fs::create_dir_all(theirs.join("remote")).expect("their remote folder");
+    std::fs::write(theirs.join("remote/iroh.key"), "their key").expect("their key");
+    std::fs::write(theirs.join("auth.json"), "{}").expect("their sign-ins");
+    std::fs::write(theirs.join("config.json"), "{}").expect("their settings");
+    let settings_before = std::fs::metadata(theirs.join("config.json")).and_then(|meta| meta.modified()).expect("mtime");
+    assert_eq!(nothing_real(&home), Err(REAL_CLAKTORY_REACHABLE), "their keys can be read");
+    let carry_on = send_message("builder", "Carry on.");
+    assert_eq!(test_person_may_for_tests(&factory, &carry_on).await, Err(REAL_CLAKTORY_REACHABLE), "on a connection let in before too");
+
+    chmod(&theirs.join("remote"), 0o000);
+    if std::fs::File::open(theirs.join("remote")).is_ok() {
+        chmod(&theirs.join("remote"), 0o700);
+        return;
+    }
+    assert_eq!(nothing_real(&home), Err(REAL_CLAKTORY_REACHABLE), "their sign-ins can still be read");
+    chmod(&theirs.join("auth.json"), 0o000);
+    assert_eq!(nothing_real(&home), Err(REAL_CLAKTORY_REACHABLE), "their settings can still be written");
+    chmod(&theirs.join("config.json"), 0o444);
+    assert_eq!(nothing_real(&home), Ok(()), "nothing of theirs within reach");
+    assert_eq!(test_person_may_for_tests(&factory, &carry_on).await, Ok(()));
+
+    chmod(&theirs.join("config.json"), 0o644);
+    assert_eq!(std::fs::read_to_string(theirs.join("config.json")).expect("their settings"), "{}");
+    let settings_after = std::fs::metadata(theirs.join("config.json")).and_then(|meta| meta.modified()).expect("mtime");
+    assert_eq!(settings_after, settings_before, "looking wrote nothing there");
+    chmod(&theirs.join("remote"), 0o700);
+    chmod(&theirs.join("auth.json"), 0o600);
 }

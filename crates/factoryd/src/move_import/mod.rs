@@ -35,13 +35,13 @@ pub mod receive;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::home::Home;
+use crate::programs::Program;
 use crate::store::query;
 use crate::transcript::now_ms;
 use crate::uploads::available as free_bytes;
@@ -836,7 +836,11 @@ fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
         #[cfg(windows)]
         return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, format!("{} is a link, which isn't copied on Windows", from.display())));
     } else {
-        std::fs::copy(from, to)?;
+        #[cfg(unix)]
+        let mode = Some(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o7777);
+        #[cfg(not(unix))]
+        let mode = None;
+        crate::factory::replace_with(to, mode, |out| std::io::copy(&mut crate::factory::open_no_link(from)?, out).map(drop))?;
     }
     Ok(())
 }
@@ -1072,13 +1076,25 @@ fn switch(home: &Home, state: &mut State, bundle: &Path) -> Result<(), ImportErr
 
 // ---- 5. folders ----
 
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["-c", "core.hooksPath=/dev/null"])
-        .args(args)
-        .output()
+/// git as the import runs it: while the home it
+/// makes contains agents' commands, one only an administrator could have put
+/// there, or else inside the sandbox (`crate::programs`). A repository can
+/// come inside a plain folder, `.git` and all, as an agent left it.
+fn import_git(home: &Home) -> Result<Program, ImportError> {
+    let containing = crate::sandbox::containing_at(home) || crate::sandbox::contains_at(home);
+    crate::programs::find_as(home, "git", containing).map_err(ImportError::Failed)
+}
+
+/// git in `dir` as `run` says, with nothing of the repository's that runs
+/// a program (`crate::trees::SAFE_GIT`), and outside the sandbox while
+/// agents' commands are contained, none of its filters either
+/// (`crate::trees::no_filters`).
+fn git(dir: &Path, args: &[&str], run: &Program) -> Result<String, String> {
+    let filters = if matches!(run, Program::Trusted(_)) { crate::trees::no_filters(dir, run)? } else { Vec::new() };
+    let output = run
+        .output(|command| {
+            command.args(crate::trees::SAFE_GIT).arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0").envs(filters).args(args);
+        })
         .map_err(|error| format!("git can't run: {error}"))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
@@ -1119,25 +1135,26 @@ fn restore_folder(home: &Home, state: &mut State, folder: &Folder, map: &PathMap
     let part = |name: &Option<String>| name.as_deref().map(|name| bundle.join(name)).filter(|path| path.exists());
     let made = |error: String| ImportError::Failed(format!("Can't make {} again: {error}", to.display()));
     if folder.kind == "git" {
-        git(&to, &["init", "-q"]).map_err(made)?;
+        let run = &import_git(home)?;
+        git(&to, &["init", "-q"], run).map_err(made)?;
         if let Some(repo) = part(&folder.bundle) {
             let repo = repo.to_string_lossy();
-            git(&to, &["fetch", "-q", "--update-head-ok", &repo, "refs/*:refs/*"]).map_err(made)?;
+            git(&to, &["fetch", "-q", "--update-head-ok", &repo, "refs/*:refs/*"], run).map_err(made)?;
             if folder.branch.is_empty() {
-                git(&to, &["checkout", "-q", "--detach", &folder.head]).map_err(made)?;
+                git(&to, &["checkout", "-q", "--detach", &folder.head], run).map_err(made)?;
             } else {
-                git(&to, &["symbolic-ref", "HEAD", &format!("refs/heads/{}", folder.branch)]).map_err(made)?;
-                git(&to, &["reset", "-q", "--hard"]).map_err(made)?;
+                git(&to, &["symbolic-ref", "HEAD", &format!("refs/heads/{}", folder.branch)], run).map_err(made)?;
+                git(&to, &["reset", "-q", "--hard"], run).map_err(made)?;
             }
         } else if !folder.branch.is_empty() {
-            git(&to, &["symbolic-ref", "HEAD", &format!("refs/heads/{}", folder.branch)]).map_err(made)?;
+            git(&to, &["symbolic-ref", "HEAD", &format!("refs/heads/{}", folder.branch)], run).map_err(made)?;
         }
         for remote in &folder.remotes {
             // A remote the bundle's refs named is there already.
-            let _ = git(&to, &["remote", "add", &remote.name, &remote.url]);
+            let _ = git(&to, &["remote", "add", &remote.name, &remote.url], run);
         }
         if let Some(patch) = part(&folder.patch) {
-            git(&to, &["apply", "--binary", "--whitespace=nowarn", &patch.to_string_lossy()]).map_err(made)?;
+            git(&to, &["apply", "--binary", "--whitespace=nowarn", &patch.to_string_lossy()], run).map_err(made)?;
         }
         if let Some(untracked) = part(&folder.untracked) {
             copy_into(&untracked, &to).map_err(|error| made(error.to_string()))?;
@@ -1183,26 +1200,28 @@ fn restore_checkout(home: &Home, checkout: &Checkout, map: &PathMap, bundle: &Pa
     let Ok(plan) = crate::trees::plan(home, &checkout.agent, &tree_source(home, checkout, &repo)) else {
         return Ok(format!("Your own checkout wasn't made again: {} isn't a repository here.", repo.display()));
     };
+    let run = &import_git(home)?;
     // A home of another name has other branch names: the agent's branch
     // carries on under this home's.
-    if plan.branch != checkout.branch && git(&repo, &["rev-parse", "--verify", "-q", &format!("refs/heads/{}", plan.branch)]).is_err() {
-        let _ = git(&repo, &["branch", "-m", &checkout.branch, &plan.branch]);
+    if plan.branch != checkout.branch && git(&repo, &["rev-parse", "--verify", "-q", &format!("refs/heads/{}", plan.branch)], run).is_err() {
+        let _ = git(&repo, &["branch", "-m", &checkout.branch, &plan.branch], run);
     }
     let tree = plan.tree.clone();
     // Made again whole, so a patch is never applied twice.
-    let _ = git(&repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]);
+    let _ = git(&repo, &["worktree", "remove", "--force", &tree.to_string_lossy()], run);
     let _ = std::fs::remove_dir_all(&tree);
     let _ = std::fs::remove_file(tree.with_extension("json"));
-    let _ = git(&repo, &["worktree", "prune"]);
-    crate::trees::ensure(&plan).map_err(|error| ImportError::Failed(format!("Can't make {}'s checkout again: {error}", checkout.agent)))?;
+    let _ = git(&repo, &["worktree", "prune"], run);
+    crate::trees::ensure(&plan, run).map_err(|error| ImportError::Failed(format!("Can't make {}'s checkout again: {error}", checkout.agent)))?;
     let part = |name: &Option<String>| name.as_deref().map(|name| bundle.join(name)).filter(|path| path.exists());
     let mut said = format!("Your checkout is at {}, on {}", tree.display(), plan.branch);
     if let Some(patch) = part(&checkout.patch) {
-        match git(&tree, &["apply", "--binary", "--whitespace=nowarn", &patch.to_string_lossy()]) {
+        match git(&tree, &["apply", "--binary", "--whitespace=nowarn", &patch.to_string_lossy()], run) {
             Ok(_) => said.push_str(", with your uncommitted changes"),
             Err(error) => {
                 let kept = tree.with_extension("moved.patch");
-                std::fs::copy(&patch, &kept).map_err(|error| failed("Can't keep the checkout's changes", error))?;
+                crate::factory::replace_with(&kept, None, |out| std::io::copy(&mut std::fs::File::open(&patch)?, out).map(drop))
+                    .map_err(|error| failed("Can't keep the checkout's changes", error))?;
                 tracing::warn!(agent = %checkout.agent, %error, "a checkout's changes didn't apply");
                 let _ = write!(said, ". Your uncommitted changes didn't apply to it; they're kept at {}", kept.display());
             }
@@ -1398,6 +1417,8 @@ fn verify(home: &Home, manifest: &Manifest, map: &PathMap) -> Result<(), ImportE
 }
 
 fn finish(home: &Home, manifest: &Manifest, state: &State) -> Result<(), ImportError> {
+    // The conversations brought in are taken as they are at their first read.
+    crate::transcript::seal::adopt_all(home.root());
     if let Ok(db) = Connection::open(home.db_path()) {
         let _ =
             db.execute("UPDATE moves SET finished = ?2 WHERE export_id = ?1 AND finished IS NULL", params![manifest.export_id, now_ms()]);

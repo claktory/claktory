@@ -1,0 +1,66 @@
+# Claktory's AppArmor profile for a Claktory in a container (interface 10).
+# Docker's own (docker-default, moby/profiles apparmor/template.go at
+# 9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae) with one change: instead of
+# `deny mount,`, the mounts that contain an agent's command, which happen
+# inside a user and mount namespace of its own (factoryd's sandbox/linux.rs):
+# its root made a slave, folders bound and remounted read-only, sockets
+# covered with /dev/null and folders with a small tmpfs. Outside such a
+# namespace the container has no CAP_SYS_ADMIN, so the kernel refuses them
+# anyway. With AppArmor 4, `userns,` lets factoryd make that namespace where
+# kernel.apparmor_restrict_unprivileged_userns is on (Ubuntu 23.10 and later).
+#include <tunables/global>
+
+profile claktory-member flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  network,
+  #ABI4  unix,
+  deny network ax25,
+  deny network ipx,
+  deny network appletalk,
+  deny network netrom,
+  deny network rose,
+  deny network econet,
+  deny network atmsvc,
+  deny network irda,
+  deny network wanpipe,
+  deny network isdn,
+  deny network caif,
+  deny network alg,
+  deny network vsock,
+  capability,
+  file,
+  umount,
+  #ABI4  userns,
+
+  deny @{PROC}/* w,
+  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,
+  deny @{PROC}/sys/[^k]** w,
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+
+  mount options=(rw, rslave) -> /,
+  mount options=(rw, rbind) -> /**,
+  mount options=(rw, bind) -> /**,
+  mount fstype=tmpfs options=(rw, nosuid, nodev, noexec) tmpfs -> /**,
+  remount /**,
+
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+
+  signal (receive) peer=unconfined,
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  signal (receive) peer=docker-default,
+  signal (send,receive) peer=claktory-member,
+  signal (send,receive) peer="claktory-member//&unconfined",
+  ptrace (trace,tracedby,read,readby) peer=claktory-member,
+  ptrace (trace,tracedby,read,readby) peer="claktory-member//&unconfined",
+}

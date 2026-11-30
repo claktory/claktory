@@ -1226,188 +1226,162 @@ class _MessageBoxState extends State<MessageBox> {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           _Attachments(boxKey: target.key),
-                          ConstrainedBox(
-                            constraints: BoxConstraints(minHeight: row),
-                            child: Row(
-                              crossAxisAlignment: CrossAxisAlignment.end,
-                              children: [
-                                Expanded(
-                                  child: recording
-                                      ? Container(
-                                          constraints: BoxConstraints(
-                                            minHeight: row,
-                                          ),
-                                          alignment: Alignment.centerLeft,
-                                          child: Focus(
-                                            focusNode: _recordingFocus,
-                                            onKeyEvent: _onRecordingKey,
-                                            child: RecordingStrip(
-                                              voice: _voice,
-                                              onCancel: _cancelVoice,
-                                              // Send in the strip, so the
-                                              // waveform centers on the
-                                              // whole row.
-                                              // The box's padding is
-                                              // more at the start.
-                                              shift: -(Space.m - Space.xs) / 2,
-                                              trailing: _voice.recording
-                                                  ? Button(
-                                                      // With something
-                                                      // written, it's added
-                                                      // to that.
-                                                      label: _hasDraft
-                                                          ? 'Add'
-                                                          : 'Send',
-                                                      primary: true,
-                                                      onPressed: _sendVoice,
-                                                    )
-                                                  : null,
-                                            ),
-                                          ),
-                                        )
-                                      : blocked == null
-                                      // One field to a screen reader, as big
-                                      // as this row, not the pane around it.
-                                      ? TextFieldBox(
-                                          focusNode: _focus,
-                                          child: Container(
+                          if (blocked != null)
+                            _Blocked(blocked, row: row)
+                          else
+                            ConstrainedBox(
+                              constraints: BoxConstraints(minHeight: row),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                children: [
+                                  Expanded(
+                                    child: recording
+                                        ? Container(
                                             constraints: BoxConstraints(
                                               minHeight: row,
                                             ),
                                             alignment: Alignment.centerLeft,
-                                            padding: const EdgeInsets.symmetric(
-                                              vertical: 4.5,
+                                            child: Focus(
+                                              focusNode: _recordingFocus,
+                                              onKeyEvent: _onRecordingKey,
+                                              child: RecordingStrip(
+                                                voice: _voice,
+                                                onCancel: _cancelVoice,
+                                                // Send in the strip, so the
+                                                // waveform centers on the
+                                                // whole row.
+                                                // The box's padding is
+                                                // more at the start.
+                                                shift:
+                                                    -(Space.m - Space.xs) / 2,
+                                                trailing: _voice.recording
+                                                    ? Button(
+                                                        // With something
+                                                        // written, it's added
+                                                        // to that.
+                                                        label: _hasDraft
+                                                            ? 'Add'
+                                                            : 'Send',
+                                                        primary: true,
+                                                        onPressed: _sendVoice,
+                                                      )
+                                                    : null,
+                                              ),
                                             ),
-                                            child: TextField(
-                                              controller: _text,
-                                              focusNode: _focus,
-                                              placeholder: target.placeholder,
-                                              semanticsLabel: target.label,
-                                              // On a touch screen (a phone, an
-                                              // iPad) the keyboard would cover
-                                              // the conversation at once.
-                                              autofocus:
-                                                  widget.autofocus &&
-                                                  !touchFirst(context),
-                                              minLines: 1,
-                                              maxLines: 12,
-                                              bordered: false,
-                                            ),
-                                          ),
-                                        )
-                                      // Sending couldn't work, so don't offer to.
-                                      : Container(
-                                          constraints: BoxConstraints(
-                                            minHeight: row,
-                                          ),
-                                          alignment: Alignment.centerLeft,
-                                          child: Text(
-                                            blocked.why,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TypeScale.of(context).body
-                                                .copyWith(
-                                                  color: palette.textMuted,
-                                                ),
-                                          ),
-                                        ),
-                                ),
-                                // At the end of the row, level with the last
-                                // line: what it's doing, and what can be done.
-                                ConstrainedBox(
-                                  constraints: touch
-                                      ? BoxConstraints(minHeight: row)
-                                      : const BoxConstraints.tightFor(
-                                          height: _composerRow,
-                                        ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      if (blocked == null &&
-                                          target.takesFiles &&
-                                          !recording) ...[
-                                        const SizedBox(width: Space.xs),
-                                        GlyphButton(
-                                          key: _attachButton,
-                                          label: 'Attach files',
-                                          active: false,
-                                          onTap: _pick,
-                                          glyph: (color) => ExtensionGlyph(
-                                            icon: 'paperclip',
-                                            name: 'Attach files',
-                                            color: color,
-                                          ),
-                                        ),
-                                      ],
-                                      // One voice note to a message: no mic
-                                      // while the box has one.
-                                      // Recording, Send is in the strip.
-                                      if (voice &&
-                                          !_voice.recording &&
-                                          (recording || _note == null)) ...[
-                                        const SizedBox(width: Space.xs),
-                                        KeyedSubtree(
-                                          key: _deskMicKey,
-                                          child: _MicButton(
-                                            unavailable: voiceUnavailable(
-                                              workspace.speechModel,
-                                            ),
-                                            starting: _voice.starting,
-                                            onTap: _record,
-                                          ),
-                                        ),
-                                      ],
-                                      // A phone has no Enter key; an
-                                      // iPad has one only with a hardware
-                                      // keyboard (the on-screen Return
-                                      // adds a line), so Send is there
-                                      // while it's not.
-                                      if (touch &&
-                                          blocked == null &&
-                                          !recording)
-                                        ListenableBuilder(
-                                          listenable: Listenable.merge([
-                                            _text,
-                                            AppScope.of(context).attachments,
-                                            hardwareKeyboard,
-                                          ]),
-                                          builder: (context, _) =>
-                                              !phone && hardwareKeyboard.value
-                                              ? const SizedBox.shrink()
-                                              : Padding(
-                                                  padding:
-                                                      const EdgeInsets.only(
-                                                        left: Space.s,
-                                                      ),
-                                                  child: Button(
-                                                    label: 'Send',
-                                                    primary: true,
-                                                    onPressed: _canSend
-                                                        ? _send
-                                                        : null,
+                                          )
+                                        // One field to a screen reader, as big
+                                        // as this row, not the pane around it.
+                                        : TextFieldBox(
+                                            focusNode: _focus,
+                                            child: Container(
+                                              constraints: BoxConstraints(
+                                                minHeight: row,
+                                              ),
+                                              alignment: Alignment.centerLeft,
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    vertical: 4.5,
                                                   ),
-                                                ),
-                                        ),
-                                      if (blocked != null)
-                                        for (final action
-                                            in blocked.actions) ...[
-                                          SizedBox(
-                                            width: action.primary
-                                                ? Space.xs
-                                                : Space.s,
+                                              child: TextField(
+                                                controller: _text,
+                                                focusNode: _focus,
+                                                placeholder: target.placeholder,
+                                                semanticsLabel: target.label,
+                                                // On a touch screen (a phone, an
+                                                // iPad) the keyboard would cover
+                                                // the conversation at once.
+                                                autofocus:
+                                                    widget.autofocus &&
+                                                    !touchFirst(context),
+                                                minLines: 1,
+                                                maxLines: 12,
+                                                bordered: false,
+                                              ),
+                                            ),
                                           ),
-                                          Button(
-                                            label: action.label,
-                                            primary: action.primary,
-                                            onPressed: action.onPressed,
+                                  ),
+                                  // At the end of the row, level with the last
+                                  // line: what it's doing, and what can be done.
+                                  ConstrainedBox(
+                                    constraints: touch
+                                        ? BoxConstraints(minHeight: row)
+                                        : const BoxConstraints.tightFor(
+                                            height: _composerRow,
+                                          ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (blocked == null &&
+                                            target.takesFiles &&
+                                            !recording) ...[
+                                          const SizedBox(width: Space.xs),
+                                          GlyphButton(
+                                            key: _attachButton,
+                                            label: 'Attach files',
+                                            active: false,
+                                            onTap: _pick,
+                                            glyph: (color) => ExtensionGlyph(
+                                              icon: 'paperclip',
+                                              name: 'Attach files',
+                                              color: color,
+                                            ),
                                           ),
                                         ],
-                                    ],
+                                        // One voice note to a message: no mic
+                                        // while the box has one.
+                                        // Recording, Send is in the strip.
+                                        if (voice &&
+                                            !_voice.recording &&
+                                            (recording || _note == null)) ...[
+                                          const SizedBox(width: Space.xs),
+                                          KeyedSubtree(
+                                            key: _deskMicKey,
+                                            child: _MicButton(
+                                              unavailable: voiceUnavailable(
+                                                workspace.speechModel,
+                                              ),
+                                              starting: _voice.starting,
+                                              onTap: _record,
+                                            ),
+                                          ),
+                                        ],
+                                        // A phone has no Enter key; an
+                                        // iPad has one only with a hardware
+                                        // keyboard (the on-screen Return
+                                        // adds a line), so Send is there
+                                        // while it's not.
+                                        if (touch &&
+                                            blocked == null &&
+                                            !recording)
+                                          ListenableBuilder(
+                                            listenable: Listenable.merge([
+                                              _text,
+                                              AppScope.of(context).attachments,
+                                              hardwareKeyboard,
+                                            ]),
+                                            builder: (context, _) =>
+                                                !phone && hardwareKeyboard.value
+                                                ? const SizedBox.shrink()
+                                                : Padding(
+                                                    padding:
+                                                        const EdgeInsets.only(
+                                                          left: Space.s,
+                                                        ),
+                                                    child: Button(
+                                                      label: 'Send',
+                                                      primary: true,
+                                                      onPressed: _canSend
+                                                          ? _send
+                                                          : null,
+                                                    ),
+                                                  ),
+                                          ),
+                                      ],
+                                    ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
-                          ),
                         ],
                       ),
                     ),
@@ -1420,6 +1394,42 @@ class _MessageBoxState extends State<MessageBox> {
       ),
     );
   }
+}
+
+/// Why nothing can be sent, in the field's place, and what to do about it
+/// at the row's end; where the two don't fit side by side (a narrow window
+/// at a large text size), the actions go under it, wrapping as they need.
+class _Blocked extends StatelessWidget {
+  const _Blocked(this.blocked, {required this.row});
+
+  final MessageBlocked blocked;
+  final double row;
+
+  @override
+  Widget build(BuildContext context) => ActionLine(
+    lead: Container(
+      constraints: BoxConstraints(minHeight: row),
+      alignment: Alignment.centerLeft,
+      child: Text(
+        blocked.why,
+        style: TypeScale.of(context).body
+            .copyWith(color: Palette.of(context).textMuted),
+      ),
+    ),
+    action: Wrap(
+      spacing: Space.s,
+      runSpacing: Space.s,
+      alignment: WrapAlignment.end,
+      children: [
+        for (final action in blocked.actions)
+          Button(
+            label: action.label,
+            primary: action.primary,
+            onPressed: action.onPressed,
+          ),
+      ],
+    ),
+  );
 }
 
 /// A voice message recorded from a [MessageBox] for [target]: it

@@ -3,12 +3,18 @@
 //! watched here and their ends reported home, and a task stopped when home
 //! says.
 //!
+//! Each command runs contained when home's request says to, or home said
+//! last that it contains its agents' commands (`Here::contain`): in the
+//! agent's sandbox there (`sandbox::worker_profile`), refused when this
+//! computer can't contain it. Turned on, what runs here uncontained stops.
+//!
 //! A command's secrets come with its call alone and live only in its
 //! process's environment (and its file secrets' 0600 files, removed when it
 //! ends); this computer keeps none of them, and its log holds none.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use factory_agent::secrets::{Redaction, Redactor, SecretVariable, Secrets};
@@ -25,9 +31,14 @@ use crate::locking::lock;
 /// has yet to tell home.
 pub(crate) struct Here {
     /// The worker's folder.
-    dir: PathBuf,
-    /// The tasks it watches, by agent and task: each one's process group.
-    watched: Mutex<HashMap<(String, String), u32>>,
+    pub(super) dir: PathBuf,
+    /// The tasks it watches, by agent and task: each one's process group,
+    /// and whether it runs contained.
+    watched: Mutex<HashMap<(String, String), (u32, bool)>>,
+    /// Whether home contains its agents' commands, as it said last.
+    contain: AtomicBool,
+    /// Tasks it stops because they run uncontained: their end says so.
+    stopping: Mutex<HashSet<(String, String)>>,
     /// Reports not sent yet, kept while the link is down.
     reports: Mutex<VecDeque<wire::Report>>,
     more: tokio::sync::Notify,
@@ -39,6 +50,12 @@ pub(crate) struct Here {
     /// It joined as a host: it runs whole Claktories, so none of an
     /// agent's requests.
     host: bool,
+    /// It moved to another home (`deploy::Op::Rehome`): the link to this
+    /// one ends, and the worker starts again with the new one.
+    moved: std::sync::atomic::AtomicBool,
+    moving: tokio::sync::Notify,
+    /// This computer's build slots for its agents' heavy jobs.
+    slots: Arc<crate::heavy::Slots>,
 }
 
 /// How many tool calls' ids the worker keeps.
@@ -63,12 +80,56 @@ impl Here {
         Arc::new(Here {
             dir: dir.to_path_buf(),
             watched: Mutex::default(),
+            contain: AtomicBool::new(false),
+            stopping: Mutex::default(),
             reports: Mutex::default(),
             more: tokio::sync::Notify::new(),
             taken: Mutex::new(Taken { ids: read_taken(&taken_file(dir)), appended: 0 }),
             calls: std::sync::atomic::AtomicUsize::new(0),
             host,
+            moved: std::sync::atomic::AtomicBool::new(false),
+            moving: tokio::sync::Notify::new(),
+            slots: crate::heavy::Slots::new(crate::heavy::automatic()),
         })
+    }
+
+    /// Whether to contain what a request starts that says `asked`: as it
+    /// says, or as home said last, whichever contains.
+    pub(crate) fn contains(&self, asked: bool) -> bool {
+        asked || self.contain.load(Ordering::SeqCst)
+    }
+
+    /// Home contains its agents' commands from now on (`on`), or not.
+    /// Turned on, the tasks and watches here that run uncontained stop,
+    /// each task's end saying why. Whether this computer can contain them
+    /// is reported home.
+    pub(crate) fn set_contain(&self, on: bool) {
+        self.contain.store(on, Ordering::SeqCst);
+        if on {
+            let uncontained: Vec<((String, String), u32)> =
+                lock(&self.watched).iter().filter(|(_, (_, contained))| !contained).map(|(key, (pid, _))| (key.clone(), *pid)).collect();
+            for (key, pid) in uncontained {
+                lock(&self.stopping).insert(key);
+                factory_agent::tools::bash::stop_group(pid);
+            }
+            super::checks::stop_uncontained(&self.dir);
+        }
+    }
+
+    /// How a task that ended reports: stopped as it ran uncontained, when
+    /// it was.
+    fn ended(&self, agent: &str, mut done: factory_agent::tools::bash::Finished) -> wire::Report {
+        if lock(&self.stopping).remove(&(agent.to_owned(), done.id.clone())) {
+            done.status = format!("stopped by {}", crate::sandbox::STOPPED_BY);
+        }
+        wire::Report::TaskFinished { agent: agent.to_owned(), finished: done.into() }
+    }
+
+    /// How this computer is, for home.
+    async fn status(&self) -> wire::Report {
+        let dir = self.dir.clone();
+        let containing = tokio::task::spawn_blocking(move || containing(&dir)).await.unwrap_or_default();
+        wire::Report::Status { disk_free: crate::uploads::available(&self.dir).unwrap_or(0), containing }
     }
 
     /// Takes the call `id`: false when it took it already, here or before
@@ -116,6 +177,17 @@ impl Here {
         }
     }
 
+    /// Its new home is kept: the link to the old one ends.
+    pub(crate) fn rehomed(&self) {
+        self.moved.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.moving.notify_one();
+    }
+
+    /// Whether it moved to another home since it started.
+    pub(crate) fn has_moved(&self) -> bool {
+        self.moved.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub(crate) fn report(&self, report: wire::Report) {
         lock(&self.reports).push_back(report);
         self.more.notify_one();
@@ -123,7 +195,8 @@ impl Here {
 
     /// This computer was removed from its Claktory: its agents' tasks stop.
     pub(crate) fn stop_all(&self) {
-        for pid in lock(&self.watched).drain().map(|(_, pid)| pid) {
+        for ((agent, task), (pid, _)) in lock(&self.watched).drain() {
+            self.slots.cancel(&agent, &task);
             factory_agent::tools::bash::stop_group(pid);
         }
         super::checks::stop_all(&self.dir);
@@ -144,6 +217,13 @@ impl Here {
     fn record(&self, agent: &str, task: &str) -> PathBuf {
         self.records(agent).join(format!("{task}.task"))
     }
+}
+
+/// Whether the worker in `dir` can contain its agents' commands now, as
+/// it tells home.
+pub(crate) fn containing(dir: &Path) -> wire::Containing {
+    let availability = crate::sandbox::worker_availability(dir);
+    wire::Containing { able: availability.why.is_none(), why: availability.why, setup: availability.setup }
 }
 
 fn taken_file(dir: &Path) -> PathBuf {
@@ -179,7 +259,7 @@ pub(crate) fn plain_id(agent: &str) -> bool {
 /// Keeps the link: serves home's requests, sends what there is to report
 /// and how this computer is now and then, until the link ends.
 pub(crate) async fn keep(connection: &Connection, here: &Arc<Here>) {
-    here.report(wire::Report::Status { disk_free: crate::uploads::available(&here.dir).unwrap_or(0) });
+    here.report(here.status().await);
     let mut status = tokio::time::interval(super::STATUS_EVERY);
     status.tick().await;
     loop {
@@ -190,8 +270,12 @@ pub(crate) async fn keep(connection: &Connection, here: &Arc<Here>) {
                 }
                 Err(_) => return,
             },
-            _ = status.tick() => here.report(wire::Report::Status { disk_free: crate::uploads::available(&here.dir).unwrap_or(0) }),
+            _ = status.tick() => here.report(here.status().await),
             () = here.more.notified() => {}
+            () = here.moving.notified() => {
+                connection.close(0u32.into(), b"moved to another home");
+                return;
+            }
         }
         loop {
             let Some(report) = lock(&here.reports).pop_front() else { break };
@@ -214,21 +298,37 @@ async fn send_report(connection: &Connection, report: &wire::Report) -> Result<(
 
 /// One request from home, on its own stream.
 async fn serve(here: Arc<Here>, mut send: SendStream, mut receive: RecvStream) {
-    let request = match wire::read::<wire::Request>(&mut receive, wire::MOST).await {
-        Ok(request) => request,
+    let (asked, request) = match wire::read::<wire::Received>(&mut receive, wire::MOST).await {
+        Ok(wire::Received { contain, request }) => (contain, request),
         Err(why) => {
             tracing::warn!(why, "a request from home that doesn't read");
             return;
         }
     };
-    // A host takes none of an agent's requests: the stream ends unanswered.
-    if here.host && !matches!(request, wire::Request::Ping) {
-        tracing::warn!("home asked a host for an agent's request: refused");
-        return;
-    }
+    // A host takes none of an agent's requests, and a worker none of a
+    // host's: the stream ends unanswered.
+    let request = match (here.host, request) {
+        (true, wire::Request::Claktory(op)) => return super::deploy::serve(&here, *op, send).await,
+        (false, wire::Request::Claktory(_)) => {
+            tracing::warn!("home asked a worker for a host's request: refused");
+            return;
+        }
+        (true, request @ wire::Request::Ping) | (false, request) => request,
+        (true, _) => {
+            tracing::warn!("home asked a host for an agent's request: refused");
+            return;
+        }
+    };
+    let contain = here.contains(asked);
     match request {
-        wire::Request::Tool(call) => tool(&here, *call, send, receive).await,
-        wire::Request::Files(call) => super::ops::serve(&here.dir, *call, send).await,
+        wire::Request::Tool(call) => tool(&here, *call, contain, send, receive).await,
+        wire::Request::Contain { on } => {
+            here.set_contain(on);
+            here.report(here.status().await);
+            let _ = wire::write(&mut send, &serde_json::json!({})).await;
+            let _ = send.finish();
+        }
+        wire::Request::Files(call) => super::ops::serve(&here, *call, contain, send).await,
         wire::Request::RepoState { repo, main, branch } => {
             let state = tokio::task::spawn_blocking({
                 let dir = here.dir.clone();
@@ -247,7 +347,7 @@ async fn serve(here: Arc<Here>, mut send: SendStream, mut receive: RecvStream) {
         wire::Request::Worktree { repo, agent, name, branch, main } => {
             let made = tokio::task::spawn_blocking({
                 let dir = here.dir.clone();
-                move || super::repos::worktree(&dir, &repo, &agent, &name, &branch, &main)
+                move || super::repos::worktree(&dir, &repo, &agent, &name, &branch, &main, contain)
             })
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
@@ -263,7 +363,7 @@ async fn serve(here: Arc<Here>, mut send: SendStream, mut receive: RecvStream) {
             super::repos::bundle(&here.dir, &repo, &branch, &also, &not, &mut send).await;
         }
         wire::Request::Arrive { repo, agent, name, branch, work } => {
-            let arrived = super::repos::arrive(&here.dir, &repo, &agent, &name, &branch, work.as_deref(), &mut receive).await;
+            let arrived = super::repos::arrive(&here.dir, &repo, &agent, &name, &branch, work.as_deref(), &mut receive, contain).await;
             let _ = wire::write(&mut send, &wire::Answer::of(arrived)).await;
             let _ = send.finish();
         }
@@ -280,7 +380,7 @@ async fn serve(here: Arc<Here>, mut send: SendStream, mut receive: RecvStream) {
         wire::Request::Prepare { repo, agent, name, main, onto, check } => {
             let cancel = tokio_util::sync::CancellationToken::new();
             let stopped = send.stopped();
-            let work = super::repos::prepare(&here.dir, &repo, &agent, &name, &main, onto.as_deref(), check, &cancel);
+            let work = super::repos::prepare(&here.dir, &repo, &agent, &name, &main, onto.as_deref(), check, &cancel, contain);
             tokio::pin!(work);
             let prepared = tokio::select! {
                 prepared = &mut work => prepared,
@@ -293,10 +393,10 @@ async fn serve(here: Arc<Here>, mut send: SendStream, mut receive: RecvStream) {
             let _ = send.finish();
         }
         wire::Request::Depart { repo, agent, name, branch, not } => {
-            super::repos::depart(&here.dir, &repo, &agent, &name, &branch, &not, &mut send).await;
+            super::repos::depart(&here.dir, &repo, &agent, &name, &branch, &not, &mut send, contain).await;
         }
         wire::Request::Check(call) => {
-            let done = super::checks::check(&here.dir, *call).await;
+            let done = super::checks::check(&here.dir, *call, contain).await;
             let _ = wire::write(&mut send, &done).await;
             let _ = send.finish();
         }
@@ -306,10 +406,11 @@ async fn serve(here: Arc<Here>, mut send: SendStream, mut receive: RecvStream) {
         }
         wire::Request::WatchPoll { agent, monitor, command, folder, start, from } => {
             let dir = here.dir.clone();
-            let state =
-                tokio::task::spawn_blocking(move || super::checks::watch_poll(&dir, &agent, monitor, &command, &folder, start, from))
-                    .await
-                    .unwrap_or_default();
+            let state = tokio::task::spawn_blocking(move || {
+                super::checks::watch_poll(&dir, &agent, monitor, &command, &folder, start, from, contain)
+            })
+            .await
+            .unwrap_or_default();
             let _ = wire::write(&mut send, &state).await;
             let _ = send.finish();
         }
@@ -364,15 +465,25 @@ async fn serve(here: Arc<Here>, mut send: SendStream, mut receive: RecvStream) {
             let _ = send.finish();
         }
         wire::Request::Sample => super::resources::serve(&here.dir, &mut send).await,
+        // The person's own command: uncontained here as at home.
         wire::Request::Card(call) => super::cards::serve(&here.dir, *call, send, receive).await,
+        wire::Request::Claktory(_) => {}
         wire::Request::TasksAfter { agent, after } => {
             let _ = wire::write(&mut send, &wire::Answer::of(super::repos::tasks_after(&here.dir, &agent, after))).await;
             let _ = send.finish();
         }
+        wire::Request::HeavySlots { slots } => {
+            here.slots.set_capacity(crate::heavy::slots_for(slots.min(crate::heavy::MOST_SLOTS)));
+            let _ = wire::write(&mut send, &serde_json::json!({})).await;
+            let _ = send.finish();
+        }
         wire::Request::StopTask { agent, task } => {
-            let pid = lock(&here.watched).get(&(agent, task)).copied();
-            if let Some(pid) = pid {
-                factory_agent::tools::bash::stop_group(pid);
+            // One waiting for a build slot leaves the queue, and never runs.
+            if !here.slots.cancel(&agent, &task) {
+                let pid = lock(&here.watched).get(&(agent, task)).map(|(pid, _)| *pid);
+                if let Some(pid) = pid {
+                    factory_agent::tools::bash::stop_group(pid);
+                }
             }
             let _ = wire::write(&mut send, &serde_json::json!({})).await;
             let _ = send.finish();
@@ -390,12 +501,16 @@ struct Kept {
     started: u64,
     deadline: u64,
     folder: PathBuf,
+    /// It runs contained.
+    #[serde(default)]
+    contained: bool,
 }
 
 impl Here {
     /// The tasks it started before it restarted that haven't ended:
     /// watched again until they do.
     pub(crate) fn resume(self: &Arc<Here>) {
+        let own = factory_agent::own_files::OwnFolder::new(&self.dir);
         let agents = std::fs::read_dir(self.dir.join("tasks")).into_iter().flatten().flatten();
         for agent in agents {
             let name = agent.file_name().to_string_lossy().into_owned();
@@ -408,9 +523,11 @@ impl Here {
                     continue;
                 }
                 let Some(id) = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()) else { continue };
-                let read = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Kept>(&bytes).ok());
-                let Some(kept) = read.filter(|kept| kept.pid > 1 && super::calls::task_id(&id)) else {
-                    let _ = std::fs::remove_file(&path);
+                let read = own.read(&path).ok().and_then(|bytes| serde_json::from_slice::<Kept>(&bytes).ok());
+                // pid 0: still waiting for a build slot when the worker
+                // stopped, which ends it as never started (`Task::lost`).
+                let Some(kept) = read.filter(|kept| (kept.pid > 1 || kept.pid == 0) && super::calls::task_id(&id)) else {
+                    let _ = own.remove_file(&path);
                     continue;
                 };
                 let task = factory_agent::tools::bash::Task {
@@ -423,11 +540,11 @@ impl Here {
                     deadline: kept.deadline,
                 };
                 if task.lost() {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = own.remove_file(&path);
                     let done = task.lost_end(&Redaction::default());
                     self.report(wire::Report::TaskFinished { agent: name.clone(), finished: done.into() });
                 } else {
-                    watch(self, name.clone(), task);
+                    watch(self, name.clone(), task, kept.contained);
                 }
             }
         }
@@ -435,29 +552,30 @@ impl Here {
 }
 
 /// Watches a task this worker started before it restarted, until it ends.
-fn watch(here: &Arc<Here>, agent: String, task: factory_agent::tools::bash::Task) {
+fn watch(here: &Arc<Here>, agent: String, task: factory_agent::tools::bash::Task, contained: bool) {
     let key = (agent.clone(), task.id.clone());
     {
         let mut watched = lock(&here.watched);
         if watched.contains_key(&key) {
             return;
         }
-        watched.insert(key.clone(), task.pid);
+        watched.insert(key.clone(), (task.pid, contained));
     }
     let here = here.clone();
     tokio::spawn(async move {
         let record = here.record(&agent, &task.id);
         let done = task.wait_detached(&Redaction::default()).await;
         lock(&here.watched).remove(&key);
-        let _ = std::fs::remove_file(record);
-        here.report(wire::Report::TaskFinished { agent, finished: done.into() });
+        let _ = factory_agent::own_files::OwnFolder::new(&here.dir).remove_file(&record);
+        here.report(here.ended(&agent, done));
     });
 }
 
 /// One tool call: run here, its output and what it started streamed home,
 /// then its result.
-async fn tool(here: &Arc<Here>, call: wire::ToolCall, mut send: SendStream, mut receive: RecvStream) {
-    let wire::ToolCall { id, agent, tool, args, secrets } = call;
+async fn tool(here: &Arc<Here>, call: wire::ToolCall, contain: bool, mut send: SendStream, mut receive: RecvStream) {
+    let wire::ToolCall { id, agent, tool, args, opened_read, secrets, heavy_slots } = call;
+    here.slots.set_capacity(crate::heavy::slots_for(heavy_slots.min(crate::heavy::MOST_SLOTS)));
     if !here.take(&id) {
         let _ = wire::write(&mut send, &wire::Reply::Again).await;
         let _ = send.finish();
@@ -471,12 +589,14 @@ async fn tool(here: &Arc<Here>, call: wire::ToolCall, mut send: SendStream, mut 
     let _call = CallUnderWay::start(here);
     let (replies, mut out) = mpsc::unbounded_channel::<wire::Reply>();
     let result = if plain_id(&agent) {
-        for folder in std::iter::once(&tool.cwd).chain(&tool.extra_dirs) {
-            let _ = std::fs::create_dir_all(folder);
+        let own = factory_agent::own_files::OwnFolder::new(&here.dir);
+        for folder in std::iter::once(&tool.cwd).chain(&tool.extra_dirs).filter(|folder| folder.starts_with(&here.dir)) {
+            let _ = own.create_dir_all(folder);
         }
         let bash = tool.kind == ToolKind::Bash;
-        let background = background(here, &agent, &replies);
-        match factory_agent::tools::there(tool, Some(background)) {
+        let (contain, contained) = self::contain(here, &agent, &tool, contain);
+        let background = background(here, &agent, &replies, contain.clone(), contained);
+        match factory_agent::tools::there(tool, Some(background), Some(contain)) {
             Some(tool) => {
                 let variables: Vec<SecretVariable> = secrets.into_iter().map(Into::into).collect();
                 let saving: Saving = Arc::new(Mutex::new(None));
@@ -488,12 +608,20 @@ async fn tool(here: &Arc<Here>, call: wire::ToolCall, mut send: SendStream, mut 
                         let _ = replies.send(wire::Reply::Update(partial));
                     }
                 };
-                let run = tool.execute_with(&args, &cancel, &detach, &update, secrets.as_ref());
+                let run = async {
+                    if opened_read {
+                        let (path, bytes) = tool.open_for_worker_read(&args, &cancel).await?;
+                        Ok(wire::Reply::OpenedText { path, bytes: wire::Output::of(&bytes) })
+                    } else {
+                        let result = tool.execute_with(&args, &cancel, &detach, &update, secrets.as_ref()).await?;
+                        Ok(wire::Reply::Done { result: Some(result), error: None })
+                    }
+                };
                 tokio::pin!(run);
                 let mut listening = true;
                 loop {
                     tokio::select! {
-                        result = &mut run => break result.map_err(|error| error.to_string()),
+                        result = &mut run => break result.map_err(|error: factory_agent::Error| error.to_string()),
                         control = wire::next::<wire::Control>(&mut receive, 1024), if listening => match control {
                             Ok(Some(wire::Control::Detach)) => detach.cancel(),
                             Ok(Some(wire::Control::Saved { record, error })) => {
@@ -529,11 +657,38 @@ async fn tool(here: &Arc<Here>, call: wire::ToolCall, mut send: SendStream, mut 
         let _ = write_reply(&mut send, &reply).await;
     }
     let done = match result {
-        Ok(result) => wire::Reply::Done { result: Some(result), error: None },
+        Ok(reply) => reply,
         Err(error) => wire::Reply::Done { result: None, error: Some(error) },
     };
     let _ = wire::write(&mut send, &done).await;
     let _ = send.finish();
+}
+
+/// What a call's tools ask before each command or file call: contained
+/// as the request says or home said last (`Here::contains`), with its
+/// folders there and the repositories of the agent's own checkouts
+/// (`owned`); and what the last of them decided, contained or not.
+pub(super) fn contain(
+    here: &Arc<Here>,
+    agent: &str,
+    tool: &factory_agent::tools::Placed,
+    asked: bool,
+) -> (factory_agent::sandbox::Contain, Arc<AtomicBool>) {
+    let folders: Vec<PathBuf> =
+        std::iter::once(tool.cwd.clone()).chain(tool.extra_dirs.iter().cloned()).chain(super::owned::repos(&here.dir, agent)).collect();
+    let wants = {
+        let here = here.clone();
+        move || here.contains(asked)
+    };
+    let decide = crate::sandbox::worker_contain(&here.dir, agent, folders, wants);
+    let contained = Arc::new(AtomicBool::new(false));
+    let last = contained.clone();
+    let contain: factory_agent::sandbox::Contain = Arc::new(move || {
+        let decided = decide();
+        last.store(matches!(decided, Ok(Some(_))), Ordering::SeqCst);
+        decided
+    });
+    (contain, contained)
 }
 
 /// Writes a reply to a tool call; one holding a command's output to save,
@@ -565,35 +720,50 @@ impl Drop for CallUnderWay {
 }
 
 /// Background tasks for `agent`'s commands: logs in its folder here, their
-/// start told home on the call's stream, their end reported.
-fn background(here: &Arc<Here>, agent: &str, replies: &mpsc::UnboundedSender<wire::Reply>) -> Background {
+/// start told home on the call's stream, their end reported. `contained`:
+/// whether the command that starts one runs contained.
+fn background(
+    here: &Arc<Here>,
+    agent: &str,
+    replies: &mpsc::UnboundedSender<wire::Reply>,
+    contain: factory_agent::sandbox::Contain,
+    contained: Arc<AtomicBool>,
+) -> Background {
     let started = {
         let (here, agent, replies) = (here.clone(), agent.to_owned(), replies.clone());
         Arc::new(move |task: &factory_agent::tools::bash::Task| {
-            lock(&here.watched).insert((agent.clone(), task.id.clone()), task.pid);
+            let contained = contained.load(Ordering::SeqCst);
+            // Told again once a heavy job that waited gets its slot: watched
+            // with its pid from then on, home already told of it.
+            let first = lock(&here.watched).insert((agent.clone(), task.id.clone()), (task.pid, contained)).is_none();
             let kept = Kept {
                 pid: task.pid,
                 command: task.command.clone(),
                 started: task.started,
                 deadline: task.deadline,
                 folder: task.folder.clone(),
+                contained,
             };
             let record = here.record(&agent, &task.id);
-            let written = std::fs::create_dir_all(here.records(&agent))
+            let own = factory_agent::own_files::OwnFolder::new(&here.dir);
+            let written = own
+                .create_dir_all(&here.records(&agent))
                 .and_then(|()| serde_json::to_vec(&kept).map_err(std::io::Error::other))
-                .and_then(|bytes| crate::remote::write_private(&record, &bytes));
+                .and_then(|bytes| own.replace(&record, &bytes, Some(0o600)));
             if let Err(error) = written {
                 tracing::warn!(%agent, task = %task.id, %error, "could not keep a record of a task: it isn't watched after a restart");
             }
-            let _ = replies.send(wire::Reply::TaskStarted(task.into()));
+            if first {
+                let _ = replies.send(wire::Reply::TaskStarted(task.into()));
+            }
         })
     };
     let finished = {
         let (here, agent) = (here.clone(), agent.to_owned());
         Arc::new(move |done: factory_agent::tools::bash::Finished| {
             lock(&here.watched).remove(&(agent.clone(), done.id.clone()));
-            let _ = std::fs::remove_file(here.record(&agent, &done.id));
-            here.report(wire::Report::TaskFinished { agent: agent.clone(), finished: done.into() });
+            let _ = factory_agent::own_files::OwnFolder::new(&here.dir).remove_file(&here.record(&agent, &done.id));
+            here.report(here.ended(&agent, done));
         })
     };
     Background {
@@ -601,6 +771,8 @@ fn background(here: &Arc<Here>, agent: &str, replies: &mpsc::UnboundedSender<wir
         environment: vec![("FACTORY_AGENT_ID".to_owned(), agent.to_owned())],
         started,
         finished,
+        contain: Some(contain),
+        slots: Some(here.slots.clone()),
     }
 }
 
@@ -684,7 +856,15 @@ mod tests {
     }
 
     fn kept(pid: u32, started: u64) -> Vec<u8> {
-        serde_json::to_vec(&Kept { pid, command: "sleep 30".to_owned(), started, deadline: 0, folder: PathBuf::from("/") }).unwrap()
+        serde_json::to_vec(&Kept {
+            pid,
+            command: "sleep 30".to_owned(),
+            started,
+            deadline: 0,
+            folder: PathBuf::from("/"),
+            contained: false,
+        })
+        .unwrap()
     }
 
     #[tokio::test]

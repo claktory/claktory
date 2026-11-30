@@ -278,9 +278,10 @@ impl OrgConfig {
     }
 }
 
-/// Hosting the organization's rooms: off (the default), the room methods
-/// answer as if they didn't exist. The organization's chat Claktory turns it
-/// on when it's set up.
+/// Hosting rooms, for a Claktory outside an organization: off (the
+/// default), the room methods answer as if they didn't exist. In an
+/// organization it counts for nothing: only the chat Claktory its directory
+/// names hosts them (`crate::rooms`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RoomsConfig {
@@ -444,8 +445,23 @@ pub const FILE_CACHE_MAX: u64 = 100_000_000_000;
 /// The kinds of window `display.open_filling_window` names, besides one
 /// app's views ("app:<app id>"): the viewer's files, every app's views,
 /// the app's own pages, a project's Files and an agent's browser, watched.
-pub const WINDOW_KINDS: [&str; 14] =
-    ["text", "image", "video", "pdf", "app", "settings", "marketplace", "changelog", "map", "usage", "inbox", "monitors", "files", "browser"];
+pub const WINDOW_KINDS: [&str; 15] = [
+    "text",
+    "image",
+    "video",
+    "audio",
+    "pdf",
+    "app",
+    "settings",
+    "marketplace",
+    "changelog",
+    "map",
+    "usage",
+    "inbox",
+    "monitors",
+    "files",
+    "browser",
+];
 
 /// Whether `kind` is a kind of window (`WINDOW_KINDS`, or "app:" and an
 /// app's id, installed or not yet).
@@ -546,6 +562,11 @@ pub struct ResourcesConfig {
     /// Agents chosen to hear them as well, or instead, by id.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub alert_agents: Vec<String>,
+    /// Agents' heavy jobs (builds, test suites) this computer runs at once
+    /// (`crate::heavy`); 0, as unless set, one for every 6 processor cores.
+    /// Only written when set, so a backend from before it reads the rest.
+    #[serde(skip_serializing_if = "is_zero_count")]
+    pub heavy_slots: u32,
     /// Settings this version doesn't know, kept and written back as they
     /// were (`Unknown`).
     #[serde(flatten)]
@@ -575,6 +596,7 @@ impl Default for ResourcesConfig {
             build_cache_floor_gb: DEFAULT_BUILD_CACHE_FLOOR_GB,
             alerts_to_admins: true,
             alert_agents: Vec::new(),
+            heavy_slots: 0,
             other: Default::default(),
         }
     }
@@ -598,6 +620,9 @@ impl ResourcesConfig {
         }
         if !self.build_cache_floor_gb.is_finite() || self.build_cache_floor_gb < 0.0 {
             return Err(Invalid::BadResources("build_cache_floor_gb must be 0 (never cleared) or more".to_owned()));
+        }
+        if self.heavy_slots > crate::heavy::MOST_SLOTS {
+            return Err(Invalid::BadResources(format!("heavy_slots must be from 0 (automatic) to {}", crate::heavy::MOST_SLOTS)));
         }
         Ok(())
     }
@@ -1998,6 +2023,9 @@ mod tests {
         assert_eq!(config.display.fills("app", "notes"), Some(true));
         assert_eq!(config.display.fills("pdf", ""), Some(true));
         assert_eq!(config.display.fills("text", ""), None);
+        // A sound file's pane, as the viewer's kinds name it.
+        let sound = Config::parse(r#"{"display": {"open_filling_window": {"audio": true}}}"#, root).expect("audio reads");
+        assert_eq!(sound.display.fills("audio", ""), Some(true));
         let wrong = Config::parse(r#"{"display": {"open_filling_window": {"chat": true}}}"#, root).expect_err("the conversation isn't one");
         assert!(wrong.to_string().contains("\"chat\" isn't a kind of window Claktory opens."), "{wrong}");
     }

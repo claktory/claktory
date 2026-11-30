@@ -23,6 +23,8 @@ import 'controls.dart';
 import 'explorer.dart' show openFile;
 import 'needs_you_focus.dart' show openOverStage;
 import 'needs_you_alerts.dart' show withheldTitle;
+import 'org_request_card.dart'
+    show openOrgTab, orgNameOf, orgRequestGlyph, orgRequestTab, orgRequestTitle;
 import 'find.dart' show FindScope;
 import 'forms.dart' show AgentSettingsForm;
 import 'identity.dart';
@@ -423,6 +425,19 @@ String? _settingsPlace(NeedsYouRecord record) => switch (record.kind) {
   _ => null,
 };
 
+/// Whether [record] is one of the org Claktory's requests to its admin,
+/// dealt with: a device, another account, the door's notice, a newcomer.
+bool _ofOrg(NeedsYouRecord record) =>
+    record.kind == NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_ORG_REQUEST &&
+    record.hasOrgRequest();
+
+/// What [record] asked, as History's rows say it: an org request in
+/// Claktory's words from what it was about, else its title.
+String historyTitle(Workspace workspace, NeedsYouRecord record) =>
+    _ofOrg(record)
+    ? orgRequestTitle(workspace, record.orgRequest)
+    : record.title;
+
 /// Whether [record] is a computer's request to join the account, once it
 /// stopped waiting: Claktory's sentence for how it ended, with where it
 /// asked from and what it called itself.
@@ -504,6 +519,12 @@ String updatedTimes(int times) => switch (times) {
 /// for one this app doesn't know (a newer Claktory's). [agent] is the name
 /// of the agent the card is from, as it is now.
 String historyOutcome(NeedsYouRecord record, {String? agent, String? subject}) {
+  // Closed with nobody's decision (its conversation cleared, say), whatever
+  // its card says: why goes under it, in Claktory's words.
+  if (record.outcome == NeedsYouOutcome.NEEDS_YOU_OUTCOME_WITHDRAWN &&
+      record.closedReason.isNotEmpty) {
+    return 'Withdrawn';
+  }
   // A procedure, where it ended; a secret, how it was given: the card's
   // own words (askOutcome, secretOutcome; #533 §7).
   // An errand's step only the person could take: as its card said it.
@@ -675,6 +696,15 @@ String _outcome(
   NeedsYouOutcome.NEEDS_YOU_OUTCOME_APPROVED when record.choice.isNotEmpty =>
     'Answered · “${record.choice}”'
         '${record.reply.isEmpty ? '' : ' · with a note'}',
+  // An org request, as its card's buttons said it.
+  NeedsYouOutcome.NEEDS_YOU_OUTCOME_APPROVED
+      when record.kind ==
+          NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_ORG_REQUEST =>
+    'Allowed',
+  NeedsYouOutcome.NEEDS_YOU_OUTCOME_DENIED
+      when record.kind ==
+          NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_ORG_REQUEST =>
+    'Not allowed',
   // A held message: an agent's was sent, the other side's let in.
   NeedsYouOutcome.NEEDS_YOU_OUTCOME_APPROVED
       when record.kind == NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_PIPE_HELD =>
@@ -792,7 +822,7 @@ class HistoryRow extends StatelessWidget {
               // first line, as Needs you shows it.
               (record.hasCommand()
                   ? commandSummary(record.command)
-                  : record.title);
+                  : historyTitle(workspace, record));
     // Approved, but the errand's step couldn't be carried out.
     final failed = handoffActionError(record);
     final outcome = historyEnded(workspace, record);
@@ -811,6 +841,13 @@ class HistoryRow extends StatelessWidget {
                 record.outcome == NeedsYouOutcome.NEEDS_YOU_OUTCOME_RESOLVED) &&
             record.agentReason.isNotEmpty
         ? '${agentName ?? 'An agent'}: “${proseCodes(_shortened(record.agentReason, 300))}”'
+        : '';
+    // Why it closed with nobody's decision, as Claktory says it: under how
+    // it ended, as the record's own page reads.
+    final closed =
+        reason.isEmpty &&
+            record.outcome == NeedsYouOutcome.NEEDS_YOU_OUTCOME_WITHDRAWN
+        ? record.closedReason
         : '';
     // Why the admin agent gave the secret it chose, in its words.
     final why = record.secretGivenWhy.isEmpty
@@ -883,6 +920,12 @@ class HistoryRow extends StatelessWidget {
                       : _ofJoin(record)
                       ? ExtensionGlyph(
                           icon: 'server',
+                          name: '',
+                          color: palette.textMuted,
+                        )
+                      : _ofOrg(record)
+                      ? ExtensionGlyph(
+                          icon: orgRequestGlyph(record.orgRequest),
                           name: '',
                           color: palette.textMuted,
                         )
@@ -1047,6 +1090,15 @@ class HistoryRow extends StatelessWidget {
                           fontWeight: FontWeight.w500,
                         ),
                       ),
+                    if (closed.isNotEmpty)
+                      Text(
+                        closed,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyles.caption.copyWith(
+                          color: palette.textMuted,
+                        ),
+                      ),
                     if (why.isNotEmpty)
                       Text(
                         why,
@@ -1139,6 +1191,10 @@ String historyWho(Workspace workspace, NeedsYouRecord record) {
   final alert = record.kind == NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_ALERT;
   return yours
       ? 'You'
+      // The org Claktory's request: by its organization, as Needs you
+      // named it.
+      : _ofOrg(record)
+      ? orgNameOf(workspace)
       // A computer's request to join: Claktory's own record.
       : _ofJoin(record)
       ? 'Claktory'
@@ -1194,6 +1250,8 @@ String historyWhere(NeedsYouRecord record) => record.chatId.isNotEmpty
     ? 'Show in Apps'
     : _ofPipe(record)
     ? 'Go to pipe'
+    : _ofOrg(record)
+    ? orgRequestTab(record.orgRequest).label
     : _settingsPlace(record) != null
     ? 'Open Settings'
     : _ofSeal(record) && record.sealedPath.isNotEmpty
@@ -1211,6 +1269,12 @@ void openHistoryRecord(BuildContext context, NeedsYouRecord record) {
   if (_opensApp(record)) {
     openAppsTab(context);
     backend.marketplaceApp.value = record.appId;
+    return;
+  }
+  // The org app, on the tab the request was about.
+  if (_ofOrg(record)) {
+    AppScope.closePage(context);
+    openOrgTab(context, orgRequestTab(record.orgRequest).tab);
     return;
   }
   // Decided in Settings: there, glowing.

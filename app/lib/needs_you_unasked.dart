@@ -57,18 +57,20 @@ void openUnasked(BuildContext context, UnaskedItem item) {
 
 /// "Also waiting for you · 4", folded until clicked, then a line for each
 /// item; nothing while there are none. [compact]: in focus mode's queue,
-/// the sidebar's width.
+/// the sidebar's width. [open]: unfolded as it first shows, where it's the
+/// only thing there.
 class UnaskedFold extends StatefulWidget {
-  const UnaskedFold({super.key, this.compact = false});
+  const UnaskedFold({super.key, this.compact = false, this.open = false});
 
   final bool compact;
+  final bool open;
 
   @override
   State<UnaskedFold> createState() => _UnaskedFoldState();
 }
 
 class _UnaskedFoldState extends State<UnaskedFold> {
-  var _open = false;
+  late var _open = widget.open;
 
   @override
   Widget build(BuildContext context) {

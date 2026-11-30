@@ -43,6 +43,7 @@ import 'mobile/back.dart' show BackHandle, CallbackBackToken, PhoneBack;
 import 'mobile/header.dart' show HeaderButton, PhoneHeader;
 import 'mobile/navigation.dart' show PhoneRoute, PhoneRoutes;
 import 'needs_you_focus.dart' show openOverStage;
+import 'org_managed.dart';
 import 'pane_chrome.dart' show PaneChrome, PhonePane;
 import 'viewers/registry.dart' show viewerBody, viewerIcon, viewerTitle;
 import 'mobile/metrics.dart' show Metrics, TypeScale;
@@ -189,10 +190,10 @@ String? deletingLetsGoText(Workspace workspace, Pipe pipe) {
       ? names.join()
       : '${names.sublist(0, names.length - 1).join(', ')} and ${names.last}';
   return names.length < 2
-      ? "Deleting it also lifts $listed's limit, and $listed gets their "
-            'tools back.'
-      : 'Deleting it also lifts the limit on $listed, so they get their '
-            'tools back.';
+      ? "Deleting it also lifts $listed's limit, and $listed's tools come "
+            'back.'
+      : 'Deleting it also lifts the limit on $listed, and their tools come '
+            'back.';
 }
 
 /// "Limited to the pipe with Ana's Claktory", or to several: "…the pipes
@@ -6096,6 +6097,20 @@ class _ConnectPipeFormState extends State<ConnectPipeForm> {
         onCancel: widget.close,
       );
     }
+    // An organization that turned pipes off here: why, and no way on.
+    final workspace = AppScope.of(context).workspace.workspace;
+    if (orgPipesOff(workspace)) {
+      return FormFrame(
+        title: 'Connect a pipe',
+        error: null,
+        fields: [
+          OrgManagedNote(workspace: workspace, text: orgPipesText(workspace)),
+        ],
+        submitLabel: 'Close',
+        onSubmit: widget.close,
+        onCancel: widget.close,
+      );
+    }
     final palette = Palette.of(context);
     final project = widget.project;
     switch (_step) {
@@ -6108,6 +6123,12 @@ class _ConnectPipeFormState extends State<ConnectPipeForm> {
               'use it, and nothing goes through until you both approve.',
           error: null,
           fields: [
+            // Whom the organization lets pipes here connect with.
+            if (orgManages(workspace, OrgManaged.pipes))
+              OrgManagedNote(
+                workspace: workspace,
+                text: orgPipesText(workspace),
+              ),
             Row(
               children: [
                 Expanded(

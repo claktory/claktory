@@ -27,6 +27,7 @@ async fn claktory(organizations: bool) -> (std::net::SocketAddr, std::sync::Arc<
     factoryd::browser_host::persons_data_deleted_for_test(factory.home().root());
     factory.set_app_token_for_test(APP_TOKEN);
     factoryd::authority::set_test_person_token_for_test(factory.home().root(), PERSON_TOKEN);
+    factoryd::sandbox::set_user_home_for_test(&factory, &dir.join("user"));
     (addr, factory, dir)
 }
 

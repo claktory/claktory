@@ -198,6 +198,8 @@ fn snapshot(db: &Path) -> Result<Snapshot, String> {
         source.busy_timeout(std::time::Duration::from_secs(10)).map_err(failed)?;
         source.execute("VACUUM INTO ?1", [copy.to_string_lossy()]).map_err(failed)?;
         drop(source);
+        // A seat leaves only by being handed back (`crate::seats`).
+        super::held_seats::leave_out(&copy)?;
         let snapshot = Connection::open_with_flags(&copy, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(failed)?;
         let (vault_id, locked_mode): (String, bool) =
             snapshot.query_row("SELECT vault_id, locked_mode FROM vault WHERE id = 1", [], crate::store::row2).map_err(failed)?;
@@ -569,9 +571,7 @@ mod tests {
     use crate::vault::Value;
 
     fn temp() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("vault-backup-test-{}", crypto::hex(&crypto::random::<8>())));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
+        crate::test_dir::create(&std::env::temp_dir())
     }
 
     /// A home whose vault holds one secret, opened as `locked` says.

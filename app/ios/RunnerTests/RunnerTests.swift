@@ -714,6 +714,25 @@ struct LinksTests {
     ] {
       #expect(!Links.isJoinLink(URL(string: other)!), "\(other)")
     }
+    // claktory.com/join, with no organization: the app's, for its Join
+    // form; nothing near it is.
+    #expect(Links.isBareJoinLink(URL(string: "https://claktory.com/join")!))
+    #expect(Links.isBareJoinLink(URL(string: "https://CLAKTORY.com/join")!))
+    for other in [
+      "https://claktory.com/join/",
+      "https://claktory.com/JOIN",
+      "https://claktory.com/join?x",
+      "https://claktory.com/join#x",
+      "https://claktory.com:443/join",
+      "https://www.claktory.com/join",
+      "http://claktory.com/join",
+    ] {
+      #expect(!Links.isBareJoinLink(URL(string: other)!), "\(other)")
+    }
+    let bare = NSUserActivity(activityType: NSUserActivityTypeBrowsingWeb)
+    bare.webpageURL = URL(string: "https://claktory.com/join")
+    #expect(Links.page(bare) == URL(string: "https://claktory.com/join"))
+    #expect(Links.otherPage(bare) == nil)
     let links = Links()
     var browsed: [URL] = []
     links.browser = { browsed.append($0) }

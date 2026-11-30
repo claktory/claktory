@@ -326,4 +326,29 @@ void main() {
       'From Anthropic, OpenAI, Gemini and others',
     );
   });
+
+  testWidgets('in an organization that chooses providers, only those it '
+      'allows are offered; naming none, it says so', (tester) async {
+    final allowed = _fresh()
+      ..org = OrgHere(
+        orgName: 'Acme',
+        managed: ['providers.kinds'],
+        providerKinds: ['openai-codex'],
+      );
+    await Harness(allowed).show(tester);
+    await pumpFrames(tester);
+    expect(find.text('Sign in with ChatGPT'), findsOneWidget);
+    expect(find.text('Sign in with Claude'), findsNothing);
+    expect(find.text('Use an API key'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+
+    final none = _fresh()
+      ..org = OrgHere(orgName: 'Acme', managed: ['providers.kinds']);
+    await Harness(none).show(tester);
+    await pumpFrames(tester);
+    expect(find.text('Acme allows no providers here.'), findsOneWidget);
+    expect(find.text('Your agents need an AI model to work.'), findsOneWidget);
+    expect(find.text('Sign in with ChatGPT'), findsNothing);
+    expect(find.text('Use an API key'), findsNothing);
+  });
 }

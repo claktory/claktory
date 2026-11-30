@@ -19,22 +19,21 @@ import '../visible_codes.dart' show nameInText;
 import 'members_view.dart' show showNewGroup;
 import 'room_client.dart';
 import 'room_view.dart';
+import 'room_wiring.dart';
 import 'rooms.dart';
 
 /// Where [backend]'s rooms are reached, or null where it has no rooms
 /// host. The same link while nothing about it changes: a new one starts
-/// the rooms again. Set by the carried link once the Workspace names a
-/// host, and by tests.
-RoomLink? Function(Backend backend) roomLinkFor = (_) => null;
+/// the rooms again. Tests set their own.
+RoomLink? Function(Backend backend) roomLinkFor = carriedRoomLinkFor;
 
 /// Whether the person here was given only the message app: then Groups is
-/// the whole app. Set where the Workspace says what the person holds (an
-/// organization's Claktory), and by tests.
-bool Function(Backend backend) messageAppOnlyFor = (_) => false;
+/// the whole app. Tests set their own.
+bool Function(Backend backend) messageAppOnlyFor = messageAppOnlyHere;
 
 /// The organization's name, for the words that name it; null where it
 /// isn't known.
-String? Function(Backend backend) orgNameFor = (_) => null;
+String? Function(Backend backend) orgNameFor = orgNameHere;
 
 final _roomsOf = Expando<Rooms>('rooms');
 

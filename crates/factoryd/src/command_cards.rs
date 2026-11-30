@@ -96,6 +96,30 @@ pub(crate) struct Command {
     /// one (`crate::computers::cards`); None for this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computer: Option<String>,
+    /// Each program it runs by name as its shell would find it when it was
+    /// asked: Execute refuses it once one is found elsewhere or changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<Program>,
+}
+
+/// A program word and the file it ran as when the card was asked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Program {
+    pub word: String,
+    pub file: Option<ProgramFile>,
+}
+
+/// Where a program was found on the PATH, where that leads, and which file
+/// it was there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProgramFile {
+    pub found: String,
+    pub real: String,
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+    pub modified_ns: i64,
+    pub changed_ns: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +137,8 @@ pub(crate) enum Kind {
     Services,
     PipeToShell,
     Sensitive,
+    Unseen,
+    ContainerHost,
 }
 
 impl Kind {
@@ -124,6 +150,8 @@ impl Kind {
             Kind::Services => v1::CommandWarningKind::Services,
             Kind::PipeToShell => v1::CommandWarningKind::PipeToShell,
             Kind::Sensitive => v1::CommandWarningKind::Sensitive,
+            Kind::Unseen => v1::CommandWarningKind::Unseen,
+            Kind::ContainerHost => v1::CommandWarningKind::ContainerHost,
         }
     }
 }
@@ -268,9 +296,10 @@ fn hiding_in(what: &str, text: &str) -> Option<String> {
     })
 }
 
-/// The card's command, checked and with what the person should know of it,
-/// or why not. `cwd`: where it runs, absolute; `timeout`: in seconds.
-pub(crate) fn prepare(command: &str, cwd: &Path, timeout: Option<u32>) -> Result<Command, String> {
+/// The card's command `agent` asks for, checked and with what the person
+/// should know of it, or why not. `cwd`: where it runs, absolute;
+/// `timeout`: in seconds.
+pub(crate) fn prepare(factory: &Factory, agent: &str, command: &str, cwd: &Path, timeout: Option<u32>) -> Result<Command, String> {
     if cfg!(windows) {
         return Err("A card can't run a command on Windows yet: give the person the command in a fenced block to run themselves.".to_owned());
     }
@@ -292,15 +321,138 @@ pub(crate) fn prepare(command: &str, cwd: &Path, timeout: Option<u32>) -> Result
     if !(1..=MAX_TIMEOUT).contains(&timeout_seconds) {
         return Err(format!("timeout: 1 to {MAX_TIMEOUT} seconds."));
     }
-    Ok(Command {
-        command: command.to_owned(),
-        cwd: cwd.display().to_string(),
-        warnings: warnings(command, &machine, touch_id_for_sudo(Path::new(PAM))),
-        machine,
-        timeout_seconds,
-        browser: None,
-        computer: None,
-    })
+    let mut warnings = warnings(command, &machine, touch_id_for_sudo(Path::new(PAM)));
+    let path = crate::update::agents_path(&factory.home);
+    let path = std::ffi::OsStr::new(&path);
+    // Execute runs it uncontained, so a program agents' commands planted on
+    // its PATH, or what they wrote in its folder, would run as the person.
+    // Without containment they can change any of them.
+    if crate::sandbox::on(factory) {
+        let agents = crate::sandbox::real(&factory.home.root().join(crate::sandbox::AGENTS));
+        let kept = |program: &Path| crate::sandbox::writes_denied(factory, None, program) && !program.starts_with(&agents);
+        warnings.extend(changeable_programs(command, path, kept));
+        if !crate::sandbox::writes_denied(factory, Some(agent), cwd) {
+            let name = factory.agent_name(agent);
+            warnings.push(Warning {
+                kind: Kind::Unseen,
+                text: format!("Runs as you, outside containment. {name} can change the files in this folder, so what {name} put here can run too."),
+            });
+        }
+    }
+    let programs = program_words(command).into_iter().map(|word| Program { file: program_file(&word, path), word }).collect();
+    Ok(Command { command: command.to_owned(), cwd: cwd.display().to_string(), warnings, machine, timeout_seconds, browser: None, computer: None, programs })
+}
+
+/// The programs `command` runs by name, each once: what its shell looks
+/// for on its PATH.
+fn program_words(command: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    for simple in simple_commands(command) {
+        let word = &simple[0];
+        if !word.contains('/') && !SHELL_OWN.contains(&word.as_str()) && !words.contains(word) {
+            words.push(word.clone());
+        }
+    }
+    words
+}
+
+/// Where its shell finds program `word` on `path`: the first executable
+/// file by that name in one of its absolute folders.
+fn find(word: &str, path: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    std::env::split_paths(path).filter(|dir| dir.is_absolute()).map(|dir| dir.join(word)).find(|file| executable(file))
+}
+
+/// Which file program `word` is on `path` now, or None where it isn't one.
+fn program_file(word: &str, path: &std::ffi::OsStr) -> Option<ProgramFile> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let found = find(word, path)?;
+        let real = std::fs::canonicalize(&found).ok()?;
+        let meta = std::fs::metadata(&real).ok()?;
+        let ns = |seconds: i64, nanoseconds: i64| seconds.saturating_mul(1_000_000_000).saturating_add(nanoseconds);
+        Some(ProgramFile {
+            found: found.display().to_string(),
+            real: real.display().to_string(),
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.size(),
+            modified_ns: ns(meta.mtime(), meta.mtime_nsec()),
+            changed_ns: ns(meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (word, path);
+        None
+    }
+}
+
+/// Whether each program `agent`'s card runs by name is still the file it
+/// was when it was asked, found where it was then on the PATH Execute uses;
+/// why not, for the person, when one isn't.
+pub(crate) fn programs_unchanged(factory: &Factory, agent: &str, command: &Command) -> Result<(), String> {
+    let path = crate::update::agents_path(&factory.home);
+    match command.programs.iter().find(|program| program_file(&program.word, std::ffi::OsStr::new(&path)) != program.file) {
+        Some(program) => {
+            let name = factory.agent_name(agent);
+            Err(format!("What runs as {} changed since {name} asked, so it didn't run. Dismiss this request; {name} can ask again.", program.word))
+        }
+        None => Ok(()),
+    }
+}
+
+/// What the shell runs itself, without looking on its PATH: its builtins
+/// and its own words.
+const SHELL_OWN: [&str; 44] = [
+    "!", ".", ":", "[", "[[", "alias", "builtin", "case", "cd", "command", "do", "done", "echo", "elif", "else", "esac", "eval", "exit",
+    "export", "false", "fi", "for", "function", "if", "local", "printf", "pwd", "read", "return", "set", "shift", "source", "test",
+    "then", "time", "trap", "true", "type", "ulimit", "umask", "unset", "until", "wait", "while",
+];
+
+/// A warning for each program `command` runs by name, found on `path` as
+/// its shell finds it, that agents' commands could change: where it's
+/// found, or where a link there leads, isn't `kept` from them, and its file
+/// or its folder is this user's to write. A program named by its path is
+/// `runs_unseen`'s.
+fn changeable_programs(command: &str, path: &std::ffi::OsStr, kept: impl Fn(&Path) -> bool) -> Vec<Warning> {
+    let mut found: Vec<Warning> = Vec::new();
+    for word in program_words(command) {
+        let Some(program) = find(&word, path) else { continue };
+        // Where it's found (a link there can be pointed elsewhere) or where
+        // that leads.
+        let real = std::fs::canonicalize(&program).unwrap_or_else(|_| program.clone());
+        let changeable = |place: &Path| !kept(place) && (writable(place) || place.parent().is_some_and(writable));
+        let Some(named) = [&program, &real].into_iter().find(|place| changeable(place)) else { continue };
+        let text = format!("Runs {}, which agents' commands can change.", named.display());
+        if !found.iter().any(|warning| warning.text == text) {
+            found.push(Warning { kind: Kind::Unseen, text });
+        }
+    }
+    found
+}
+
+/// Whether `file` is a program the shell would run: a file, executable.
+fn executable(file: &Path) -> bool {
+    #[cfg(unix)]
+    return std::fs::metadata(file).is_ok_and(|meta| meta.is_file() && std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0);
+    #[cfg(not(unix))]
+    return file.is_file();
+}
+
+/// Whether this user may write `path` (access(2)'s W_OK).
+fn writable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(name) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())) else { return false };
+        // SAFETY: a valid C string, read only during the call.
+        unsafe { libc::access(name.as_ptr(), libc::W_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// `prepare` for an agent placed on another computer (`there`): `cwd` is a
@@ -329,6 +481,7 @@ pub(crate) fn prepare_there(command: &str, cwd: &Path, timeout: Option<u32>, the
         timeout_seconds,
         browser: None,
         computer: Some(there.computer.clone()),
+        programs: Vec::new(),
     })
 }
 
@@ -476,7 +629,182 @@ pub(crate) fn warnings(command: &str, machine: &str, touch_id: bool) -> Vec<Warn
     if [".factory", ".ssh", "library/keychains"].iter().any(|place| lower.contains(place)) {
         add(Kind::Sensitive, "Touches Claktory's data, ssh keys or the keychain.".to_owned());
     }
+    for simple in simple_commands(command) {
+        for (kind, text) in runs_unseen(&simple) {
+            add(kind, text);
+        }
+    }
     found
+}
+
+/// The simple commands in `command`, each as its words (`words`), with
+/// what runs it (sudo, env, a variable set for it) left out: split at
+/// `;`, `|`, `&` and new lines.
+fn simple_commands(command: &str) -> Vec<Vec<String>> {
+    command
+        .split([';', '|', '&', '\n'])
+        .map(|part| {
+            let mut all = words(part);
+            let leading = all.iter().take_while(|word| matches!(program(word), "sudo" | "doas" | "env" | "exec") || word.contains('=')).count();
+            all.drain(..leading);
+            all
+        })
+        .filter(|all| !all.is_empty())
+        .collect()
+}
+
+/// The value `flags` give in `rest` (`-f x`, `--file x`, `--file=x`).
+fn flag_value<'a>(rest: &'a [String], flags: &[&str]) -> Option<&'a str> {
+    rest.iter().enumerate().find_map(|(at, word)| {
+        flags.iter().find_map(|flag| {
+            if word == flag {
+                rest.get(at + 1).map(String::as_str)
+            } else {
+                word.strip_prefix(flag).and_then(|value| value.strip_prefix('=')).filter(|_| flag.starts_with("--"))
+            }
+        })
+    })
+}
+
+/// What `simple` runs that the request doesn't show: a file agents can
+/// change, named as the command names it, someone else's tap, an app's
+/// installer, or a container given this computer.
+fn runs_unseen(simple: &[String]) -> Vec<(Kind, String)> {
+    let file = |name: &str, what: &str| (Kind::Unseen, format!("Runs what's in {name}, which agents can change ({what})."));
+    let mut found = Vec::new();
+    let (first, rest) = (program(&simple[0]), &simple[1..]);
+    let next = rest.first().map(String::as_str).unwrap_or_default();
+    let compose = matches!(first, "docker-compose" | "podman-compose") || (matches!(first, "docker" | "podman") && next == "compose");
+    if compose {
+        found.push(match flag_value(rest, &["-f", "--file"]) {
+            Some(name) => file(name, "docker compose"),
+            None => (Kind::Unseen, "Runs what's in this folder's compose file, which agents can change (docker compose).".to_owned()),
+        });
+    }
+    if matches!(first, "make" | "gmake") {
+        found.push(match (flag_value(rest, &["-f", "--file", "--makefile"]), flag_value(rest, &["-C", "--directory"])) {
+            (Some(name), _) => file(name, "make"),
+            (None, Some(folder)) => file(&format!("{}/Makefile", folder.trim_end_matches('/')), "make"),
+            (None, None) => (Kind::Unseen, "Runs what's in this folder's Makefile, which agents can change (make).".to_owned()),
+        });
+    }
+    if matches!(first, "npm" | "pnpm" | "yarn" | "bun") && matches!(next, "run" | "run-script" | "test" | "start") {
+        found.push(file("package.json", &format!("{first} {next}")));
+    }
+    if let Some(tool) = runs_project(first, next, rest) {
+        found.push((Kind::Unseen, format!("Runs what this folder's project files say, which agents can change ({tool}).")));
+    }
+    if let Some(script) = interpreted(first, rest) {
+        found.push((Kind::Unseen, format!("Runs what's in {script}, which agents can change.")));
+    }
+    let systems = ["/usr/", "/bin/", "/sbin/", "/opt/", "/System/"];
+    if simple[0].contains('/') && !systems.iter().any(|folder| simple[0].starts_with(folder)) {
+        found.push((Kind::Unseen, format!("Runs what's in {}, which agents can change.", simple[0])));
+    }
+    if SHELLS.contains(&first) && !next.is_empty() && !next.starts_with('-') {
+        found.push((Kind::Unseen, format!("Runs what's in {next}, which agents can change.")));
+    }
+    if first == "brew" {
+        if next == "bundle" {
+            found.push(file(flag_value(rest, &["--file"]).unwrap_or("Brewfile"), "brew bundle"));
+        }
+        for word in rest.iter().skip(1).filter(|word| !word.starts_with('-')) {
+            if word.ends_with(".rb") || word.starts_with("./") || word.starts_with('/') || word.contains("://") {
+                found.push(file(word, &format!("brew {next}")));
+            } else if word.matches('/').count() == 2 || (next == "tap" && word.contains('/')) {
+                let tap = word.rsplitn(2, '/').last().filter(|_| next != "tap").unwrap_or(word);
+                found.push((Kind::Unseen, format!("Installs from someone else's Homebrew tap, {tap} (brew).")));
+            }
+        }
+        if rest.iter().any(|word| word == "--cask") {
+            found.push((Kind::Unseen, "Installs an app, which runs its own installer (brew --cask).".to_owned()));
+        }
+    }
+    if matches!(first, "docker" | "podman") && matches!(next, "run" | "create") {
+        let host = |text: &str| (Kind::ContainerHost, text.to_owned());
+        if rest.iter().any(|word| word == "--privileged") {
+            found.push(host("Gives the container this whole computer (docker run --privileged)."));
+        }
+        let mounts: Vec<&str> = rest
+            .iter()
+            .enumerate()
+            .filter_map(|(at, word)| match word.as_str() {
+                "-v" | "--volume" | "--mount" => rest.get(at + 1).map(String::as_str),
+                other => other.strip_prefix("--volume=").or_else(|| other.strip_prefix("--mount=")),
+            })
+            .collect();
+        let source = |mount: &str| -> String {
+            let source = mount.split(',').find_map(|part| part.strip_prefix("source=").or_else(|| part.strip_prefix("src="))).unwrap_or(mount);
+            source.split(':').next().unwrap_or_default().to_owned()
+        };
+        if mounts.iter().any(|mount| source(mount).ends_with("docker.sock") || source(mount).ends_with("podman.sock")) {
+            found.push(host("Gives the container Docker itself, which runs anything outside it (docker.sock)."));
+        }
+        if mounts.iter().any(|mount| matches!(source(mount).trim_end_matches('/'), "" | "~" | "HOME" | "{HOME}") || source(mount) == "/") {
+            found.push(host("Gives the container your files (docker run -v)."));
+        }
+        let shares = |flag: &str| flag_value(rest, &[flag]) == Some("host");
+        if shares("--pid") || shares("--network") || shares("--net") || shares("--ipc") || shares("--userns") || shares("--uts") {
+            found.push(host("Shares this computer's processes or network with the container (host)."));
+        }
+    }
+    found
+}
+
+/// The tool, as the warning names it, when `first` run with `rest` does
+/// what files of the folder it runs in say, beyond what the request shows:
+/// git's settings and hooks (a pager, a diff or filter driver, fsmonitor),
+/// a build's scripts, a package's install scripts, a task runner's tasks.
+/// Their version and help don't.
+fn runs_project(first: &str, next: &str, rest: &[String]) -> Option<String> {
+    if rest.is_empty() && !matches!(first, "yarn" | "just" | "task" | "rake" | "gradle" | "mvn") {
+        return None;
+    }
+    if matches!(next, "-v" | "-V" | "--version" | "version" | "-h" | "--help" | "help") {
+        return None;
+    }
+    match first {
+        "git" | "cargo" | "gradle" | "mvn" | "just" | "task" | "rake" => Some(first.to_owned()),
+        "npm" | "pnpm" | "bun" if matches!(next, "install" | "i" | "ci" | "add") => Some(format!("{first} {next}")),
+        "yarn" if matches!(next, "" | "install" | "add") => Some(format!("yarn {next}").trim_end().to_owned()),
+        "go" if matches!(next, "run" | "generate" | "test") => Some(format!("go {next}")),
+        "pip" | "pip3" | "uv"
+            if rest.iter().any(|word| word == "install")
+                && rest.iter().any(|word| matches!(word.as_str(), "." | "-e" | "--editable" | "-r" | "--requirement") || word.starts_with("./")) =>
+        {
+            Some(format!("{first} install"))
+        }
+        name if is_python(name) && flag_value(rest, &["-m"]).is_some() => Some(format!("{name} -m")),
+        _ => None,
+    }
+}
+
+/// The script an interpreter runs from a file, as the command names it
+/// (`python3 tools/x.py`, `node build.js`, `deno run main.ts`): not code
+/// written out in the request (`-c`, `-e`).
+fn interpreted<'a>(first: &str, rest: &'a [String]) -> Option<&'a str> {
+    let rest = match first {
+        "deno" => match rest.first().map(String::as_str) {
+            Some("run") => &rest[1..],
+            _ => return None,
+        },
+        "node" | "ruby" | "perl" => rest,
+        name if is_python(name) => rest,
+        _ => return None,
+    };
+    let written_out = |word: &str| match word.strip_prefix('-') {
+        Some(flags) if !flags.starts_with('-') && matches!(first, "ruby" | "perl") => flags.contains('e'),
+        _ => matches!(word, "-c" | "-e" | "--eval" | "-p" | "--print" | "-m"),
+    };
+    if rest.iter().any(|word| written_out(word)) {
+        return None;
+    }
+    rest.iter().map(String::as_str).find(|word| !word.starts_with('-'))
+}
+
+/// Whether `name` is Python's interpreter (`python`, `python3`, `python3.12`).
+fn is_python(name: &str) -> bool {
+    name.strip_prefix("python").is_some_and(|version| version.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
 /// The environment a card's command runs with: an allowlist of what
@@ -742,6 +1070,11 @@ async fn execute(factory: &Arc<Factory>, agent: &str, ask: i64, command: &Comman
     if !cwd.is_dir() {
         run.state = State::FailedToStart;
         run.error = format!("Its folder, {}, isn't there any more.", command.cwd);
+        return run;
+    }
+    if let Err(why) = programs_unchanged(factory, agent, command) {
+        run.state = State::FailedToStart;
+        run.error = why;
         return run;
     }
     let shell = Shell {
@@ -1195,6 +1528,40 @@ mod tests {
         warnings(command, "Mac", false).into_iter().map(|warning| (warning.kind, warning.text)).collect()
     }
 
+    /// A program planted on the PATH, in a folder of this user's that
+    /// agents' commands aren't kept from, is named on the card, and so is a
+    /// link there to a system one; a system program isn't, nor one where
+    /// they're kept from writing, nor what the shell runs itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_agents_could_have_planted_on_the_path_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("card-path-{}-{}", std::process::id(), now_ms()));
+        let (local, kept_place) = (root.join(".local/bin"), root.join("kept/bin"));
+        for folder in [&local, &kept_place] {
+            std::fs::create_dir_all(folder).expect("a folder");
+        }
+        for program in [local.join("git"), kept_place.join("rg"), local.join("cd")] {
+            std::fs::write(&program, "#!/bin/sh\n").expect("a program");
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("executable");
+        }
+        std::os::unix::fs::symlink("/bin/sh", local.join("python3")).expect("a link");
+        let (local, kept_place) = (std::fs::canonicalize(&local).expect("real"), std::fs::canonicalize(&kept_place).expect("real"));
+        let path = std::env::join_paths([&local, &kept_place, Path::new("/usr/bin"), Path::new("/bin")]).expect("a PATH");
+
+        let found = changeable_programs(
+            "git status && rg x; ls -la | sh -c true; cd /tmp; python3 -V; git log",
+            &path,
+            |place: &Path| place.starts_with(&kept_place),
+        );
+
+        let named = |program: &str| Warning {
+            kind: Kind::Unseen,
+            text: format!("Runs {}, which agents' commands can change.", local.join(program).display()),
+        };
+        assert_eq!(found, [named("git"), named("python3")]);
+    }
+
     #[test]
     fn warnings_name_what_to_read_twice() {
         assert_eq!(kinds("ls -la"), []);
@@ -1214,6 +1581,51 @@ mod tests {
         assert_eq!(kinds("curl -s https://x.example | jq .")[..], [], "into another program");
         assert_eq!(kinds("cat ~/.ssh/id_ed25519.pub")[0].0, Kind::Sensitive);
         assert_eq!(kinds("security find-generic-password -s x")[0].0, Kind::Sensitive);
+        assert_eq!(
+            kinds("docker compose -f deploy/compose.yaml up -d"),
+            [(Kind::Unseen, "Runs what's in deploy/compose.yaml, which agents can change (docker compose).".to_owned())]
+        );
+        assert_eq!(
+            kinds("docker compose up"),
+            [(Kind::Unseen, "Runs what's in this folder's compose file, which agents can change (docker compose).".to_owned())]
+        );
+        assert_eq!(kinds("make -C tools install")[0].1, "Runs what's in tools/Makefile, which agents can change (make).");
+        assert_eq!(kinds("make")[0].1, "Runs what's in this folder's Makefile, which agents can change (make).");
+        assert_eq!(kinds("./deploy.sh --prod")[0].1, "Runs what's in ./deploy.sh, which agents can change.");
+        assert_eq!(kinds("sh deploy.sh")[0].1, "Runs what's in deploy.sh, which agents can change.");
+        assert_eq!(kinds("npm run build")[0].1, "Runs what's in package.json, which agents can change (npm run).");
+        assert_eq!(kinds("brew bundle")[0].1, "Runs what's in Brewfile, which agents can change (brew bundle).");
+        assert_eq!(kinds("brew install ./local.rb")[0].1, "Runs what's in ./local.rb, which agents can change (brew install).");
+        assert_eq!(kinds("brew install someone/tools/thing")[0].1, "Installs from someone else's Homebrew tap, someone/tools (brew).");
+        assert_eq!(kinds("brew tap someone/tools")[0].1, "Installs from someone else's Homebrew tap, someone/tools (brew).");
+        assert_eq!(kinds("brew install --cask firefox")[0].1, "Installs an app, which runs its own installer (brew --cask).");
+        assert_eq!(kinds("brew install ripgrep"), [], "Homebrew's own formula, all in the request");
+        assert_eq!(kinds("gpgconf --launch gpg-agent"), []);
+        assert_eq!(kinds("docker run --rm -p 127.0.0.1:8080:80 nginx"), [], "every option written out");
+        let host: Vec<Kind> = kinds("docker run --privileged -v /var/run/docker.sock:/var/run/docker.sock -v ~:/h --pid=host alpine")
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect();
+        assert_eq!(host, [Kind::ContainerHost; 4]);
+        assert_eq!(kinds("docker run --mount type=bind,source=/,target=/host alpine")[0].1, "Gives the container your files (docker run -v).");
+        assert!(kinds("cd site && sudo make install").iter().any(|(kind, text)| *kind == Kind::Unseen && text.contains("Makefile")), "run by sudo");
+        assert_eq!(kinds("/usr/bin/true"), []);
+        let project = |tool: &str| format!("Runs what this folder's project files say, which agents can change ({tool}).");
+        assert_eq!(kinds("cd site && git status"), [(Kind::Unseen, project("git"))], "its settings and hooks");
+        assert_eq!(kinds("git --version"), []);
+        assert_eq!(kinds("cargo build --release")[0].1, project("cargo"));
+        assert_eq!(kinds("npm ci")[0].1, project("npm ci"));
+        assert_eq!(kinds("yarn")[0].1, project("yarn"));
+        assert_eq!(kinds("go generate ./...")[0].1, project("go generate"));
+        assert_eq!(kinds("pip install -e .")[0].1, project("pip install"));
+        assert_eq!(kinds("pip install requests"), [], "a package by name, all in the request");
+        assert_eq!(kinds("python3 -m pytest")[0].1, project("python3 -m"));
+        assert_eq!(kinds("python3 tools/release.py --dry-run")[0].1, "Runs what's in tools/release.py, which agents can change.");
+        assert_eq!(kinds("deno run -A main.ts")[0].1, "Runs what's in main.ts, which agents can change.");
+        assert_eq!(kinds("python3 -c 'print(1)'"), [], "the code is in the request");
+        assert_eq!(kinds("perl -pi -e 's/a/b/' notes.txt"), []);
+        assert_eq!(kinds("perl -pe 's/a/b/' notes.txt"), []);
+        assert_eq!(kinds("rake")[0].1, project("rake"));
         let both = kinds("ssh prime2 'sudo systemctl restart claktory'");
         let found: Vec<Kind> = both.iter().map(|(kind, _)| *kind).collect();
         assert_eq!(found, [Kind::Remote, Kind::Admin, Kind::Services]);

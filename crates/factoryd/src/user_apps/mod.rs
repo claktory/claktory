@@ -138,8 +138,12 @@ fn well_formed(text: &str) -> bool {
     text.len() == 32 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Read without following a link at its name. Its second name while it's
+/// published (`incarnation`) is Claktory's own, so another name doesn't
+/// refuse it; nor could one give an agent anything it can't copy there.
 fn read_incarnation(path: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut crate::factory::open_no_link(path).ok()?, &mut text).ok()?;
     let text = text.trim();
     well_formed(text).then(|| text.to_owned())
 }
@@ -155,7 +159,7 @@ pub(crate) fn current_incarnation(home: &Home, agent: &str) -> Option<String> {
 /// hand) is replaced: the agent's grants stop matching, which is the safe
 /// way to fail.
 pub(crate) fn incarnation(home: &Home, agent: &str) -> std::io::Result<String> {
-    let dir = home.agent_dir(agent);
+    let (dir, folder) = (home.agent_dir(agent), home.agent_files(agent));
     let path = dir.join(INCARNATION);
     if let Some(found) = read_incarnation(&path) {
         return Ok(found);
@@ -164,27 +168,27 @@ pub(crate) fn incarnation(home: &Home, agent: &str) -> std::io::Result<String> {
     let fresh = crate::encoding::hex(&crate::vault::crypto::random::<16>());
     let aside = dir.join(format!(".{INCARNATION}-{}", crate::encoding::hex(&crate::vault::crypto::random::<6>())));
     let written = (|| {
-        let mut file = std::fs::File::create(&aside)?;
+        let mut file = folder.create_new(&aside, 0o666)?;
         file.write_all(format!("{fresh}\n").as_bytes())?;
         file.sync_all()
     })();
     if let Err(error) = written {
-        let _ = std::fs::remove_file(&aside);
+        let _ = folder.remove_file(&aside);
         return Err(error);
     }
-    let linked = std::fs::hard_link(&aside, &path);
+    let linked = crate::factory::hard_link_no_follow(&aside, &path);
     let result = match linked {
         Ok(()) => Ok(fresh),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => match read_incarnation(&path) {
             Some(theirs) => Ok(theirs),
             None => {
                 tracing::warn!(%agent, "an agent's incarnation didn't read; it has a new one, and its app grants stop matching");
-                std::fs::rename(&aside, &path).map(|()| fresh)
+                folder.rename(&aside, &path).map(|()| fresh)
             }
         },
         Err(error) => Err(error),
     };
-    let _ = std::fs::remove_file(&aside);
+    let _ = folder.remove_file(&aside);
     result
 }
 
@@ -388,12 +392,12 @@ pub(crate) fn pending_of(store: &Store, agent: &str) -> bool {
 }
 
 /// Rivet's conversation was cleared: its waiting proposals can't be seen
-/// any more, so they're closed as 'cleared' (shown as declined, and told
-/// apart from the person's decline in Needs you's History), without telling
-/// it.
+/// any more, so they're closed as 'cleared' (shown as declined, and listed
+/// withdrawn in Needs you's History, saying why from `closed`), without
+/// telling it.
 pub(crate) fn cleared(store: &Store, agent: &str) -> rusqlite::Result<()> {
     store.db().execute(
-        "UPDATE app_grant_proposals SET state = 'cleared', decided = ?2 WHERE agent = ?1 AND state = 'pending'",
+        "UPDATE app_grant_proposals SET state = 'cleared', decided = ?2, closed = 'cleared' WHERE agent = ?1 AND state = 'pending'",
         params![agent, now_ms()],
     )?;
     Ok(())
@@ -403,7 +407,7 @@ pub(crate) fn cleared(store: &Store, agent: &str) -> rusqlite::Result<()> {
 /// proposals made since then close as /clear's do.
 pub(crate) fn cleared_since(store: &Store, agent: &str, since: i64) -> rusqlite::Result<()> {
     store.db().execute(
-        "UPDATE app_grant_proposals SET state = 'cleared', decided = ?3 WHERE agent = ?1 AND state = 'pending' AND created >= ?2",
+        "UPDATE app_grant_proposals SET state = 'cleared', decided = ?3, closed = 'went_back' WHERE agent = ?1 AND state = 'pending' AND created >= ?2",
         params![agent, since, now_ms()],
     )?;
     Ok(())

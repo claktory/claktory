@@ -131,6 +131,13 @@ class _ConnectStepState extends State<ConnectStep> {
                     label: 'Use a code instead',
                     onPressed: () => setState(() => _withAccount = false),
                   ),
+                // The way back from choosing another computer by mistake,
+                // as the code's view has it.
+                if (claktories != null && claktories.canChooseLocal)
+                  Button(
+                    label: 'Set up Claktory on $thisComputer',
+                    onPressed: () => claktories.setLocalBackend(true),
+                  ),
               ],
             ),
           ],

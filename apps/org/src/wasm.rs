@@ -5,7 +5,7 @@ use std::cell::RefCell;
 
 use serde_json::Value;
 
-use crate::{Agent, App, Document, Host, Level, Membership, OrgError, Role, WaitingDevice};
+use crate::{Agent, App, DeployRole, DeployState, Deploying, Document, Host, Level, Membership, OrgError, Pulled, PulledClaktory, Role, WaitingDevice};
 
 wit_bindgen::generate!({
     world: "app-with-org",
@@ -157,5 +157,50 @@ impl Host for WasmHost {
 
     fn release(&mut self) -> Result<Option<String>, OrgError> {
         org::release().map_err(error)
+    }
+
+    fn pulled(&mut self, topic: &str, scope: &str) -> Result<Option<Pulled>, OrgError> {
+        Ok(org::pulled(topic, scope).map_err(error)?.map(|list| Pulled {
+            current: list.current,
+            signed_at: list.signed_at,
+            every: list.every,
+            claktories: list
+                .claktories
+                .into_iter()
+                .map(|one| PulledClaktory { claktory: one.claktory, holds: one.holds, seen_at: one.seen_at, behind: one.behind })
+                .collect(),
+        }))
+    }
+
+    fn deploy(&mut self, name: &str, size: &str, host: &str, role: DeployRole) -> Result<String, OrgError> {
+        let role = match role {
+            DeployRole::Member => org::DeployRole::Member,
+            DeployRole::Chat => org::DeployRole::Chat,
+        };
+        org::deploy(name, size, host, role).map_err(error)
+    }
+
+    fn deploys(&mut self) -> Result<Vec<Deploying>, OrgError> {
+        Ok(org::deploys()
+            .map_err(error)?
+            .into_iter()
+            .map(|one| Deploying {
+                id: one.id,
+                name: one.name,
+                host: one.host,
+                role: match one.role {
+                    org::DeployRole::Member => DeployRole::Member,
+                    org::DeployRole::Chat => DeployRole::Chat,
+                },
+                state: match one.state {
+                    org::DeployState::Asking => DeployState::Asking,
+                    org::DeployState::Started => DeployState::Started,
+                    org::DeployState::Joined => DeployState::Joined,
+                    org::DeployState::Failed => DeployState::Failed,
+                },
+                why: one.why,
+                at: one.at,
+            })
+            .collect())
     }
 }

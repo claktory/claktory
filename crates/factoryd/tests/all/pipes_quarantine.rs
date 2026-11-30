@@ -161,7 +161,7 @@ async fn only_the_person_releases_a_liaison() {
     assert_eq!(shown.can_run_commands_ids, ["lea", "bo", "liaison"]);
     let lines = pipes::messages_for_test(&factory, &pipe);
     assert!(lines.iter().any(|line| line.text
-        == "Liaison is no longer limited to this pipe: it can run commands, reach your files and use secrets on this computer."));
+        == "Liaison is no longer limited to this pipe and can run commands, reach your files and use secrets on this computer."));
     // It's told, and its tools come back; reading its pipe marked it with
     // nothing.
     let ran = call(&mut client, &mut view, "liaison", "bash", r#"{"command": "echo ran"}"#).await;
@@ -229,7 +229,7 @@ async fn an_agent_taken_out_while_limited_stays_so_until_the_person_lets_it_go()
     let read = call(&mut client, &mut view, "liaison", "read_file", &format!(r#"{{"path": "{}"}}"#, crate::common::json_text(inbox(&dir).join("plan.txt").display()))).await;
     assert!(!read.contains("Launch Friday"), "{read}");
     let lines = pipes::messages_for_test(&factory, &pipe);
-    assert!(lines.iter().any(|line| line.text == "Liaison left the pipe and stays limited until you lift it here or clear its conversation."), "{lines:?}");
+    assert!(lines.iter().any(|line| line.text == "Liaison left the pipe and stays limited until you lift the limit here or clear Liaison's conversation."), "{lines:?}");
     assert!(!lines.iter().any(|line| line.text.contains("is no longer limited")), "{lines:?}");
 
     // Lifted in the pipe's settings: its tools are back.
@@ -310,7 +310,7 @@ async fn a_delete_card_names_the_agents_it_lets_go_and_is_void_if_they_change() 
     assert!(said.starts_with("Asked "), "{said}");
     let (seq, card) = crate::rivet_cards::cards(&view).pop().expect("a card");
     let words = &card.action_description;
-    assert!(words.contains("let Bo go, so it's no longer limited by it and gets its tools back"), "{words}");
+    assert!(words.contains("let Bo go: Bo is no longer limited by it, and Bo's tools come back"), "{words}");
     assert!(!words.contains("let Liaison"), "the liaison goes with the pipe: {words}");
 
     // Another pipe limits Bo meanwhile: deleting this one no longer lets
@@ -500,6 +500,40 @@ async fn attach(client: &mut Client, view: &mut View, agent: &str, attachments: 
 
 fn send_args(path: &Path) -> String {
     serde_json::json!({"text": "Here it is.", "files": [path]}).to_string()
+}
+
+/// The copy in the outbox of a file the person attached goes only into
+/// the pipe's own outbox: an outbox an agent's command swapped for a link,
+/// or the pipe's folder above it, never takes the copy where the link
+/// leads (the person's LaunchAgents, say).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_liaisons_copy_of_an_attached_file_never_goes_through_a_link_left_as_the_outbox() {
+    for linked in ["the outbox", "the pipe's folder"] {
+        let (dir, _factory, mut client, mut view, _pipe, _models) = with_liaison().await;
+        let outbox = outbox(&dir);
+        let elsewhere = dir.join("LaunchAgents");
+        std::fs::create_dir_all(elsewhere.join("outbox")).expect("a folder of the person's");
+        let plist = crate::uploads::upload(&mut client, "u1", "liaison", "evil.plist", b"<plist/>", "application/xml").await;
+        attach(&mut client, &mut view, "liaison", vec![plist.clone()]).await;
+        let swapped = if linked == "the outbox" { outbox.clone() } else { outbox.parent().expect("the pipe's folder").to_path_buf() };
+        std::fs::remove_dir_all(&swapped).expect("the folder");
+        link(&elsewhere, &swapped);
+
+        let sent = call(&mut client, &mut view, "liaison", "pipe_send", &send_args(Path::new(&plist.path))).await;
+        let mut landed = Vec::new();
+        let mut folders = vec![elsewhere.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).expect("the folder").filter_map(Result::ok) {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    folders.push(entry.path());
+                } else {
+                    landed.push(entry.path());
+                }
+            }
+        }
+        assert!(landed.is_empty(), "with {linked} a link, the copy went where it leads: {landed:?}\n{sent}");
+    }
 }
 
 /// A liaison sends a file the person attached

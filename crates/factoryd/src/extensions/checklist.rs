@@ -516,7 +516,35 @@ pub(crate) struct Change {
     /// An agent id; empty for the person.
     pub actor: String,
     pub text: String,
+    /// The agents its text names by id, after `Named::label`.
+    named: Option<Named>,
 }
+
+/// A history line naming agents by id (an owner, a handoff chain), which
+/// the person reads by their names (`Change::read`).
+#[derive(Clone, Debug, PartialEq)]
+struct Named {
+    label: &'static str,
+    agents: Vec<String>,
+}
+
+impl Change {
+    /// Its text with the agents it names by `name`.
+    fn read(&self, name: &dyn Fn(&str) -> String) -> String {
+        let Some(named) = &self.named else { return self.text.clone() };
+        let head = format!("{}{}", named.label, named.agents.join(CHAIN_ARROW));
+        match self.text.strip_prefix(&head) {
+            Some(rest) => {
+                let names: Vec<String> = named.agents.iter().map(|agent| name(agent)).collect();
+                format!("{}{}{rest}", named.label, names.join(CHAIN_ARROW))
+            }
+            None => self.text.clone(),
+        }
+    }
+}
+
+/// What separates a handoff chain's agents.
+const CHAIN_ARROW: &str = " \u{2192} ";
 
 /// Which items to read. Every read of checklist data goes through `query`.
 #[derive(Default)]
@@ -640,6 +668,11 @@ fn changes(events: Vec<Row>) -> Vec<Change> {
     let mut log: Vec<Change> = Vec::new();
     let mut joinable = false;
     for (time, when, actor, kind, value) in events {
+        let named = match kind.as_str() {
+            "owner" if !value.is_empty() => Some(Named { label: "Owner: ", agents: vec![value.clone()] }),
+            "chain" => Some(Named { label: "Handoff chain: ", agents: value.split(CHAIN_ARROW).map(str::to_owned).collect() }),
+            _ => None,
+        };
         let text = match kind.as_str() {
             "created" => "Added".to_owned(),
             "status" => Status::parse(&value).map_or(value, |status| status.label().to_owned()),
@@ -665,7 +698,7 @@ fn changes(events: Vec<Row>) -> Vec<Change> {
             continue;
         }
         joinable = matches!(kind.as_str(), "status" | "owner");
-        log.push(Change { time, when, actor, text });
+        log.push(Change { time, when, actor, text, named });
     }
     log
 }
@@ -695,7 +728,7 @@ fn add_chained(store: &Store, agent: &str, actor: &str, texts: &[String], owner:
         )?;
         record(&transaction, agent, id, now, actor, "created", text)?;
         if !chain.is_empty() {
-            record(&transaction, agent, id, now, actor, "chain", &chain.join(" \u{2192} "))?;
+            record(&transaction, agent, id, now, actor, "chain", &chain.join(CHAIN_ARROW))?;
         }
         if !owner.is_empty() {
             record(&transaction, agent, id, now, actor, "owner", owner)?;
@@ -1831,7 +1864,7 @@ fn line(item: &Item) -> String {
         let _ = write!(line, " \u{2192} G{}", item.goal);
     }
     if let Some(chain) = &item.chain {
-        let _ = write!(line, " [{}: {}]", chain.position(), chain.agents.join(" \u{2192} "));
+        let _ = write!(line, " [{}: {}]", chain.position(), chain.agents.join(CHAIN_ARROW));
     }
     if item.status == Status::Blocked {
         match (item.wait, item.wait_ref.as_str()) {
@@ -1983,11 +2016,13 @@ impl Extension for Checklist {
         // What's asked about its items, and what landed for them.
         let requests = team::requests(factory, Some(inner), None);
         let landed = team::landed(factory, Some(agent));
+        // The person reads agents by name; one gone, by its id.
+        let name = |id: &str| inner.config.agent(id).map_or_else(|| id.to_owned(), |agent| agent.name.clone());
         let shown: Vec<v1::ChecklistItem> = items
             .iter()
             .map(|item| {
                 let key = item_key(agent, item.id);
-                shown_item(factory, agent, item, &hide, requests.of(&key), landed.get(&key))
+                shown_item(factory, agent, item, &hide, &name, requests.of(&key), landed.get(&key))
             })
             .collect();
         let goals = match goals(&factory.store, agent, true) {
@@ -2095,6 +2130,7 @@ fn shown_item(
     list: &str,
     item: &Item,
     hide: &dyn Fn(&str) -> String,
+    name: &dyn Fn(&str) -> String,
     requests: &[v1::ItemRequest],
     landed: Option<&Vec<v1::Landed>>,
 ) -> v1::ChecklistItem {
@@ -2105,7 +2141,7 @@ fn shown_item(
         _ => item.blocked_on.clone(),
     });
     let log =
-        item.log.iter().map(|change| v1::ChecklistUpdate { time: change.time, text: hide(&change.text), author: change.actor.clone() });
+        item.log.iter().map(|change| v1::ChecklistUpdate { time: change.time, text: hide(&change.read(name)), author: change.actor.clone() });
     // Asked: when its oldest question waiting was.
     let asked_ms =
         requests.iter().filter(|request| matches!(request.kind.as_str(), "question" | "steps")).map(|request| request.asked_ms).min();
@@ -2704,7 +2740,7 @@ fn reaches(factory: &Factory, from: &str, to: &str) -> bool {
 
 /// "Bo \u{2192} Fugo \u{2192} Abbacchio"
 fn chain_names(factory: &Factory, chain: &Chain) -> String {
-    chain.agents.iter().map(|id| name_of(factory, id)).collect::<Vec<_>>().join(" \u{2192} ")
+    chain.agents.iter().map(|id| name_of(factory, id)).collect::<Vec<_>>().join(CHAIN_ARROW)
 }
 
 /// The chain `names` asks for, as agent ids: 2 to MAX_CHAIN agents, none
@@ -2725,8 +2761,8 @@ fn checked_chain(factory: &Factory, agent: &str, names: &[String]) -> Result<Vec
         let Some(step) = config.agent(id) else { return Err(format!("There's no agent \"{id}\".")) };
         if !super::enabled(step, ID) {
             return Err(format!(
-                "{} doesn't have the Checklist on, so it couldn't pass the item on: the person turns it on in its settings. Nothing was added.",
-                step.name
+                "{name} doesn't have the Checklist on, so {name} couldn't take the item: the person turns the Checklist on in {name}'s settings. Nothing was added.",
+                name = step.name
             ));
         }
     }
@@ -2734,7 +2770,11 @@ fn checked_chain(factory: &Factory, agent: &str, names: &[String]) -> Result<Vec
         if let (Some(from), Some(to)) = (config.agent(&pair[0]), config.agent(&pair[1]))
             && !super::agents::can_message(config, from, to)
         {
-            return Err(format!("{} can't message {}, so it couldn't pass the item on to it. Nothing was added.", from.name, to.name));
+            return Err(format!(
+                "{from} can't message {to}, so {from} couldn't pass the item on to {to}. Nothing was added.",
+                from = from.name,
+                to = to.name
+            ));
         }
     }
     Ok(ids)

@@ -43,7 +43,33 @@ impl Factory {
     /// account of the provider with `add_account`, else in place of its
     /// first (unless it's one already signed in).
     pub async fn start_login(self: &Arc<Self>, provider_id: &str, method_id: &str, add_account: bool) -> Result<(), RequestError> {
-        self.begin_login(provider_id, method_id, add_account, None)
+        let by = crate::sign_in_origins::by_asker(self, Some(&crate::grants::Asker::Owner));
+        self.begin_login(provider_id, method_id, add_account, None, by)
+    }
+
+    /// `start_login`, asked for by `by` (a principal, as text), whom the
+    /// account it adds is kept as added by (`crate::sign_in_origins`).
+    pub(crate) async fn start_login_by(
+        self: &Arc<Self>,
+        provider_id: &str,
+        method_id: &str,
+        add_account: bool,
+        by: String,
+    ) -> Result<(), RequestError> {
+        self.begin_login(provider_id, method_id, add_account, None, by)
+    }
+
+    /// Tests: `start_login`, asked for by `by`.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn start_login_as_for_tests(
+        self: &Arc<Self>,
+        provider_id: &str,
+        method_id: &str,
+        add_account: bool,
+        by: &claktory_link::Principal,
+    ) -> Result<(), RequestError> {
+        self.begin_login(provider_id, method_id, add_account, None, by.to_string())
     }
 
     /// Starts signing in as `start_login` does, with a key the person
@@ -56,7 +82,8 @@ impl Factory {
         add_account: bool,
         key: zeroize::Zeroizing<String>,
     ) -> Result<(), RequestError> {
-        self.begin_login(provider_id, method_id, add_account, Some(key))
+        let by = crate::sign_in_origins::by_owner(self);
+        self.begin_login(provider_id, method_id, add_account, Some(key), by)
     }
 
     fn begin_login(
@@ -65,6 +92,7 @@ impl Factory {
         method_id: &str,
         add_account: bool,
         key: Option<zeroize::Zeroizing<String>>,
+        by: String,
     ) -> Result<(), RequestError> {
         let providers = self.lock().providers.clone();
         let Some(provider) = providers.iter().find(|provider| provider.id == provider_id) else {
@@ -99,7 +127,7 @@ impl Factory {
         tokio::spawn(async move {
             let outcome = factory.models.login(&provider_id, &method_id, &interaction, add_account).await;
             let how = crate::provider_requests::SignedIn::of(&outcome);
-            factory.finish_login(generation, &provider_id, &before, outcome).await;
+            factory.finish_login(generation, &provider_id, &before, outcome, &by).await;
             // An agent's request it was for ends with it.
             crate::provider_requests::sign_in_ended(&factory, &provider_id, started, &how);
         });
@@ -127,7 +155,32 @@ impl Factory {
     /// Signs out of one of a provider's accounts; an empty `account_id`, all.
     pub async fn sign_out(&self, provider_id: &str, account_id: &str) -> Result<(), RequestError> {
         self.known_account(provider_id, account_id)?;
+        self.not_a_seat(provider_id, account_id)?;
+        let seats: Vec<String> = crate::seats::member::seats(self)
+            .into_iter()
+            .filter(|(_, provider, _, _)| provider == provider_id)
+            .map(|(_, _, account, _)| account)
+            .collect();
+        if account_id.is_empty() && !seats.is_empty() {
+            // All of the provider's accounts but the seats the organization
+            // assigned, which stay.
+            let theirs: Vec<String> = {
+                let inner = self.lock();
+                let provider = inner.providers.iter().find(|provider| provider.id == provider_id);
+                provider
+                    .map(|provider| provider.accounts.iter().map(|account| account.id.clone()).filter(|id| !seats.contains(id)).collect())
+            }
+            .unwrap_or_default();
+            for account in theirs {
+                self.models.logout(provider_id, &account).await?;
+                crate::sign_in_origins::signed_out(self, provider_id, &account);
+            }
+            self.refresh_models().await;
+            self.accounts_changed(provider_id, false);
+            return Ok(());
+        }
         self.models.logout(provider_id, account_id).await?;
+        crate::sign_in_origins::signed_out(self, provider_id, account_id);
         self.refresh_models().await;
         self.accounts_changed(provider_id, false);
         Ok(())
@@ -153,10 +206,25 @@ impl Factory {
         if account_id.is_empty() {
             return Err(RequestError::Empty("account_id"));
         }
+        if label.is_some() {
+            self.not_a_seat(provider_id, account_id)?;
+        }
         self.models.update_account(provider_id, account_id, label, retry).await?;
         self.refresh_models().await;
         self.accounts_changed(provider_id, false);
         Ok(())
+    }
+
+    /// Fails for a seat the organization assigned (`crate::seats::member`):
+    /// nobody here signs it out or renames it.
+    fn not_a_seat(&self, provider_id: &str, account_id: &str) -> Result<(), RequestError> {
+        if account_id.is_empty() || !crate::seats::member::is_seat(self, provider_id, account_id) {
+            return Ok(());
+        }
+        let org = self.feed.in_force().map(|in_force| in_force.here.org_name.trim().to_owned()).filter(|name| !name.is_empty());
+        let org = org.unwrap_or_else(|| "Your organization".to_owned());
+        let message = format!("{org} assigned this account to this Claktory, so you can't sign it out or rename it here.");
+        Err(RequestError::Provider(factory_agent::Error::Models { code: "assigned", message }))
     }
 
     /// Fails unless the provider exists and, when `account_id` isn't empty,
@@ -187,11 +255,29 @@ impl Factory {
         self.capacity_changed();
     }
 
-    async fn finish_login(&self, generation: u64, provider_id: &str, before: &[(String, String)], outcome: Result<(), Error>) {
+    async fn finish_login(&self, generation: u64, provider_id: &str, before: &[(String, String)], outcome: Result<(), Error>, by: &str) {
         match outcome {
             Ok(()) => {
                 // The new credential changes which providers and models are available.
                 self.refresh_models().await;
+                // Who added the accounts it added.
+                let added: Vec<String> = {
+                    let inner = self.lock();
+                    let accounts =
+                        inner.providers.iter().find(|provider| provider.id == provider_id).map(|provider| provider.accounts.clone());
+                    accounts
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|account| account.id)
+                        .filter(|id| !before.iter().any(|(known, _)| known == id))
+                        .collect()
+                };
+                for account in &added {
+                    crate::sign_in_origins::signed_in(self, provider_id, account, by);
+                }
+                if !added.is_empty() {
+                    self.refresh_models().await;
+                }
                 if let Some(why) = crate::feed::settings::undo_refused(self, provider_id, before).await {
                     self.update_flow(generation, |view| {
                         view.prompt = None;

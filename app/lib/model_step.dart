@@ -9,6 +9,7 @@ import 'identity.dart';
 import 'mobile/metrics.dart' show TypeScale;
 import 'login.dart';
 import 'name_step.dart' show StepCard;
+import 'org_managed.dart' show orgAllowedProviders, orgNoProvidersText;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'provider_picker.dart';
 import 'scope.dart';
@@ -197,23 +198,33 @@ class _ConnectModelState extends State<ConnectModel> {
 
   List<Widget> _choices(BuildContext context, Workspace workspace) {
     final palette = Palette.of(context);
-    Provider? withMethod(String id, String method) => workspace.providers
+    // Only those its organization allows, when it chooses them.
+    final allowed = orgAllowedProviders(workspace);
+    Provider? withMethod(String id, String method) => allowed
         .where((p) => p.id == id && p.methods.any((m) => m.id == method))
         .firstOrNull;
     final claude = withMethod('anthropic', 'oauth');
     final chatGpt = withMethod('openai-codex', 'oauth');
     final keys = [
-      for (final p in workspace.providers)
+      for (final p in allowed)
         if (p.methods.any((m) => m.id == 'api_key')) p.name,
     ];
     return [
       ..._heading(
         context,
         'Connect a model',
-        'Your agents need an AI model to work. Sign in with your Claude or '
-            'ChatGPT plan, or use an API key.',
+        allowed.isEmpty
+            ? 'Your agents need an AI model to work.'
+            : 'Your agents need an AI model to work. Sign in with your Claude '
+                  'or ChatGPT plan, or use an API key.',
       ),
-      const AiProviderConsent(adding: false),
+      if (allowed.isEmpty)
+        Text(
+          orgNoProvidersText(workspace),
+          style: TypeScale.of(context).body.copyWith(color: palette.textMuted),
+        )
+      else
+        const AiProviderConsent(adding: false),
       const SizedBox(height: Space.l),
       if (claude != null)
         _Choice(
@@ -267,7 +278,7 @@ class _ConnectModelState extends State<ConnectModel> {
   List<Widget> _keyChoice(BuildContext context, Workspace workspace) {
     // Each provider with only its API key way in.
     final providers = [
-      for (final provider in workspace.providers)
+      for (final provider in orgAllowedProviders(workspace))
         if (provider.methods.any((m) => m.id == 'api_key'))
           provider.deepCopy()..methods.retainWhere((m) => m.id == 'api_key'),
     ];

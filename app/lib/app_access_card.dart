@@ -59,6 +59,13 @@ String appAccessReach(String app, List<String> hosts, List<String> private) {
   return '$reach, so ${_andList(private)} could leave this computer.';
 }
 
+/// Whether [holds], a source's own words for what it holds, already says
+/// where it could go: every one of the app's [hosts], or with none, that
+/// the app can't reach the internet.
+bool holdsSaysReach(String holds, List<String> hosts) => hosts.isEmpty
+    ? holds.contains("can't reach the internet")
+    : hosts.every(holds.contains);
+
 /// Rivet's proposal of what an installed app may read and which agents may
 /// use it (AppAccessProposal), shown exactly as it would be given, source
 /// by source and agent by agent: the app with who vouches for it, each
@@ -311,6 +318,9 @@ class _AppAccessCardState extends State<AppAccessCard> with PublishesAnswer {
         if (source.private) source.label,
     ];
     final reach = appAccessReach(name, access.hosts, private);
+    final said = access.sources.every(
+      (source) => holdsSaysReach(source.holds, access.hosts),
+    );
     return [
       _Heading('$name could read:'),
       for (final source in access.sources)
@@ -346,19 +356,21 @@ class _AppAccessCardState extends State<AppAccessCard> with PublishesAnswer {
             ],
           ),
         ),
-      const SizedBox(height: Space.s),
-      if (access.hosts.isNotEmpty && private.isNotEmpty)
-        Container(
-          padding: const EdgeInsets.all(Space.s),
-          decoration: BoxDecoration(
-            color: palette.signal.withValues(alpha: 0.06),
-            border: Border.all(color: palette.signal.withValues(alpha: 0.4)),
-            borderRadius: BorderRadius.circular(Radii.control),
-          ),
-          child: Text(reach, style: type.body.copyWith(color: palette.text)),
-        )
-      else
-        Text(reach, style: type.caption.copyWith(color: palette.textFaint)),
+      if (!said) ...[
+        const SizedBox(height: Space.s),
+        if (access.hosts.isNotEmpty && private.isNotEmpty)
+          Container(
+            padding: const EdgeInsets.all(Space.s),
+            decoration: BoxDecoration(
+              color: palette.signal.withValues(alpha: 0.06),
+              border: Border.all(color: palette.signal.withValues(alpha: 0.4)),
+              borderRadius: BorderRadius.circular(Radii.control),
+            ),
+            child: Text(reach, style: type.body.copyWith(color: palette.text)),
+          )
+        else
+          Text(reach, style: type.caption.copyWith(color: palette.textFaint)),
+      ],
     ];
   }
 

@@ -2,10 +2,11 @@
 //! and what the model is given.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use factory_agent::{AssistantMessage, AssistantPart, Message, StopReason, Usage, UserContent, UserPart};
 use factory_protocol::v1::{self, Entry, entry::Kind};
-use factoryd::transcript::{Page, Transcript};
+use factoryd::transcript::{Page, Seals, Transcript};
 use serde_json::{Value, json};
 
 use crate::common::{Client, View, apply_request, create_agent, start, temp_dir};
@@ -47,7 +48,7 @@ async fn older_segments_show_the_same_without_their_images_data() {
     std::fs::write(dir.join("segment-0001.json"), first.to_string()).expect("write");
     std::fs::write(dir.join("segment-0002.json"), second.to_string()).expect("write");
 
-    let transcript = Transcript::load(dir.clone(), "builder".into()).await.expect("load");
+    let transcript = Transcript::load(dir.clone(), "builder".into(), Arc::new(Seals::unchecked())).await.expect("load");
     let shown: Vec<String> = transcript
         .window()
         .1
@@ -267,7 +268,7 @@ fn same(read: &Transcript, whole: &Transcript) {
 async fn older_segments_come_back_from_disk_as_they_were() {
     let dir = temp_dir();
     conversation(&dir);
-    let whole = Transcript::load(dir.clone(), "builder".into()).await.expect("load");
+    let whole = Transcript::load(dir.clone(), "builder".into(), Arc::new(Seals::unchecked())).await.expect("load");
     let entries = all(&whole);
     assert!(dir.join("transcript-index.json").is_file() && dir.join("transcript-entries.bin").is_file());
     // Held: the newest segment's 302 entries (a first page needs only 200).
@@ -290,7 +291,7 @@ async fn older_segments_come_back_from_disk_as_they_were() {
     assert_eq!(whole.waiting_seqs(), [ask]);
 
     // Read again, from the index.
-    let mut read = Transcript::load(dir.clone(), "builder".into()).await.expect("load");
+    let mut read = Transcript::load(dir.clone(), "builder".into(), Arc::new(Seals::unchecked())).await.expect("load");
     same(&read, &whole);
     // The card is held, and changes on disk too.
     let Some(Kind::AskPerson(card)) = read.entry(ask).and_then(|entry| entry.kind.clone()) else { panic!("the request is held") };
@@ -303,8 +304,8 @@ async fn older_segments_come_back_from_disk_as_they_were() {
     let mut seven = vec![prompt("last6", 6_900_000)];
     seven.extend(exchanges(7, 150, "anthropic/claude-sonnet-4-6"));
     write(&dir, 7, &segment(true, 7, seven));
-    let grown = Transcript::load(dir.clone(), "builder".into()).await.expect("load");
-    let again = Transcript::load(dir.clone(), "builder".into()).await.expect("load");
+    let grown = Transcript::load(dir.clone(), "builder".into(), Arc::new(Seals::unchecked())).await.expect("load");
+    let again = Transcript::load(dir.clone(), "builder".into(), Arc::new(Seals::unchecked())).await.expect("load");
     // Without what the index knew of the newest segment, the segment before
     // it is read for the prompt it carried over.
     let path = dir.join("transcript-index.json");
@@ -312,9 +313,9 @@ async fn older_segments_come_back_from_disk_as_they_were() {
     assert!(index["next"].is_object(), "{}", index["next"]);
     index["next"] = Value::Null;
     std::fs::write(&path, index.to_string()).expect("write");
-    let unknown = Transcript::load(dir.clone(), "builder".into()).await.expect("load");
+    let unknown = Transcript::load(dir.clone(), "builder".into(), Arc::new(Seals::unchecked())).await.expect("load");
     forget_index(&dir);
-    let whole = Transcript::load(dir.clone(), "builder".into()).await.expect("load");
+    let whole = Transcript::load(dir.clone(), "builder".into(), Arc::new(Seals::unchecked())).await.expect("load");
     assert_eq!(texts(&all(&whole)).iter().filter(|text| *text == "last6").count(), 1, "a carried prompt shows once");
     same(&grown, &whole);
     same(&again, &whole);
@@ -324,9 +325,9 @@ async fn older_segments_come_back_from_disk_as_they_were() {
     let mut two = exchanges(2, 120, "anthropic/claude-sonnet-4-6");
     two.push(calls("cross", "bash", 2_900_000));
     write(&dir, 2, &segment(true, 2, two));
-    let changed = Transcript::load(dir.clone(), "builder".into()).await.expect("load");
+    let changed = Transcript::load(dir.clone(), "builder".into(), Arc::new(Seals::unchecked())).await.expect("load");
     forget_index(&dir);
-    let whole = Transcript::load(dir.clone(), "builder".into()).await.expect("load");
+    let whole = Transcript::load(dir.clone(), "builder".into(), Arc::new(Seals::unchecked())).await.expect("load");
     assert_eq!(whole.len(), grown.len() - 60);
     same(&changed, &whole);
 }
@@ -346,8 +347,9 @@ async fn scrolling_back_searching_and_going_back_reach_entries_on_disk() {
     let folder = dir.join("home/agents/builder");
     std::fs::create_dir_all(&folder).expect("folder");
     conversation(&folder);
-    let whole = all(&Transcript::load(folder.clone(), "builder".into()).await.expect("load"));
+    let whole = all(&Transcript::load(folder.clone(), "builder".into(), Arc::new(Seals::unchecked())).await.expect("load"));
     forget_index(&folder);
+    factoryd::transcript::adopt_all_for_test(&dir.join("home"));
 
     let (addr, _factory) = start(&dir).await;
     let (mut client, workspace, _) = Client::connect(addr).await;

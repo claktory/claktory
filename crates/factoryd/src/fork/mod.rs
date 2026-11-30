@@ -33,12 +33,14 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use factory_agent::{AgentEvent, AssistantPart, Message, ToolResultMessage, ToolResultPart, UserContent, UserMessage, UserPart};
+use factory_agent::own_files::OwnFolder;
 use factory_protocol::v1;
 use serde::{Deserialize, Serialize};
 
 use crate::factory::{Factory, Queued, RequestError, transcript_of};
 use crate::transcript::log;
 use crate::transcript::now_ms;
+use crate::transcript::seal::{Chain, Seals};
 
 /// The folder in an agent's own where its other versions are kept.
 pub(crate) const BRANCHES: &str = "branches";
@@ -111,9 +113,10 @@ pub(crate) async fn fork(factory: &Arc<Factory>, id: &str, seq: u64, timestamp_m
         halt(factory, id).await?;
         let unread = unread(factory, id);
         let known = unread.first().cloned();
+        let seals = factory.seals.clone();
         let (set_aside, told) = blocking(move || {
-            let set_aside = set_aside(&dir, point, &made_by, now_ms())?;
-            cut(&dir, point)?;
+            let set_aside = set_aside(&dir, point, &made_by, now_ms(), &seals)?;
+            cut(&dir, point, &seals)?;
             let told = forgotten(&dir, known.as_ref().or(set_aside.as_ref()))?;
             Ok((set_aside, told))
         })
@@ -139,9 +142,10 @@ pub(crate) async fn switch(factory: &Arc<Factory>, id: &str, branch: &str, by: B
         halt(factory, id).await?;
         let unread = unread(factory, id);
         let known = unread.first().cloned();
+        let seals = factory.seals.clone();
         let (set_aside, told) = blocking(move || {
             let point = parting(&dir, &chosen)?;
-            let set_aside = set_aside(&dir, point, &made_by, now_ms())?;
+            let set_aside = set_aside(&dir, point, &made_by, now_ms(), &seals)?;
             bring_back(&dir, &chosen)?;
             // Switched back to what it remembers, it's told nothing: that
             // version's folder is gone.
@@ -178,11 +182,12 @@ pub(crate) async fn start_over(factory: &Arc<Factory>, id: &str, reason: &str) -
     }
     let dir = factory.home.agent_dir(id);
     let made_by = id.to_owned();
+    let seals = factory.seals.clone();
     let set_aside = blocking(move || {
         let segments = segments(&dir)?;
         let Some((&first, path)) = segments.iter().next() else { return Ok(None) };
         let ms = messages(path)?.0.first().and_then(|message| i64::try_from(message.timestamp()).ok()).unwrap_or_else(now_ms);
-        let set_aside = set_aside(&dir, Point { segment: first, index: 0, ms }, &made_by, now_ms())?;
+        let set_aside = set_aside(&dir, Point { segment: first, index: 0, ms }, &made_by, now_ms(), &seals)?;
         if set_aside.is_some() {
             for path in segments.values() {
                 std::fs::remove_file(path)?;
@@ -200,8 +205,13 @@ pub(crate) async fn start_over(factory: &Arc<Factory>, id: &str, reason: &str) -
         let reason = reason.trim_end();
         let stop = if reason.ends_with(['.', '!', '?']) { "" } else { "." };
         let said = format!("{name} started over: {reason}{stop} Its earlier conversation is kept in its other versions.");
-        let (transcript, persist) =
-            crate::transcript::Transcript::begun(factory.home.agent_dir(id), id.to_owned(), factory.old_segments.clone(), said);
+        let (transcript, persist) = crate::transcript::Transcript::begun(
+            factory.home.agent_dir(id),
+            id.to_owned(),
+            factory.old_segments.clone(),
+            said,
+            factory.seals.clone(),
+        );
         let runtime = inner.agents.entry(id.to_owned()).or_default();
         runtime.transcript = Some(transcript);
         // What the run before still reports belongs to the conversation set aside.
@@ -244,7 +254,7 @@ pub(crate) async fn delete(factory: &Factory, id: &str, branch: &str) -> Result<
     if read_branch(&folder).is_none() {
         return Err(RequestError::NoBranch(branch.to_owned()));
     }
-    tokio::fs::remove_dir_all(&folder).await?;
+    factory.home.agent_files(id).remove_dir_all(&folder)?;
     factory.broadcast_workspace(&factory.lock());
     Ok(())
 }
@@ -473,7 +483,7 @@ async fn settle(
         if let Some(mut kept) = read_branch(&folder) {
             kept.note = Some(noted);
             let bytes = serde_json::to_vec_pretty(&kept).map_err(std::io::Error::other)?;
-            replace(&folder.join(BRANCH_FILE), &bytes)?;
+            replace(&factory.home.agent_files(id), &folder.join(BRANCH_FILE), &bytes)?;
         }
     }
     Ok(kept)
@@ -501,6 +511,9 @@ fn close_cards(factory: &Factory, id: &str, since: i64, why: &str) -> usize {
     }
     if let Err(error) = crate::provider_requests::cleared_since(&factory.store, id, since) {
         tracing::warn!(agent = %id, %error, "could not decline its provider requests");
+    }
+    if let Err(error) = crate::computers::org_create::cleared_since(&factory.store, id, since) {
+        tracing::warn!(agent = %id, %error, "could not decline its requests to create an organization");
     }
     let waiting = factory.vault.waiting_requests().unwrap_or_default();
     let mut withdrew = false;
@@ -600,13 +613,11 @@ fn messages(path: &Path) -> std::io::Result<(Vec<Message>, bool)> {
     Ok((read.messages, read.compaction.is_some()))
 }
 
-/// Writes `bytes` to `path` through a file beside it renamed over it, so a
-/// hard link to the old file keeps the old.
-fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+/// Writes `bytes` to `path`, in the conversation's folder `own`, through a
+/// file beside it renamed over it, so a hard link to the old file keeps the
+/// old, and never through a link on the way.
+fn replace(own: &OwnFolder, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    own.replace(path, bytes, None)
 }
 
 /// The messages of the conversation in `dir` from `point` on, as they
@@ -632,29 +643,39 @@ fn after(dir: &Path, point: Point) -> std::io::Result<Vec<Message>> {
 
 /// Sets the conversation in `dir` aside as another version, from `point`
 /// on: links its files into a new folder of `branches/` with its
-/// `branch.json`. None when nothing comes after `point`.
-fn set_aside(dir: &Path, point: Point, made_by: &str, now: i64) -> std::io::Result<Option<Branch>> {
+/// `branch.json`, each sealed there as far as Claktory wrote it, so it reads
+/// back so once brought back. None when nothing comes after `point`.
+fn set_aside(dir: &Path, point: Point, made_by: &str, now: i64, seals: &Seals) -> std::io::Result<Option<Branch>> {
     let after = after(dir, point)?;
     if after.is_empty() {
         return Ok(None);
     }
+    let own = OwnFolder::new(dir);
     let mut id = now.to_string();
     let mut number = 1;
-    while dir.join(BRANCHES).join(&id).exists() {
+    while std::fs::symlink_metadata(dir.join(BRANCHES).join(&id)).is_ok() {
         number += 1;
         id = format!("{now}-{number}");
     }
     // Made beside its place and renamed into it whole, so it's counted
     // (`count`) only once it has its branch.json.
     let folder = dir.join(BRANCHES).join(format!(".new-{id}"));
-    if folder.exists() {
-        std::fs::remove_dir_all(&folder)?;
+    if std::fs::symlink_metadata(&folder).is_ok() {
+        own.remove_dir_all(&folder)?;
     }
-    std::fs::create_dir_all(&folder)?;
-    for path in segments(dir)?.values() {
+    own.create_dir_all(&folder)?;
+    let book = seals.book(dir)?;
+    let place = dir.join(BRANCHES).join(&id);
+    // Only files themselves: a link left among them could name a file of
+    // Claktory's an agent can't read.
+    for (number, path) in segments(dir)?.iter().filter(|(_, path)| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())) {
+        if book.has(*number) {
+            let sealed = book.check(*number, &std::fs::read(path)?, log::is_lines(path));
+            seals.record(dir, &place, *number, sealed.chain)?;
+        }
         let into = folder.join(path.file_name().unwrap_or_default());
-        if std::fs::hard_link(path, &into).is_err() {
-            std::fs::copy(path, &into)?;
+        if own.hard_link(path, &into).is_err() {
+            own.replace_with(&into, None, |out| std::io::copy(&mut crate::factory::open_no_link(path)?, out).map(drop))?;
         }
     }
     let branch = Branch {
@@ -666,8 +687,8 @@ fn set_aside(dir: &Path, point: Point, made_by: &str, now: i64) -> std::io::Resu
         made_by: made_by.to_owned(),
         note: None,
     };
-    replace(&folder.join(BRANCH_FILE), &serde_json::to_vec_pretty(&branch).map_err(std::io::Error::other)?)?;
-    std::fs::rename(&folder, dir.join(BRANCHES).join(&branch.id))?;
+    replace(&own, &folder.join(BRANCH_FILE), &serde_json::to_vec_pretty(&branch).map_err(std::io::Error::other)?)?;
+    own.rename(&folder, &dir.join(BRANCHES).join(&branch.id))?;
     Ok(Some(branch))
 }
 
@@ -705,13 +726,19 @@ fn label(after: &[Message], from: i64) -> String {
 }
 
 /// Cuts the conversation in `dir` right before `point`: its segment keeps
-/// what came before, everything else as it was, and later segments go
-/// (their copies stay in the version set aside).
-fn cut(dir: &Path, point: Point) -> std::io::Result<()> {
+/// what came before, everything else as it was (as far as Claktory wrote
+/// it), and later segments go (their copies stay in the version set aside).
+fn cut(dir: &Path, point: Point, seals: &Seals) -> std::io::Result<()> {
     let segments = segments(dir)?;
     if let Some(path) = segments.get(&point.segment) {
         // In the form it has, the rest of it as it was.
-        let mut segment = log::read::<serde_json::Value>(path)?;
+        let mut bytes = std::fs::read(path)?;
+        let lines = log::is_lines(path);
+        let book = seals.book(dir)?;
+        if book.has(point.segment) && seals.checks() {
+            bytes.truncate(usize::try_from(book.check(point.segment, &bytes, lines).chain.length).unwrap_or(usize::MAX));
+        }
+        let mut segment = log::parse::<serde_json::Value>(path, &bytes).map_err(std::io::Error::other)?;
         segment.messages.truncate(point.index as usize);
         let whole = log::WholeSegment {
             compaction: segment.compaction.as_ref(),
@@ -720,7 +747,11 @@ fn cut(dir: &Path, point: Point) -> std::io::Result<()> {
             pinned: &segment.pinned,
             frame: segment.frame.as_ref(),
         };
-        log::replace(path, &whole.bytes(log::is_lines(path)).map_err(std::io::Error::other)?)?;
+        let bytes = whole.bytes(lines).map_err(std::io::Error::other)?;
+        let chain = Chain::EMPTY.after(&bytes, lines);
+        seals.record(dir, dir, point.segment, chain)?;
+        log::replace(path, &bytes)?;
+        seals.prune(dir, dir, point.segment, chain);
     }
     for (_, path) in segments.range(point.segment + 1..) {
         std::fs::remove_file(path)?;
@@ -755,13 +786,14 @@ fn parting(dir: &Path, branch: &Path) -> std::io::Result<Point> {
 /// conversation's files go (set aside already), the version's come back,
 /// and its folder goes.
 fn bring_back(dir: &Path, branch: &Path) -> std::io::Result<()> {
+    let own = OwnFolder::new(dir);
     for path in segments(dir)?.values() {
-        std::fs::remove_file(path)?;
+        own.remove_file(path)?;
     }
     for (_, path) in segments(branch)? {
-        std::fs::rename(&path, dir.join(path.file_name().unwrap_or_default()))?;
+        own.rename(&path, &dir.join(path.file_name().unwrap_or_default()))?;
     }
-    std::fs::remove_dir_all(branch)
+    own.remove_dir_all(branch)
 }
 
 /// Tests: takes `id`'s conversation back to the entry `seq`, as the person does.
@@ -840,9 +872,9 @@ mod tests {
             let point = Point { segment: 1, index: 1, ms: 2 };
             assert_eq!(after(&dir, point).expect("after"), [two.clone(), three.clone(), four.clone()]);
 
-            let branch = set_aside(&dir, point, "", 10).expect("set aside").expect("a version");
+            let branch = set_aside(&dir, point, "", 10, &Seals::unchecked()).expect("set aside").expect("a version");
             assert_eq!((branch.id.as_str(), branch.label.as_str(), branch.messages), ("10", "two", 3));
-            cut(&dir, point).expect("cut");
+            cut(&dir, point, &Seals::unchecked()).expect("cut");
             assert_eq!(segments(&dir).expect("segments").keys().copied().collect::<Vec<_>>(), [1]);
             let first = log::path(&dir, 1, lines);
             assert_eq!(messages(&first).expect("read").0, std::slice::from_ref(&one));
@@ -856,7 +888,7 @@ mod tests {
             // It parts right after "one"; nothing of the conversation is past that.
             let parts = parting(&dir, &version).expect("parting");
             assert_eq!((parts.segment, parts.index), (1, 1));
-            assert!(set_aside(&dir, parts, "", 11).expect("set aside").is_none());
+            assert!(set_aside(&dir, parts, "", 11, &Seals::unchecked()).expect("set aside").is_none());
             bring_back(&dir, &version).expect("back");
             assert_eq!(after(&dir, point).expect("after"), [two, three, four]);
             assert!(!version.exists());

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::{Value as SqlValue, ValueRef};
+use factory_agent::own_files::How;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
@@ -59,9 +60,12 @@ impl std::ops::Deref for Answer {
     }
 }
 
+/// An agent's own database, in its folder.
+const DATABASE: &str = "database.sqlite";
+
 pub(crate) fn path(home: &Home, target: &Target) -> PathBuf {
     match target {
-        Target::Own(agent) => home.agent_dir(agent).join("database.sqlite"),
+        Target::Own(agent) => home.agent_dir(agent).join(DATABASE),
         Target::Factory => home.db_path(),
     }
 }
@@ -119,16 +123,20 @@ pub(crate) fn open(home: &Home, target: &Target, create: bool) -> Result<Option<
     let path = path(home, target);
     let failed = |error: rusqlite::Error| format!("The database couldn't be opened: {error}");
     let mut db = match target {
-        Target::Own(_) => {
-            if !path.exists() {
+        Target::Own(agent) => {
+            if std::fs::symlink_metadata(&path).is_err() {
                 if !create {
                     return Ok(None);
                 }
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent).map_err(|error| format!("The database couldn't be created: {error}"))?;
                 }
+            } else {
+                // A file of its own, never a link or another name of a file
+                // (Claktory's records, say) left at its name.
+                home.agent_files(agent).open(&path, How::Read).map_err(|error| format!("The database couldn't be opened: {error}"))?;
             }
-            let db = Connection::open(&path).map_err(failed)?;
+            let db = Connection::open_with_flags(own_path(home, agent)?, OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(failed)?;
             db.pragma_update(None, "journal_mode", "wal").map_err(failed)?;
             let page_size: i64 = db.pragma_query_value(None, "page_size", |row| row.get(0)).map_err(failed)?;
             db.pragma_update(None, "max_page_count", MAX_BYTES / page_size.max(512)).map_err(failed)?;
@@ -152,9 +160,30 @@ pub(crate) fn open_read_only(home: &Home, target: &Target) -> Result<Option<Conn
         return Err("This database is a link to another file, so it can't be read.".to_owned());
     }
     let failed = |error: rusqlite::Error| format!("The database couldn't be opened: {error}");
-    let mut db = read_only(&path).map_err(failed)?;
+    let mut db = match target {
+        Target::Own(agent) => {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+            let db = Connection::open_with_flags(own_path(home, agent)?, flags).map_err(failed)?;
+            db.pragma_update(None, "query_only", true).map_err(failed)?;
+            db
+        }
+        Target::Factory => read_only(&path).map_err(failed)?,
+    };
     guard(&mut db, target, true).map_err(failed)?;
     Ok(Some(db))
+}
+
+/// The agent's database at its folder's real place: opened with
+/// SQLITE_OPEN_NOFOLLOW, SQLite then refuses a link the agent left at its
+/// name, while a link of the person's above it (a linked home folder) was
+/// already resolved here. SQLite opens the database, its journal and the
+/// other files beside it without following a link at their own names.
+fn own_path(home: &Home, agent: &str) -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    let folder = std::fs::canonicalize(home.agent_dir(agent)).map_err(|error| format!("The database couldn't be opened: {error}"))?;
+    #[cfg(windows)]
+    let folder = home.agent_dir(agent);
+    Ok(folder.join(DATABASE))
 }
 
 /// How many names the file has (a hard link to factory.db has two).
@@ -385,10 +414,7 @@ mod tests {
     }
 
     fn home() -> (Home, PathBuf) {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("factory-database-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_dir::create(&std::env::temp_dir());
         (Home::new(dir.clone()), dir)
     }
 
@@ -448,6 +474,34 @@ mod tests {
         let vacuum = db.execute_batch(&format!("VACUUM INTO '{}'", copy.display())).unwrap_err();
         assert!(vacuum.to_string().contains("authoriz"), "{vacuum}");
         assert!(!copy.exists());
+    }
+
+    /// An agent's own database that's a link, or another name, to
+    /// Claktory's records is never opened as its own, to read or to write.
+    #[cfg(unix)]
+    #[test]
+    fn an_own_database_that_names_claktorys_records_is_never_opened() {
+        let (home, dir) = home();
+        let own = Target::Own("scout".into());
+        std::fs::create_dir_all(home.agent_dir("scout")).expect("mkdir");
+        Connection::open(home.db_path()).expect("open").execute_batch("CREATE TABLE grants (agent TEXT);").expect("records");
+        let at = path(&home, &own);
+        for link in [true, false] {
+            if link {
+                std::os::unix::fs::symlink(home.db_path(), &at).expect("a link");
+            } else {
+                std::fs::hard_link(home.db_path(), &at).expect("another name");
+            }
+            assert!(open(&home, &own, true).is_err(), "opened through {}", if link { "a link" } else { "another name" });
+            assert!(open_read_only(&home, &own).is_err());
+            std::fs::remove_file(&at).expect("remove");
+        }
+        let mut db = open(&home, &own, true).expect("open").expect("made");
+        exec(&mut db, &own, "CREATE TABLE notes (body TEXT)", None).expect("its own");
+        let records = Connection::open(home.db_path()).expect("open");
+        let tables: i64 = records.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0)).expect("count");
+        assert_eq!(tables, 1, "Claktory's records were written");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

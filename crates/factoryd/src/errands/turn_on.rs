@@ -171,7 +171,7 @@ async fn ask(factory: Arc<Factory>, asker: String, args: Args) -> Result<ToolRes
             crate::card_actions::ask(&factory, &asker, &title, &description, &quoted, &Action::Browser(whose))
         }
         Setup::Runs(command) => {
-            let mut prepared = crate::command_cards::prepare(&command, &home_folder(), Some(SETUP_SECONDS)).map_err(|why| format!("{why} Nothing was asked."))?;
+            let mut prepared = crate::command_cards::prepare(&factory, &asker, &command, &home_folder(), Some(SETUP_SECONDS)).map_err(|why| format!("{why} Nothing was asked."))?;
             prepared.browser = Some(whose);
             let action = serde_json::to_string(&Action::Execute(Box::new(prepared.clone()))).map_err(|error| format!("Couldn't ask: {error}"))?;
             let description = format!("{gives} This Mac needs Apple's container tool for it: Execute runs the command below, once, as you, then turns the browser on.");

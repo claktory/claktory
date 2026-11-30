@@ -113,11 +113,7 @@ mod test_dir;
 /// FACTORYD_TEST_KEEP is set.
 pub fn temp_dir() -> PathBuf {
     raise_open_files();
-    #[cfg(windows)]
-    let base = factoryd::windows::fs::long_path(&std::env::temp_dir());
-    #[cfg(unix)]
-    let base = std::env::temp_dir();
-    test_dir::create(&base)
+    test_dir::create(&test_dirs_base())
 }
 
 /// Whether `ps` starts here. A sandbox that runs no set-uid program (an
@@ -129,6 +125,20 @@ pub fn ps_runs() -> bool {
 
 pub fn end_tasks_under(dir: &Path) {
     test_dir::cleanup::end_tasks(&[dir.to_owned()]);
+}
+
+/// Where tests' folders go: the temporary folder, but on Linux the build's
+/// own, since a Claktory home in /tmp would leave its contained commands
+/// unable to make anything directly in /tmp.
+fn test_dirs_base() -> PathBuf {
+    // On Windows TEMP may be in 8.3 short names (C:\Users\CLAKTO~3\…),
+    // which the backend spells out wherever it resolves a path.
+    #[cfg(windows)]
+    return factoryd::windows::fs::long_path(&std::env::temp_dir());
+    #[cfg(target_os = "linux")]
+    return PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    #[cfg(not(any(windows, target_os = "linux")))]
+    std::env::temp_dir()
 }
 
 pub fn home(dir: &Path) -> Home {
@@ -946,6 +956,7 @@ pub fn describe(entries: &[v1::Entry]) -> Vec<String> {
             Some(Kind::ProviderRequest(request)) => {
                 format!("provider request {} ({:?}, {}, {:?})", request.id, request.kind(), request.provider_id, request.state())
             }
+            Some(Kind::OrgCreateRequest(request)) => format!("org create request {} ({:?})", request.id, request.state()),
             None => "empty".into(),
         });
     }

@@ -57,8 +57,7 @@ impl Found {
 /// The runtime this computer can run containers with, and its disk mode,
 /// as its hello says it ("podman, quota"); empty when it has none.
 pub(crate) async fn detect() -> String {
-    let found = tokio::task::spawn_blocking(find).await.ok().flatten();
-    match found {
+    match found().await {
         Some(found) => {
             tracing::info!(runtime = %found.said(), "this host runs Claktories with this");
             found.said()
@@ -68,6 +67,22 @@ pub(crate) async fn detect() -> String {
             String::new()
         }
     }
+}
+
+/// What `detect` found when the host's worker started, found again only
+/// if it found nothing then.
+static FOUND: std::sync::Mutex<Option<Found>> = std::sync::Mutex::new(None);
+
+/// The runtime this host runs Claktories with, and its disk mode.
+pub(crate) async fn found() -> Option<Found> {
+    if let Some(found) = *crate::locking::lock(&FOUND) {
+        return Some(found);
+    }
+    let found = tokio::task::spawn_blocking(find).await.ok().flatten();
+    if let Some(found) = found {
+        *crate::locking::lock(&FOUND) = Some(found);
+    }
+    found
 }
 
 fn find() -> Option<Found> {

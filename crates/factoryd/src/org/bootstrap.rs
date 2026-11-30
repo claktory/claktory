@@ -18,6 +18,10 @@
 //!   its own key, and shows the token with its first pull; the org
 //!   Claktory lists it in the directory and takes the token, once. Then
 //!   the token is erased from the file and from the home.
+//! - **The chat Claktory's** (`"role":"chat"`) is a member's whose deploy
+//!   token says chat: it hosts the organization's rooms (`rooms.host` on),
+//!   and the org Claktory lists it as the organization's chat Claktory, at
+//!   most one, whose visitors are its admins (`super::chat`).
 //!
 //! A file that isn't one (not a regular file of this user's alone, over
 //! 64 KiB, or not exactly one of these) stops the Claktory before it does
@@ -28,7 +32,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use claktory_link::deploy::DeployToken;
+use claktory_link::deploy::{DeployToken, Deploys};
 use claktory_link::document::Scope;
 use claktory_link::{Key, Place, Principal};
 use rusqlite::OptionalExtension;
@@ -75,6 +79,16 @@ CREATE TABLE org_deploy_held (
 -- On the org Claktory: when the door said its claim had expired unused
 -- (Unix seconds).
 ALTER TABLE org_door ADD COLUMN expired INTEGER;
+";
+
+pub(crate) const CHAT: &str = "
+-- On the org Claktory: what each deploy token deploys (member or chat),
+-- and who made it (a principal), who drives what's done for it once
+-- it's taken.
+ALTER TABLE org_deploy_tokens ADD COLUMN role TEXT NOT NULL DEFAULT 'member';
+ALTER TABLE org_deploy_tokens ADD COLUMN made_by TEXT;
+-- What the bootstrap file made this Claktory: org, member or chat.
+ALTER TABLE org_bootstrap ADD COLUMN role TEXT;
 ";
 
 /// Where the bootstrap file is named.
@@ -151,7 +165,7 @@ struct MemberFile {
 
 enum File {
     Org(OrgFile),
-    Member(MemberFile),
+    Member(MemberFile, Deploys),
 }
 
 /// The file at `path`, read as Claktory reads one: never through a link,
@@ -193,12 +207,13 @@ fn parse(bytes: &[u8]) -> Result<File, String> {
     let role = object.remove("role").ok_or_else(not_one)?;
     let file = match role.as_str() {
         Some("org") => File::Org(serde_json::from_value(value).map_err(|_| not_one())?),
-        Some("member") => File::Member(serde_json::from_value(value).map_err(|_| not_one())?),
+        Some("member") => File::Member(serde_json::from_value(value).map_err(|_| not_one())?, Deploys::Member),
+        Some("chat") => File::Member(serde_json::from_value(value).map_err(|_| not_one())?, Deploys::Chat),
         _ => return Err(not_one()),
     };
     match &file {
         File::Org(org) => check_org(org)?,
-        File::Member(member) => check_member(member)?,
+        File::Member(member, role) => check_member(member, *role)?,
     }
     Ok(file)
 }
@@ -252,7 +267,7 @@ fn check_org(file: &OrgFile) -> Result<(), String> {
     Ok(())
 }
 
-fn check_member(file: &MemberFile) -> Result<(), String> {
+fn check_member(file: &MemberFile, role: Deploys) -> Result<(), String> {
     let wrong = |what: &str| Err(format!("{NOT_ONE} {what}"));
     if file.v != 1 {
         return wrong("It's from a newer Claktory.");
@@ -266,8 +281,11 @@ fn check_member(file: &MemberFile) -> Result<(), String> {
     }
     // Only the organization's own token: checked for its time by the org
     // Claktory, which also knows whether it was taken.
-    if DeployToken::open(&file.deploy_token, &org, i64::MIN).is_none() {
+    let Some(token) = DeployToken::open(&file.deploy_token, &org, i64::MIN) else {
         return wrong("Its deploy token isn't the organization's.");
+    };
+    if token.role != role {
+        return wrong("Its deploy token deploys another kind of Claktory.");
     }
     Ok(())
 }
@@ -301,10 +319,20 @@ pub async fn at_start(factory: &Arc<Factory>, given: Option<PathBuf>) -> Result<
         .execute("INSERT INTO org_bootstrap (one, path) VALUES (1, ?1) ON CONFLICT (one) DO NOTHING", [path.to_string_lossy()])
         .map_err(|error| error.to_string())?;
     let file = parse(&read(&path)?)?;
+    let role = match &file {
+        File::Org(_) => "org",
+        File::Member(_, role) => role_name(*role),
+    };
+    factory.store.db().execute("UPDATE org_bootstrap SET role = ?1", [role]).map_err(|error| error.to_string())?;
     turn_organizations_on(factory).await?;
     match file {
         File::Org(file) => found(factory, file)?,
-        File::Member(file) => join(factory, file)?,
+        File::Member(file, role) => {
+            if role == Deploys::Chat {
+                host_rooms(factory).await?;
+            }
+            join(factory, file)?;
+        }
     }
     factory.store.db().execute("UPDATE org_bootstrap SET done = ?1", [now()]).map_err(|error| error.to_string())?;
     tracing::info!("started in the organization from its bootstrap file");
@@ -325,6 +353,21 @@ async fn turn_organizations_on(factory: &Arc<Factory>) -> Result<(), String> {
         })
         .await
         .map_err(|error| format!("Organizations couldn't be turned on: {error}"))
+}
+
+/// The chat Claktory hosts the organization's rooms: `rooms.host` on in
+/// config.json, as `org.enabled` is.
+async fn host_rooms(factory: &Arc<Factory>) -> Result<(), String> {
+    if factory.lock().config.rooms.host {
+        return Ok(());
+    }
+    factory
+        .edit_config(|config| {
+            config.rooms.host = true;
+            Ok(())
+        })
+        .await
+        .map_err(|error| format!("Rooms couldn't be turned on: {error}"))
 }
 
 /// The org Claktory's first start.
@@ -414,19 +457,26 @@ fn join(factory: &Arc<Factory>, file: MemberFile) -> Result<(), String> {
 pub fn check(path: &Path) -> Result<&'static str, String> {
     Ok(match parse(&read(path)?)? {
         File::Org(_) => "org",
-        File::Member(_) => "member",
+        File::Member(_, Deploys::Member) => "member",
+        File::Member(_, Deploys::Chat) => "chat",
     })
 }
 
 /// What the records in `home` say of its organization, for `factoryd
 /// status`: whether a first start from a bootstrap file finished, and
-/// its role ("org" or "member") once pinned. Read only, beside the
-/// running backend; a home from before organizations has neither.
+/// its role ("org", "member", or "chat" for the member its bootstrap file
+/// made the chat Claktory) once pinned. Read only, beside the running backend; a home from before
+/// organizations has neither.
 pub fn seen(home: &crate::home::Home) -> Seen {
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let Ok(db) = rusqlite::Connection::open_with_flags(home.db_path(), flags) else { return Seen::default() };
     let done = db.query_row("SELECT done FROM org_bootstrap", [], |row| row.get::<_, Option<i64>>(0)).ok().flatten().is_some();
-    let role = db.query_row("SELECT role FROM org_membership", [], |row| row.get(0)).ok();
+    let role: Option<String> = db.query_row("SELECT role FROM org_membership", [], |row| row.get(0)).ok();
+    let made: Option<String> = db.query_row("SELECT role FROM org_bootstrap", [], |row| row.get(0)).ok().flatten();
+    let role = match role {
+        Some(role) if role == "member" && made.as_deref() == Some("chat") => Some("chat".to_owned()),
+        role => role,
+    };
     Seen { bootstrapped: done, role }
 }
 
@@ -497,10 +547,31 @@ pub(crate) fn held_deploy_token(factory: &Factory) -> Option<String> {
     factory.store.db().query_row("SELECT token FROM org_deploy_held", [], |row| row.get(0)).optional().ok().flatten()
 }
 
-/// On the org Claktory, a deploy token for a Claktory named `name`,
-/// reached at `addresses`, good for a day: signed, for its bootstrap file.
-#[cfg_attr(not(feature = "test-hooks"), allow(dead_code, reason = "the organization's app deploys with it once it's built"))]
-pub(crate) fn deploy_token(factory: &Factory, name: &str, addresses: &[String]) -> Result<String, String> {
+pub(crate) fn role_name(role: Deploys) -> &'static str {
+    match role {
+        Deploys::Member => "member",
+        Deploys::Chat => "chat",
+    }
+}
+
+/// On the org Claktory, a deploy token for a Claktory named `name`, to be
+/// `role`, reached at `addresses`, good for a day, made by `by`: signed,
+/// for its bootstrap file. A chat Claktory only while the organization
+/// has none, listed or on its way.
+#[cfg_attr(not(feature = "test-hooks"), allow(dead_code, reason = "deploys mint with `mint`"))]
+pub(crate) fn deploy_token(factory: &Factory, name: &str, role: Deploys, addresses: &[String], by: &Principal) -> Result<String, String> {
+    mint(factory, name, role, addresses, by).map(|minted| minted.signed.to_string())
+}
+
+/// A deploy token just made: as signed, for the bootstrap file alone, and
+/// which one it is (its random part), for the org Claktory's own records.
+pub(crate) struct Minted {
+    pub(crate) signed: zeroize::Zeroizing<String>,
+    pub(crate) id: String,
+}
+
+/// `deploy_token`, with which token it is.
+pub(crate) fn mint(factory: &Factory, name: &str, role: Deploys, addresses: &[String], by: &Principal) -> Result<Minted, String> {
     if !matches!(feed::membership(factory), Some(membership) if membership.role == Role::Org) {
         return Err("Only the organization's own Claktory deploys.".to_owned());
     }
@@ -508,23 +579,60 @@ pub(crate) fn deploy_token(factory: &Factory, name: &str, addresses: &[String]) 
         return Err("A Claktory needs a name of at most 64 characters.".to_owned());
     }
     let key = factory.vault.organization_key().map_err(|_| "The organization's key waits until your secrets are unlocked.".to_owned())?;
-    let token = DeployToken::new(&claktory_link::signed::public(&key), name, now(), crate::vault::crypto::random());
+    let _one_at_a_time = crate::locking::lock(&factory.org.deploying);
+    if role == Deploys::Chat {
+        let waiting: i64 = factory
+            .store
+            .db()
+            .query_row("SELECT COUNT(*) FROM org_deploy_tokens WHERE role = 'chat' AND taken_by IS NULL AND exp >= ?1", [now()], |row| {
+                row.get(0)
+            })
+            .map_err(|error| error.to_string())?;
+        if waiting > 0 || feed::chat_claktory(factory).is_some() {
+            return Err("The organization's groups already run on another Claktory.".to_owned());
+        }
+    }
+    let token = DeployToken::new(&claktory_link::signed::public(&key), name, role, now(), crate::vault::crypto::random());
     factory
         .store
         .db()
         .execute(
-            "INSERT INTO org_deploy_tokens (token, name, addresses, exp) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![token.token, token.name, serde_json::to_string(addresses).unwrap_or_default(), token.exp],
+            "INSERT INTO org_deploy_tokens (token, name, addresses, exp, role, made_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                token.token,
+                token.name,
+                serde_json::to_string(addresses).unwrap_or_default(),
+                token.exp,
+                role_name(role),
+                by.to_string()
+            ],
         )
         .map_err(|error| error.to_string())?;
-    Ok(token.sign(&key))
+    Ok(Minted { signed: zeroize::Zeroizing::new(token.sign(&key)), id: token.token })
+}
+
+/// On the org Claktory, the deploy token `id` not taken yet forgotten: the
+/// Claktory it was for won't come.
+pub(crate) fn forget(factory: &Factory, id: &str) {
+    if let Err(error) = factory.store.db().execute("DELETE FROM org_deploy_tokens WHERE token = ?1 AND taken_by IS NULL", [id]) {
+        tracing::error!(%error, "could not forget a deploy token");
+    }
+}
+
+/// On the org Claktory, where the Claktory the deploy token `id` is for is
+/// reached, as the directory will list it.
+pub(crate) fn reached_at(factory: &Factory, id: &str, addresses: &[String]) {
+    let addresses = serde_json::to_string(addresses).unwrap_or_default();
+    if let Err(error) = factory.store.db().execute("UPDATE org_deploy_tokens SET addresses = ?2 WHERE token = ?1", [id, &addresses]) {
+        tracing::error!(%error, "could not keep where a deployed Claktory is reached");
+    }
 }
 
 /// A deploy token shown to the org Claktory, as it stands.
 pub(crate) enum Shown {
     /// Shown for the first time: the Claktory it deploys, as the directory
     /// lists it once it's taken (`taken`).
-    First { token: String, name: String, addresses: Vec<String> },
+    First { token: String, name: String, addresses: Vec<String>, role: Deploys, by: Option<Principal> },
     /// Shown again by the key that took it: nothing more is listed.
     Again,
 }
@@ -536,17 +644,35 @@ pub(crate) enum Shown {
 pub(crate) fn shown_deploy_token(factory: &Factory, org: &Key, text: &str, claktory: &Key) -> Result<Shown, Refusal> {
     let refused = |message: &str| Refusal::refused("bad_deploy_token", message);
     let token = DeployToken::open(text, org, now()).ok_or_else(|| refused("This deploy token isn't good: ask for a new one."))?;
-    let row: Option<(String, String, Option<String>)> = factory
+    struct Made {
+        name: String,
+        addresses: String,
+        taken_by: Option<String>,
+        role: String,
+        by: Option<String>,
+    }
+    let made = factory
         .store
         .db()
-        .query_row("SELECT name, addresses, taken_by FROM org_deploy_tokens WHERE token = ?1", [&token.token], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        .query_row("SELECT name, addresses, taken_by, role, made_by FROM org_deploy_tokens WHERE token = ?1", [&token.token], |row| {
+            Ok(Made { name: row.get(0)?, addresses: row.get(1)?, taken_by: row.get(2)?, role: row.get(3)?, by: row.get(4)? })
         })
         .optional()
         .map_err(|_| Refusal::refused("later", ""))?;
-    let Some((name, addresses, taken_by)) = row else { return Err(refused("This deploy token isn't good: ask for a new one.")) };
+    let Some(Made { name, addresses, taken_by, role, by }) = made else {
+        return Err(refused("This deploy token isn't good: ask for a new one."));
+    };
+    if role != role_name(token.role) {
+        return Err(refused("This deploy token isn't good: ask for a new one."));
+    }
     match taken_by {
-        None => Ok(Shown::First { token: token.token, name, addresses: serde_json::from_str(&addresses).unwrap_or_default() }),
+        None => Ok(Shown::First {
+            token: token.token,
+            name,
+            addresses: serde_json::from_str(&addresses).unwrap_or_default(),
+            role: token.role,
+            by: by.and_then(|by| by.parse().ok()),
+        }),
         Some(taken_by) if taken_by == claktory.hex() => Ok(Shown::Again),
         Some(_) => Err(refused("This deploy token was already used.")),
     }
@@ -582,8 +708,14 @@ pub(crate) fn take_named_host(factory: &Factory, key: &Key) -> bool {
 /// Tests: `deploy_token`.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub fn deploy_token_for_tests(factory: &Factory, name: &str, addresses: &[String]) -> Result<String, String> {
-    deploy_token(factory, name, addresses)
+pub fn deploy_token_for_tests(
+    factory: &Factory,
+    name: &str,
+    role: Deploys,
+    addresses: &[String],
+    by: &Principal,
+) -> Result<String, String> {
+    deploy_token(factory, name, role, addresses, by)
 }
 
 /// Tests: `take_named_host`.
@@ -663,17 +795,31 @@ mod tests {
     fn a_member_file_reads_only_with_its_organizations_deploy_token() {
         let org = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
         let public = claktory_link::signed::public(&org);
-        let token = DeployToken::new(&public, "Ana's Claktory", 0, [3; 16]).sign(&org);
+        let token = DeployToken::new(&public, "Ana's Claktory", Deploys::Member, 0, [3; 16]).sign(&org);
         let file = |token: &str| {
             serde_json::json!({"v": 1, "role": "member", "org": public.b64(), "org_claktory": "cd".repeat(32),
                 "addresses": ["10.0.0.4:7600"], "relays": ["https://r1.example/"], "deploy_token": token})
         };
         assert!(parses(&file(&token)), "past its day still reads: the org Claktory says it's too old");
         let another = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
-        assert!(!parses(&file(&DeployToken::new(&public, "x", 0, [3; 16]).sign(&another))), "signed by another key");
+        assert!(!parses(&file(&DeployToken::new(&public, "x", Deploys::Member, 0, [3; 16]).sign(&another))), "signed by another key");
         let mut wrong_claktory = file(&token);
         wrong_claktory["org_claktory"] = "CD".repeat(32).into();
         assert!(!parses(&wrong_claktory));
+    }
+
+    #[test]
+    fn a_chat_file_reads_only_with_a_token_that_deploys_the_chat_claktory() {
+        let org = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let public = claktory_link::signed::public(&org);
+        let file = |role: &str, deploys: Deploys| {
+            let token = DeployToken::new(&public, "Chat", deploys, 0, [3; 16]).sign(&org);
+            serde_json::json!({"v": 1, "role": role, "org": public.b64(), "org_claktory": "cd".repeat(32), "deploy_token": token})
+        };
+        assert!(parses(&file("chat", Deploys::Chat)));
+        assert!(!parses(&file("chat", Deploys::Member)), "a member's token doesn't make a chat Claktory");
+        assert!(!parses(&file("member", Deploys::Chat)), "nor a chat token a member");
+        assert!(!parses(&file("host", Deploys::Member)), "a role it doesn't know");
     }
 
     #[cfg(unix)]

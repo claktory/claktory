@@ -9,3 +9,4 @@
 auth.json
 *.sqlite
 *.db
+__pycache__/

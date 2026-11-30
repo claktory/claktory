@@ -3,9 +3,10 @@
 // finished, dropped and removed in the app. And an extension option that's
 // one of a few (the checklist's check-in), in agent settings.
 import 'package:factory_app/controls.dart' show Select;
+import 'package:factory_app/identity.dart' show Space;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart' show kSecondaryButton;
+import 'package:flutter/gestures.dart' show PointerDeviceKind, kSecondaryButton;
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -196,6 +197,28 @@ void main() {
     expect(update.status, ChecklistStatus.CHECKLIST_STATUS_UNSPECIFIED);
   });
 
+  testWidgets("a mouse's right click opens a goal's menu at the pointer, as "
+      "the sidebar's do", (tester) async {
+    final harness = await _panel(tester, _withGoals());
+    final at = tester.getCenter(find.text(_android));
+    await tester.tapAt(
+      at,
+      buttons: kSecondaryButton,
+      kind: PointerDeviceKind.mouse,
+    );
+    await settle(tester);
+    final item = tester.getRect(find.text('Mark done'));
+    expect(item.top, inInclusiveRange(at.dy - 8, at.dy + 120));
+    expect(item.left, inInclusiveRange(at.dx - 8, at.dx + 60));
+    expect(find.text('Cancel'), findsNothing);
+    await tester.tap(find.text('Mark done'));
+    await settle(tester);
+    expect(
+      harness.last.updateGoal.status,
+      ChecklistStatus.CHECKLIST_STATUS_DONE,
+    );
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
   testWidgets('Edit… changes its words; Reopen a finished one', (tester) async {
     final harness = await _panel(tester, _withGoals());
     await tester.tap(find.text(_android), buttons: kSecondaryButton);
@@ -307,6 +330,12 @@ void main() {
     await pumpFrames(tester);
     expect(find.text(_android), findsOneWidget);
     expect(tester.getRect(find.text(_android)).right, lessThanOrEqualTo(320));
+    // Its number clear of its words, a full step apart.
+    expect(
+      tester.getRect(find.text(_android)).left -
+          tester.getRect(find.text('G1')).right,
+      greaterThanOrEqualTo(Space.s),
+    );
     expect(tester.takeException(), isNull);
   });
 }

@@ -10,8 +10,8 @@
 //! Its VMs and volume are `claktory-browser-test`, never a Claktory's.
 //! A file of its own: it turns Claktory's browser on for the process.
 //!
-//! Claktory's browser isn't on Windows.
-#![cfg(unix)]
+//! A Mac's alone: its VMs are Apple's container tool's.
+#![cfg(target_os = "macos")]
 
 #[path = "common/mod.rs"]
 mod common;
@@ -46,7 +46,6 @@ fn vms() -> String {
     String::from_utf8_lossy(&listed.stdout).lines().filter(|id| id.starts_with("claktory-browser-test-")).collect::<Vec<_>>().join(" ")
 }
 
-#[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn the_browser_runs_in_a_vm_on_a_mac() {

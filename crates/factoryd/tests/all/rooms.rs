@@ -15,7 +15,7 @@ use claktory_link::{Issuer, Key, Place, Principal};
 use ed25519_dalek::SigningKey;
 use factory_protocol::v1::{self, client_message::Body as ClientRequest};
 use factoryd::Factory;
-use factoryd::grants::{Bundle, Grant, What};
+use factoryd::grants::{Bundle, Grant, Permission, RoomAct, What};
 use factoryd::link::{self, Caller, Listing, Trust};
 use serde_json::{Value, json};
 
@@ -50,6 +50,7 @@ impl Host {
         let host = Host { factory, key, org: SigningKey::from_bytes(&[7; 32]), carriers: Default::default() };
         link::set_trust(&host.factory, host.trust(owners));
         factoryd::rooms::host_for_tests(&host.factory, true).await;
+        factoryd::rooms::directory_chat_for_tests(&host.factory, Some(host.key));
         host
     }
 
@@ -254,6 +255,33 @@ async fn an_admin_adds_and_removes_people_and_one_added_reads_what_came_before()
     assert_eq!(refused, Err("last_admin".to_owned()), "a room keeps an admin while anyone's in it");
 }
 
+/// The organization's chat Claktory: its admins hold `visitor` there and
+/// no one owns it, so each reads and runs every room, one they aren't in
+/// too (13).
+#[tokio::test]
+async fn two_admins_visiting_the_chat_claktory_read_and_run_a_room_they_arent_in() {
+    let host = Host::new(&[]).await;
+    let mut trust = host.trust(&[]);
+    trust.grants = vec![
+        Grant { who: host.person("ana"), what: What::Permission(Permission::Room(RoomAct::Create)), place: Place::Claktory(host.key) },
+        Grant { who: host.person("carol"), what: What::Bundle(Bundle::Visitor), place: Place::Claktory(host.key) },
+        Grant { who: host.person("dana"), what: What::Bundle(Bundle::Visitor), place: Place::Claktory(host.key) },
+    ];
+    link::set_trust(&host.factory, trust);
+    let sales = host.sales(&["bob"]).await;
+    host.post("bob", &sales, "Q3 numbers").await.expect("posted");
+    for admin in ["carol", "dana"] {
+        assert!(host.rooms(admin).await.contains(&sales), "{admin} lists it");
+        assert_eq!(host.texts(admin, &sales).await.unwrap(), ["Q3 numbers"], "{admin} reads it");
+        assert!(!host.members(admin, &sales).await.iter().any(|(who, _)| *who == host.person(admin).to_string()), "{admin} isn't in it");
+    }
+    let bob = host.person("bob").to_string();
+    host.ask("carol", "room.members", json!({ "room": sales, "remove": [bob.clone()] })).await.expect("one admin runs it");
+    assert_eq!(host.texts("bob", &sales).await, Err("no_room".to_owned()));
+    host.ask("dana", "room.members", json!({ "room": sales, "add": [{ "who": bob, "bundle": "room_member" }] })).await.expect("so does the other");
+    assert_eq!(host.texts("bob", &sales).await.unwrap(), ["Q3 numbers"]);
+}
+
 #[tokio::test]
 async fn one_leaves_a_room_but_its_last_admin_stays_while_others_remain() {
     let host = Host::new(&["ana"]).await;
@@ -292,7 +320,7 @@ async fn of_the_only_two_admins_leaving_at_once_exactly_one_leaves() {
 }
 
 #[tokio::test]
-async fn posting_is_held_to_sixty_a_minute_and_a_host_with_rooms_off_serves_none() {
+async fn posting_is_held_to_sixty_a_minute_and_a_claktory_the_directory_doesnt_name_serves_none_whatever_its_setting() {
     let host = Host::new(&["ana"]).await;
     let sales = host.sales(&["bob"]).await;
     for n in 0..60 {
@@ -301,13 +329,33 @@ async fn posting_is_held_to_sixty_a_minute_and_a_host_with_rooms_off_serves_none
     assert_eq!(host.post("bob", &sales, "one more").await, Err("too_many".to_owned()));
     host.post("ana", &sales, "hers").await.expect("each person has their own");
 
-    factoryd::rooms::host_for_tests(&host.factory, false).await;
+    // The directory names another chat Claktory: this one, rooms.host still
+    // on, sends its devices there and serves no room.
+    let chat = Key::from_hex(&"ab".repeat(32)).expect("a key");
+    factoryd::rooms::directory_chat_for_tests(&host.factory, Some(chat));
+    assert_eq!(factoryd::rooms::shown_host_for_tests(&host.factory), Some(chat.hex()));
     for method in ON_A_ROOM {
         assert_eq!(host.ask("ana", method, on_a_room(method, &sales)).await, Err("unknown_method".to_owned()), "{method}");
     }
     for method in ["room.list", "room.create", "room.people"] {
         assert_eq!(host.ask("ana", method, json!({ "name": "x" })).await, Err("unknown_method".to_owned()), "{method}");
     }
+    // Named again, it hosts again; and with none named, there are no rooms.
+    factoryd::rooms::directory_chat_for_tests(&host.factory, Some(host.key));
+    assert_eq!(factoryd::rooms::shown_host_for_tests(&host.factory), Some(host.key.hex()));
+    host.post("ana", &sales, "back").await.expect("hosting again");
+    factoryd::rooms::directory_chat_for_tests(&host.factory, None);
+    assert_eq!(factoryd::rooms::shown_host_for_tests(&host.factory), None);
+    assert_eq!(host.ask("ana", "room.list", json!({})).await, Err("unknown_method".to_owned()));
+}
+
+#[tokio::test]
+async fn outside_an_organization_the_setting_alone_says_whether_a_claktory_hosts_rooms() {
+    let (factory, key) = claktory().await;
+    factoryd::rooms::host_for_tests(&factory, false).await;
+    assert_eq!(factoryd::rooms::shown_host_for_tests(&factory), None);
+    factoryd::rooms::host_for_tests(&factory, true).await;
+    assert_eq!(factoryd::rooms::shown_host_for_tests(&factory), Some(key.hex()));
 }
 
 fn now() -> i64 {

@@ -7,6 +7,7 @@ import 'dart:io';
 
 import 'package:factory_app/controls.dart'
     show ExtensionGlyph, GlyphButton, showModal;
+import 'package:factory_app/focus_mode.dart' show focusModeOf, setFocusMode;
 import 'package:factory_app/highlights.dart' show Glow;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
@@ -170,6 +171,38 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.comma);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
     expect(harness.page.value, AppPage.agent);
+  });
+
+  testWidgets('Ctrl+, opens Settings on Windows, out of focus mode too', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final harness = Harness(_workspace()..selectedAgentId = '');
+    await harness.show(tester, size: const Size(1200, 900));
+    await settle(tester);
+    // The Windows key isn't Windows' modifier for it.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.comma);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    expect(harness.page.value, AppPage.agent);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.comma);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await settle(tester);
+    expect(harness.page.value, AppPage.settings);
+    harness.page.value = AppPage.agent;
+    await settle(tester);
+
+    setFocusMode(harness.backend, true);
+    await settle(tester);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.comma);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await settle(tester);
+    expect(harness.page.value, AppPage.settings);
+    expect(focusModeOf(harness.backend).value, isFalse);
   });
 
   for (final (name, platform, text, window) in const [

@@ -198,8 +198,11 @@ pub(crate) fn pinned(image: &str) -> bool {
 }
 
 /// `container`, where it's installed.
+/// While agents' commands are contained, only one only an administrator
+/// could have put there (`crate::programs`): Apple's installer's,
+/// never Homebrew's, which an agent could replace.
 fn container() -> Option<PathBuf> {
-    CONTAINER.iter().map(PathBuf::from).find(|path| path.is_file())
+    CONTAINER.iter().map(PathBuf::from).find(|path| path.is_file() && (!crate::sandbox::containing() || crate::programs::trusted(path)))
 }
 
 /// Why the browser can't run on this Mac, with what fixes it; None when it
@@ -226,6 +229,12 @@ pub(crate) fn problem(home: &Path) -> Option<v1::AgentBrowserSetup> {
         return Some(unsupported(&why));
     }
     let Some(container) = container() else {
+        if CONTAINER.iter().any(|path| Path::new(path).is_file()) {
+            return Some(v1::AgentBrowserSetup {
+                problem: "Claktory's browser needs Apple's container tool from Apple's own installer, since agents can change Homebrew's copy. Install it from https://github.com/apple/container/releases, then try again.".to_owned(),
+                ..Default::default()
+            });
+        }
         let brew = Path::new(BREW).is_file();
         return Some(v1::AgentBrowserSetup {
             problem: if brew {

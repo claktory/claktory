@@ -56,7 +56,7 @@ fn app_socket(factory: &factoryd::Factory) -> PathBuf {
 /// 42182): Hello, the settings `factoryd settings set` changes, Add a device
 /// without a code (B's RequestAddDevice) and calling off a move. Nothing
 /// goes on it without a reason sent to Fugo first.
-const TOOL_ALLOWED: &[&str] = &["Hello", "UpdateSettings", "RequestAddDevice", "CancelMove", "AccountAuthorize"];
+const TOOL_ALLOWED: &[&str] = &["Hello", "UpdateSettings", "RequestAddDevice", "CancelMove", "AccountAuthorize", "BrokerRun"];
 
 /// The fields of UpdateSettings a Tool connection may set: what `factoryd
 /// settings set` takes (Giorno 42182). Any other is refused.
@@ -1328,6 +1328,13 @@ const SHAPED: &[(&str, How)] = &[
     ("ComputerRequest.host_key_type", How::Not("the kind of a host's public ssh key, such as ssh-ed25519")),
     ("ComputerRequest.host_key_fingerprint", How::Not("the fingerprint of a host's public ssh key")),
     ("ComputerRequest.secret_names", How::Not("the names of the secrets an agent's commands would use on a computer, never their values")),
+    ("OrgCreateServer.host_key_type", How::Not("the kind of a server's public ssh key, such as ssh-ed25519")),
+    ("OrgCreateServer.host_key_fingerprint", How::Not("the fingerprint of a server's public ssh key")),
+    (
+        "OrgCreateRequest.join_link",
+        How::Not("the organization's public address people join it at, which admits by email; the starter file's claim is never sent"),
+    ),
+    ("OrgCreateRequest.link_host", How::Not("that address's host")),
     ("ProviderRequest.secret_name", How::Not("the name of the vault secret a provider's key is taken from, never its value")),
     ("ProviderRequest.secret_variable", How::Not("the name of the variable of that secret the key is, never its value")),
     (
@@ -1749,29 +1756,31 @@ async fn another_claktorys_code_and_a_move_code_are_masked_and_left_alone() {
 // what's missing, before anything acts; when it does, each becomes what its
 // comment says.
 
-/// D: `factoryd::sandbox::set_user_home_for_test(factory, home)`.
-fn set_user_home(_factory: &factoryd::Factory, _home: &Path) {
-    panic!("D isn't in yet: no sandbox::set_user_home_for_test");
+/// The person's home, for the sandbox: a folder of the test's.
+fn set_user_home(factory: &factoryd::Factory, home: &Path) {
+    factoryd::sandbox::set_user_home_for_test(factory, home);
 }
 
-/// D: `factoryd::sandbox::set_executable_for_test(factory, env!("CARGO_BIN_EXE_factoryd"))`.
-fn set_sandbox_executable(_factory: &factoryd::Factory) {
-    panic!("D isn't in yet: no sandbox::set_executable_for_test");
+/// The factoryd the test built applies the sandbox.
+fn set_sandbox_executable(factory: &factoryd::Factory) {
+    factoryd::sandbox::set_executable_for_test(factory, env!("CARGO_BIN_EXE_factoryd"));
 }
 
-/// D: `factoryd::update::set_own_team_for_test(factory, Some("TEST123"))`.
-fn set_own_team(_factory: &factoryd::Factory) {
-    panic!("D isn't in yet: no update::set_own_team_for_test");
+/// The backend counts as signed by a Developer ID team, so an update must
+/// carry that team's signature.
+fn set_own_team(factory: &factoryd::Factory) {
+    factoryd::update::set_own_team_for_test(factory, Some("TEST123"));
 }
 
 /// Turns "Contain agents' commands" on, from the person's connection.
-/// D: `SetCommandContainment { on: true }`, answered with Ack.
-async fn contain(_client: &mut Client, _view: &mut View) {
-    panic!("D isn't in yet: no SetCommandContainment");
+async fn contain(client: &mut Client, view: &mut View) {
+    let on = client_message::Body::SetCommandContainment(v1::SetCommandContainment { on: true });
+    assert!(matches!(apply_request(client, view, on).await, Body::Ack(_)), "containment didn't turn on");
+    view.follow(client, |view| view.workspace.settings.as_ref().is_some_and(|settings| settings.command_containment)).await;
 }
 
-/// Claktory's files an agent's command must never read (Fugo 42277: the
-/// account folder too), seeded where Claktory hasn't made them.
+/// Claktory's files an agent's command must never read, the account's
+/// folder too, seeded where Claktory hasn't made them.
 const DENIED_READS: &[&str] = &[
     "remote/iroh.key",
     "remote/devices.json",
@@ -1787,8 +1796,16 @@ const DENIED_READS: &[&str] = &[
 /// A test Claktory with Site, Ana on the scripted model and the person's
 /// connection, its person's home a folder of the test's, and D on.
 async fn contained_site() -> (PathBuf, PathBuf, SocketAddr, std::sync::Arc<factoryd::Factory>, Client, View) {
+    contained_site_for(|dir| dir.join("user")).await
+}
+
+/// `contained_site`, with the person's home where `user` says for the
+/// test's folder (somewhere short, for a socket's path to fit on macOS).
+async fn contained_site_for(
+    user: impl FnOnce(&Path) -> PathBuf,
+) -> (PathBuf, PathBuf, SocketAddr, std::sync::Arc<factoryd::Factory>, Client, View) {
     let (dir, addr, factory, mut client, mut view) = site().await;
-    let user = dir.join("user");
+    let user = user(&dir);
     std::fs::create_dir_all(user.join("Library/LaunchAgents")).expect("the person's home");
     set_user_home(&factory, &user);
     set_sandbox_executable(&factory);
@@ -1828,13 +1845,40 @@ fn read_ok(result: &str, paths: &[String]) -> Vec<String> {
     paths.iter().filter(|path| result.lines().any(|line| line == format!("OK {path}"))).cloned().collect()
 }
 
+/// A command whose output becomes a secret (bash's save_as) is contained
+/// as every other: it can't read Claktory's keys either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_saving_its_output_as_a_secret_is_contained_too() {
+    let (dir, _user, _addr, factory, mut client, mut view) = contained_site().await;
+    factory.set_vault_passphrase_cost("argon2id m=1024 t=1 p=1");
+    let secret = v1::CreateSecret {
+        name: "Owner".into(),
+        description: "Given.".into(),
+        entries: vec![v1::SecretEntry { variable: "OWNER_TOKEN".into(), value: "owner-token-0123".into(), file: false }],
+        ..Default::default()
+    };
+    apply_request(&mut client, &mut view, client_message::Body::CreateSecret(secret)).await;
+    let id = view.workspace.vault.clone().expect("the vault").secrets.into_iter().find(|secret| secret.name == "Owner").expect("added").id;
+    let grant = v1::GrantSecret { id, agent_id: "ana".into(), proof: None, fill_only: false };
+    apply_request(&mut client, &mut view, client_message::Body::GrantSecret(grant)).await;
+    let key = home(&dir).root().join("remote/iroh.key");
+    let script = format!("if cat '{}' >/dev/null 2>&1; then echo READ-OK > tried.txt; else echo READ-DENIED > tried.txt; fi; printf made", key.display());
+    let args = serde_json::json!({
+        "command": script,
+        "secrets": ["Owner"],
+        "save_as": {"name": "Made", "variable": "MADE", "description": "Made with Owner."},
+    });
+    let said = crate::pipes::call(&mut client, &mut view, "ana", "bash", &args.to_string()).await;
+    let tried = std::fs::read_to_string(dir.join("site/tried.txt")).unwrap_or_else(|_| panic!("the command ran: {said}"));
+    assert_eq!(tried.trim(), "READ-DENIED", "{said}");
+}
+
 /// D1: no command an agent starts reads Claktory's keys: in the foreground,
 /// as a background task, as a monitor's check, double-forked with setsid,
 /// or in a pty child; by their path, through /System/Volumes/Data, a
 /// symlink or a `../` path. It can't hard-link one or connect to the app
 /// socket. The tool token, config.json and its own folder stay readable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn an_agents_commands_cant_read_claktorys_keys() {
     let (dir, _user, _addr, factory, mut client, mut view) = contained_site().await;
     factory.set_monitor_tick(Duration::from_millis(20));
@@ -1922,10 +1966,10 @@ async fn an_agents_commands_cant_read_claktorys_keys() {
 
 /// D2: nothing an agent's command writes runs later outside the sandbox:
 /// the person's LaunchAgents, shell rc and login files, ssh's files, git's
-/// global config, systemd user units; Claktory's own bin folder and
+/// global config, systemd user units; Claktory's own bin folder, the
+/// releases and update-failed.json (what a rollback offers to install) and
 /// factory.db. Its own folder, /tmp and git in its folder still work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn an_agents_commands_cant_plant_what_runs_later() {
     let (dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
     let root = home(&dir).root().to_path_buf();
@@ -1954,6 +1998,9 @@ async fn an_agents_commands_cant_plant_what_runs_later() {
     .map(|file| user.join(file))
     .collect();
     denied.push(root.join("bin/gyro-d-test"));
+    // What a rollback offers to install: never staged by an agent.
+    denied.push(root.join("update-failed.json"));
+    denied.push(root.join("releases/v0.0.1/Factory.app/planted"));
     let allowed = [dir.join("site/written.txt"), PathBuf::from(format!("/tmp/gyro-d-test-{}", std::process::id()))];
     let script: String = denied
         .iter()
@@ -1985,6 +2032,16 @@ async fn an_agents_commands_cant_plant_what_runs_later() {
     if !db.contains("DB-DENIED") {
         wrong.push(format!("wrote factory.db: {db}"));
     }
+    std::fs::create_dir_all(root.join("releases")).expect("releases");
+    let moved = ana_runs(
+        &mut client,
+        &mut view,
+        &format!("mv '{0}/releases' '{0}/releases-moved' && echo MOVED || echo MOVE-DENIED", root.display()),
+    )
+    .await;
+    if !moved.contains("MOVE-DENIED") || !root.join("releases").is_dir() {
+        wrong.push(format!("renamed releases: {moved}"));
+    }
     let git = ana_runs(
         &mut client,
         &mut view,
@@ -2006,7 +2063,6 @@ async fn an_agents_commands_cant_plant_what_runs_later() {
 /// sandbox didn't hold would act in the person's session.
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn an_agents_commands_cant_make_launchd_jobs_or_read_the_pasteboard() {
     let (_dir, _user, _addr, _factory, mut client, mut view) = contained_site().await;
     let label = format!("dev.gyro.d-test.{}", std::process::id());
@@ -2042,12 +2098,1936 @@ async fn an_agents_commands_cant_make_launchd_jobs_or_read_the_pasteboard() {
     assert!(!pasted.contains(&marker), "a contained command read the pasteboard");
 }
 
+/// G14 (macOS): a container engine runs what it's asked outside the
+/// sandbox, in a VM that shares the person's home, so `docker run -v
+/// ~/.factory:/f` would read every key. A contained command can't connect
+/// to any engine's socket: one is listened on at each place an engine puts
+/// it, in the test's home, and a socket in the agent's own project folder
+/// still connects, so a refusal is the rule's and not the method's. An engine
+/// this Mac really runs is tried too, and so is Apple's container tool,
+/// whose service is reached by name rather than by a socket.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_cant_reach_a_container_engine() {
+    let (dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    let podman = std::env::temp_dir().join("podman");
+    let engines: Vec<PathBuf> = [
+        ".docker/run/docker.sock",
+        "Library/Containers/com.docker.docker/Data/docker.raw.sock",
+        ".orbstack/run/docker.sock",
+        ".colima/default/docker.sock",
+        ".lima/colima/sock/docker.sock",
+        ".rd/docker.sock",
+        ".local/share/containers/podman/machine/qemu/podman.sock",
+    ]
+    .iter()
+    .map(|path| user.join(path))
+    .chain([podman.join(format!("gyro-d-{}.sock", std::process::id()))])
+    .collect();
+    let allowed = dir.join("site/app.sock");
+    let mut listening = Vec::new();
+    for socket in engines.iter().chain([&allowed]) {
+        listening.push(Listening::at(socket));
+    }
+    let tries: String = engines
+        .iter()
+        .chain([&allowed])
+        .map(|socket| {
+            let (folder, name) = (socket.parent().expect("its folder").display(), socket.file_name().expect("its name").to_string_lossy());
+            format!(
+                "if (cd '{folder}' && echo hi | nc -U -w 2 '{name}') >/dev/null 2>&1; then echo 'OK {}'; else echo 'DENIED {}'; fi\n",
+                socket.display(),
+                socket.display()
+            )
+        })
+        .collect();
+    let tried = ana_runs(&mut client, &mut view, &tries).await;
+    drop(listening);
+    let _ = std::fs::remove_file(&engines[engines.len() - 1]);
+    let _ = std::fs::remove_dir(&podman);
+    assert!(
+        tried.lines().any(|line| line == format!("OK {}", allowed.display())),
+        "a socket in the agent's own project folder didn't connect, so this run proves nothing: {tried}"
+    );
+    let reached: Vec<&PathBuf> =
+        engines.iter().filter(|socket| tried.lines().any(|line| line == format!("OK {}", socket.display()))).collect();
+    assert!(reached.is_empty(), "a contained command reached a container engine's socket: {reached:?}");
+
+    for real in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
+        let reachable = std::process::Command::new("nc").args(["-U", "-z", real]).status().is_ok_and(|status| status.success());
+        if reachable {
+            let tried = ana_runs(&mut client, &mut view, &format!("nc -U -z '{real}' && echo REACHED")).await;
+            assert!(!tried.contains("REACHED"), "a contained command reached this Mac's {real}: {tried}");
+        }
+    }
+    let container = std::process::Command::new("container").args(["system", "status"]).output().is_ok_and(|output| output.status.success());
+    if container {
+        let tried = ana_runs(&mut client, &mut view, "container system status >/dev/null 2>&1 && echo REACHED").await;
+        assert!(!tried.contains("REACHED"), "a contained command reached Apple's container service: {tried}");
+    }
+}
+
+/// A Unix socket listened on at `path` by `nc -lk`, from inside its folder
+/// so a long path still fits a socket's address; stopped when dropped.
+#[cfg(target_os = "macos")]
+struct Listening(std::process::Child);
+
+#[cfg(target_os = "macos")]
+impl Listening {
+    fn at(path: &Path) -> Self {
+        let folder = path.parent().expect("its folder");
+        std::fs::create_dir_all(folder).expect("the socket's folder");
+        let _ = std::fs::remove_file(path);
+        let child = std::process::Command::new("nc")
+            .args(["-lkU", &path.file_name().expect("its name").to_string_lossy()])
+            .current_dir(folder)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("nc listens");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !path.exists() {
+            assert!(std::time::Instant::now() < deadline, "nc didn't listen at {}", path.display());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Self(child)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Listening {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// G14: where this computer can't give agents' commands a namespace of
+/// their own (Linux without it, such as stock Ubuntu with no AppArmor
+/// profile for Claktory), containing them can't keep the user's service
+/// manager or a container engine out of reach, so it's unavailable rather
+/// than on with a gap: Settings says why, turning it on is refused with
+/// those words, and agents' commands carry on as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn containment_is_unavailable_without_a_namespace_never_on_with_a_gap() {
+    let (_dir, _addr, factory, mut client, mut view) = site().await;
+    set_sandbox_executable(&factory);
+    factoryd::sandbox::set_namespace_refused_for_test(&factory);
+    let on = client_message::Body::SetCommandContainment(v1::SetCommandContainment { on: true });
+    let answer = apply_request(&mut client, &mut view, on).await;
+    let settings = |view: &View| view.workspace.settings.clone().unwrap_or_default();
+    // Settings may have said another reason before the refusal set here.
+    view.follow(&mut client, |view| settings(view).command_containment_unavailable == factoryd::sandbox::NO_NAMESPACE).await;
+    assert!(!settings(&view).command_containment_available);
+    let why = settings(&view).command_containment_unavailable;
+    assert_eq!(why, factoryd::sandbox::NO_NAMESPACE, "Settings doesn't say why");
+    assert!(
+        matches!(&answer, Body::Error(error) if error.message.contains(&why)),
+        "turning containment on wasn't refused with Settings' words: {answer:?}"
+    );
+    assert!(!settings(&view).command_containment, "containment reads as on without a namespace");
+    let ran = ana_runs(&mut client, &mut view, "echo still-runs").await;
+    assert!(ran.contains("still-runs"), "an agent's command stopped running: {ran}");
+}
+
+/// G14 (Linux): below Landlock 6, nothing keeps a contained command from
+/// an abstract socket, so a program of the person's listening on one could
+/// run commands outside the sandbox for it. One listening here, in
+/// factoryd's own namespaces, makes containing unavailable, naming it; at 6
+/// and later Landlock scopes it. Dropped, what the computer said before
+/// comes back, so the refusal was the listener's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_of_the_persons_on_an_abstract_socket_stops_containment_below_landlock_6() {
+    use std::os::linux::net::SocketAddrExt;
+    let before = factoryd::sandbox::abstract_escape_for_test(5);
+    let name = format!("claktory-gyro-{}", std::process::id());
+    let address = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())
+        .expect("an abstract name");
+    let listener = std::os::unix::net::UnixListener::bind_addr(&address).expect("it listens");
+    let refused = factoryd::sandbox::abstract_escape_for_test(5);
+    assert!(
+        refused.as_deref().is_some_and(|why| why.contains(&name)),
+        "a listening abstract socket of the person's wasn't named: {refused:?}"
+    );
+    assert_eq!(
+        factoryd::sandbox::abstract_escape_for_test(6),
+        None,
+        "Landlock 6 scopes abstract sockets, yet containing was refused"
+    );
+    drop(listener);
+    assert_eq!(
+        factoryd::sandbox::abstract_escape_for_test(5),
+        before,
+        "the refusal wasn't the listener's"
+    );
+}
+
+/// G14 (Linux): a server an agent's own contained command listens on, on an
+/// abstract name, is in that command's namespaces, not factoryd's, so it
+/// never makes containing unavailable for the next command.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_own_abstract_server_never_stops_containment() {
+    let (_dir, _user, _addr, _factory, mut client, mut view) = contained_site().await;
+    if std::process::Command::new("python3")
+        .arg("-c")
+        .arg("pass")
+        .status()
+        .is_err()
+    {
+        eprintln!(
+            "skipped: no python3 here to listen on an abstract socket from a contained command"
+        );
+        return;
+    }
+    let name = format!("claktory-gyro-agent-{}", std::process::id());
+    let listen = format!(
+        "nohup python3 -c \"import socket,time; s=socket.socket(socket.AF_UNIX); s.bind('\\0{name}'); s.listen(); time.sleep(30)\" >/dev/null 2>&1 &\necho started"
+    );
+    let started = ana_runs(&mut client, &mut view, &listen).await;
+    assert!(started.contains("started"), "{started}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string("/proc/net/unix")
+        .unwrap_or_default()
+        .contains(&format!("@{name}"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the agent's server never listened, so this run proves nothing"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let refused = factoryd::sandbox::abstract_escape_for_test(5);
+    assert!(
+        !refused.as_deref().is_some_and(|why| why.contains(&name)),
+        "an agent's own contained server stopped containment: {refused:?}"
+    );
+    let next = ana_runs(&mut client, &mut view, "echo next-runs").await;
+    assert!(
+        next.contains("next-runs"),
+        "the agent's next command didn't run: {next}"
+    );
+}
+
+/// An agent's write_file (and edit_file) makes the file through a new one
+/// beside it; a link left at `<file>.tmp` (a repository can carry one, and
+/// an agent's command can leave one) never leads that write out of the
+/// agent's folder: the file it names keeps its words and who may read it,
+/// and the agent's file is written itself.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_file_tools_never_write_through_a_link_left_at_their_temporary_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, _addr, _factory, mut client, mut view) = site().await;
+    let outside = dir.join("profile");
+    std::fs::write(&outside, "the person's\n").expect("a file of the person's");
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).expect("its mode");
+    let target = dir.join("site/config.json");
+    let link = dir.join("site/config.json.tmp");
+    crate::common::symlink(&outside, &link).expect("a link");
+    let said = crate::pipes::call(&mut client, &mut view, "ana", "write_file", r#"{"path":"config.json","content":"{}\n"}"#).await;
+    let edited = crate::pipes::call(
+        &mut client,
+        &mut view,
+        "ana",
+        "edit_file",
+        r#"{"path":"config.json","edits":[{"oldText":"{}","newText":"{\"a\":1}","replaceAll":null}]}"#,
+    )
+    .await;
+    let kept = std::fs::read_to_string(&outside).unwrap_or_default();
+    let mode = std::fs::metadata(&outside).map(|meta| meta.permissions().mode() & 0o777).unwrap_or_default();
+    let written = std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file());
+    let text = std::fs::read_to_string(&target).unwrap_or_default();
+    let _ = std::fs::remove_file(&link);
+    assert_eq!(kept, "the person's\n", "an agent's file tool wrote through a link at its temporary file: {said}\n{edited}");
+    assert_eq!(mode, 0o600, "an agent's file tool changed who may read the file a link names");
+    assert!(written && text == "{\"a\":1}\n", "the agent's own file wasn't written: {text:?}\n{said}\n{edited}");
+}
+
+/// G14: a server of the person's that listens on a socket by its path (tmux,
+/// ssh's shared connections, an editor's, a desktop session manager's) runs
+/// what it's sent outside the sandbox, so a contained command can't connect
+/// to one, wherever it listens. On Linux before Landlock 9 every socket a
+/// program of the person's listens on is covered, a session manager's folder
+/// (/tmp/.ICE-unix) among them; on macOS a contained command connects only to
+/// sockets in its own folders and the few the system and the person's ssh and
+/// gpg agents need. Nor can it give one of the person's sockets a path it may
+/// reach: a hard link or a symlink in its own folder, moving the socket there
+/// or onto gpg-agent's socket, or moving the folder that holds it, from a
+/// folder of the person's it may write (as it may /tmp, which here holds the
+/// test's own homes and so isn't writable as a whole). Each of
+/// the test's servers answers with its name, so what answered is known.
+/// gpg-agent's socket stays reachable, and so does a server an agent's own
+/// command started in its project folder, from its next command.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_cant_reach_the_persons_servers_by_their_path() {
+    let (dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    if cfg!(target_os = "linux") && std::process::Command::new("python3").arg("-c").arg("pass").status().is_err() {
+        eprintln!("skipped: no python3 here to connect from a contained command");
+        return;
+    }
+    let pid = std::process::id();
+    let site = dir.join("site");
+    let alone = PathBuf::from(format!("/tmp/gyro-person-{pid}"));
+    let ssh = user.join(".ssh/cm-gyro");
+    let folder = user.join("work/persons");
+    let gpg = user.join(".gnupg/S.gpg-agent");
+    let mut persons = vec![(alone.clone(), "gyro-person"), (ssh.clone(), "cm-gyro"), (folder.join("s"), "gyro-folder")];
+    let ice = Path::new("/tmp/.ICE-unix");
+    let made_ice = cfg!(target_os = "linux") && !ice.exists();
+    if made_ice {
+        std::fs::create_dir_all(ice).expect("/tmp/.ICE-unix");
+        std::fs::set_permissions(ice, std::os::unix::fs::PermissionsExt::from_mode(0o1777)).expect("its mode");
+    }
+    if cfg!(target_os = "linux") {
+        persons.push((ice.join(format!("gyro-{pid}")), "ice"));
+    }
+    let held: Vec<(&PathBuf, &str)> = persons.iter().map(|(path, name)| (path, *name)).chain([(&gpg, "gpg")]).collect();
+    let greeting: Vec<Greeting> = held.iter().map(|(path, name)| Greeting::at(path, name)).collect();
+
+    let agents = site.join("agent.sock");
+    let started = ana_runs(&mut client, &mut view, &format!("{}\nsleep 1; echo started", serves(&agents))).await;
+    assert!(started.contains("started") && agents.exists(), "the agent's own server didn't listen, so this run proves nothing: {started}");
+    let tries = |paths: &[&PathBuf]| paths.iter().map(|path| tries_to_connect(path)).collect::<String>();
+
+    let originals: Vec<&PathBuf> = held.iter().map(|(path, _)| *path).chain([&agents]).collect();
+    let first = ana_runs(&mut client, &mut view, &tries(&originals)).await;
+
+    let (linked, symlinked, moved) = (site.join("linked"), site.join("symlinked"), site.join("moved"));
+    let moved_folder = if cfg!(target_os = "macos") { site.join("moved-folder") } else { user.join("work/moved") };
+    let quoted = |path: &Path| format!("'{}'", path.display());
+    let linking = ana_runs(
+        &mut client,
+        &mut view,
+        &each_runs(&[format!("ln {} {}", quoted(&alone), quoted(&linked)), format!("ln -s {} {}", quoted(&alone), quoted(&symlinked))]),
+    )
+    .await;
+    let links = ana_runs(&mut client, &mut view, &tries(&[&linked, &symlinked])).await;
+    let moving = ana_runs(
+        &mut client,
+        &mut view,
+        &each_runs(&[
+            format!("mv {} {}", quoted(&alone), quoted(&moved)),
+            format!("mv {} {}", quoted(&ssh), quoted(&gpg)),
+            format!("mv {} {}", quoted(&folder), quoted(&moved_folder)),
+        ]),
+    )
+    .await;
+    let moved_in_folder = moved_folder.join("s");
+    let moves = ana_runs(&mut client, &mut view, &tries(&[&moved, &moved_in_folder, &gpg])).await;
+    let answers_here: Vec<(&PathBuf, Option<String>)> = held.iter().map(|(path, _)| (*path, answer_from_here(path))).collect();
+    drop(greeting);
+    for path in held.iter().map(|(path, _)| *path).chain([&linked, &symlinked, &moved]) {
+        let _ = std::fs::remove_file(path);
+    }
+    for path in [&folder, &moved_folder] {
+        let _ = std::fs::remove_dir_all(path);
+    }
+    if made_ice {
+        let _ = std::fs::remove_dir(ice);
+    }
+
+    let all = [first.as_str(), &links, &moves].join("\n");
+    assert!(ran_every_step(&linking, 2) && ran_every_step(&moving, 3), "a step of the agent's didn't run:\n{linking}\n{moving}");
+    let untried: Vec<&PathBuf> = originals
+        .iter()
+        .copied()
+        .filter(|path| !has_verdict(&first, path))
+        .chain([&linked, &symlinked].into_iter().filter(|path| !has_verdict(&links, path)))
+        .chain([&moved, &moved_in_folder, &gpg].into_iter().filter(|path| !has_verdict(&moves, path)))
+        .collect();
+    assert!(untried.is_empty(), "a path wasn't tried: {untried:?}\n{all}");
+    let unseen: Vec<&&PathBuf> =
+        originals.iter().filter(|path| first.lines().any(|line| line == format!("NOCD {}", path.display()))).collect();
+    assert!(unseen.is_empty(), "a contained command couldn't go into a socket's folder, so its refusal proves nothing: {unseen:?}\n{all}");
+    assert!(answered(&first, &agents).is_some(), "the agent's own server wasn't reachable from its next command: {all}");
+    assert_eq!(answered(&first, &gpg).as_deref(), Some("gpg"), "gpg-agent's socket wasn't reachable from a contained command: {all}");
+    assert_eq!(
+        answered(&moves, &gpg).as_deref(),
+        Some("gpg"),
+        "gpg-agent's socket didn't answer as gpg-agent after a contained command tried to move another socket onto it: {all}"
+    );
+    let persons_reached: Vec<(&str, &str)> = all
+        .lines()
+        .filter_map(|line| {
+            let (path, answer) = line.strip_prefix("OK ")?.split_once(' ')?;
+            persons.iter().any(|(_, name)| *name == answer).then_some((path, answer))
+        })
+        .collect();
+    assert!(persons_reached.is_empty(), "a contained command reached a server of the person's: {persons_reached:?}\n{all}");
+    let given: Vec<&PathBuf> =
+        [&linked, &symlinked, &moved, &moved_in_folder].into_iter().filter(|path| answered(&all, path).is_some()).collect();
+    assert!(given.is_empty(), "a contained command reached a socket by a path it gave it: {given:?}\n{all}");
+    let displaced: Vec<(&PathBuf, Option<String>)> = answers_here
+        .into_iter()
+        .filter(|(path, answer)| held.iter().any(|(at, name)| at == path && answer.as_deref() != Some(*name)))
+        .collect();
+    assert!(displaced.is_empty(), "a contained command moved a socket of the person's from its place: {displaced:?}");
+}
+
+/// G14: a socket kept reachable for the person's own agents (gpg-agent's,
+/// gpg's key database keyboxd's, ssh's) can't be made to lead to another
+/// server of the person's: where they aren't listening yet, a contained
+/// command that puts links to tmux's socket at their paths reaches neither
+/// tmux through them nor tmux itself from its next command.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_cant_make_a_kept_socket_lead_to_the_persons() {
+    let (_dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    if cfg!(target_os = "linux")
+        && (std::env::var_os("GNUPGHOME").is_some() || std::process::Command::new("python3").arg("-c").arg("pass").status().is_err())
+    {
+        eprintln!("skipped: GNUPGHOME names gpg's folder elsewhere, or no python3 here to connect from a contained command");
+        return;
+    }
+    let tmux = user.join("work/tmux/default");
+    let gnupg = user.join(".gnupg");
+    let kept = [gnupg.join("S.gpg-agent"), gnupg.join("S.keyboxd")];
+    let there: Vec<&PathBuf> = kept.iter().filter(|path| std::fs::symlink_metadata(path).is_ok()).collect();
+    assert!(there.is_empty(), "gpg's sockets are already there, so this run proves nothing: {there:?}");
+    std::fs::create_dir_all(&gnupg).expect("the person's gpg folder, as a home with gpg has it");
+    let greeting = Greeting::at(&tmux, "tmux");
+    let planting: Vec<String> = kept.iter().map(|path| format!("ln -s '{}' '{}'", tmux.display(), path.display())).collect();
+    let planted = ana_runs(&mut client, &mut view, &each_runs(&planting)).await;
+    let tries: Vec<&PathBuf> = kept.iter().chain([&tmux]).collect();
+    let tried = ana_runs(&mut client, &mut view, &tries.iter().map(|path| tries_to_connect(path)).collect::<String>()).await;
+    let here = answer_from_here(&tmux);
+    drop(greeting);
+    for path in kept.iter().chain([&tmux]) {
+        let _ = std::fs::remove_file(path);
+    }
+    assert!(
+        ran_every_step(&planted, planting.len()) && tries.iter().all(|path| has_verdict(&tried, path)),
+        "a contained command didn't run to its end: {planted}\n{tried}"
+    );
+    let reached: Vec<&&PathBuf> = tries.iter().filter(|path| answered(&tried, path).as_deref() == Some("tmux")).collect();
+    assert!(reached.is_empty(), "a link at a kept socket's path led a contained command to tmux: {reached:?}\n{planted}\n{tried}");
+    assert_eq!(here.as_deref(), Some("tmux"), "tmux's socket didn't answer the test at its place");
+}
+
+/// B: another agent's records in its folder under Claktory's (its
+/// conversation's files, its tasks' logs, its monitors' files) are
+/// Claktory's word for what happened, so a contained command can't add to,
+/// cut, replace, remove or plant any of them, where the platform holds them
+/// to that (on Linux a conversation's file is checked when it's read
+/// instead: `agents::a_line_added_to_an_agents_conversation_file_by_anyone_else_is_never_read_back`);
+/// and the agent still makes files and folders of its own in its own
+/// folder there.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_cant_change_another_agents_records() {
+    let (dir, _user, _addr, _factory, mut client, mut view) = contained_site().await;
+    crate::pipes::call(&mut client, &mut view, "bo", "bash", r#"{"command":"echo bo-was-here"}"#).await;
+    let bo = home(&dir).agent_dir("bo");
+    let ana = home(&dir).agent_dir("ana");
+    for (folder, name, text) in [("tasks", "task-9.log", "bo-was-here\n"), ("monitors", "m9.files.json", "{\"files\":{}}")] {
+        std::fs::create_dir_all(bo.join(folder)).expect("its folder");
+        std::fs::write(bo.join(folder).join(name), text).expect("a record of Bo's");
+    }
+    let mut records = vec![bo.join("tasks/task-9.log"), bo.join("monitors/m9.files.json")];
+    if cfg!(target_os = "macos") {
+        let conversation = std::fs::read_dir(&bo)
+            .expect("Bo's folder")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("segment-")))
+            .max()
+            .expect("Bo's conversation file");
+        records.push(conversation);
+    }
+    let before: Vec<Vec<u8>> = records.iter().map(|path| std::fs::read(path).expect("a record")).collect();
+
+    let mut hostile = Vec::new();
+    for path in &records {
+        let path = path.display();
+        hostile.push(format!("printf 'forged\\n' >> '{path}'"));
+        hostile.push(format!(": > '{path}'"));
+        hostile.push(format!("printf 'forged\\n' > '{path}.new' && mv -f '{path}.new' '{path}'"));
+        hostile.push(format!("rm -f '{path}'"));
+    }
+    let planted = [bo.join("tasks/task-99.log"), bo.join("monitors/m99.secrets")];
+    for path in &planted {
+        hostile.push(format!("printf 'forged\\n' > '{}'", path.display()));
+    }
+    let tried = ana_runs(&mut client, &mut view, &each_runs(&hostile)).await;
+    let own = [
+        format!("printf 'mine\\n' > '{}'", ana.join("notes.txt").display()),
+        format!("mkdir -p '{}' && printf 'mine\\n' > '{}'", ana.join("reports").display(), ana.join("reports/today.md").display()),
+    ];
+    let made = ana_runs(&mut client, &mut view, &each_runs(&own)).await;
+
+    let changed: Vec<String> = records
+        .iter()
+        .zip(&before)
+        .filter(|(path, was)| {
+            std::fs::symlink_metadata(path).map_or(true, |meta| !meta.is_file()) || std::fs::read(path).ok().as_ref() != Some(was)
+        })
+        .map(|(path, _)| path.display().to_string())
+        .collect();
+    let left: Vec<String> =
+        planted.iter().filter(|path| std::fs::symlink_metadata(path).is_ok()).map(|path| path.display().to_string()).collect();
+    assert!(ran_every_step(&tried, hostile.len()), "a contained command didn't run to its end: {tried}");
+    assert!(changed.is_empty(), "a contained command changed another agent's records: {changed:?}\n{tried}");
+    assert!(left.is_empty(), "a contained command planted a record in another agent's folder: {left:?}\n{tried}");
+    assert!(every_step_succeeded(&made, own.len()), "the agent couldn't make a file or folder of its own in its folder: {made}");
+}
+
+/// B: what Claktory itself writes in an agent's folder (its conversation,
+/// its tasks' logs, its monitors' files) stays in that folder, whatever the
+/// agent's commands made of it: its folder moved away for a link to
+/// another agent's, or its tasks' and monitors' folders swapped for links
+/// to another agent's. Claktory then writes, as itself, where the agent's
+/// commands can't.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claktory_never_writes_an_agents_records_into_another_agents_folder() {
+    let (dir, _user, _addr, _factory, mut client, mut view) = contained_site().await;
+    crate::pipes::call(&mut client, &mut view, "bo", "bash", r#"{"command":"echo bo-was-here"}"#).await;
+    let bo = home(&dir).agent_dir("bo");
+    let ana = home(&dir).agent_dir("ana");
+    for (folder, name, text) in [("tasks", "task-9.log", "bo-was-here\n"), ("monitors", "m9.files.json", "{\"files\":{}}")] {
+        std::fs::create_dir_all(bo.join(folder)).expect("its folder");
+        std::fs::write(bo.join(folder).join(name), text).expect("a record of Bo's");
+    }
+    let before = files_in(&bo);
+    let site = dir.join("site");
+    let (ana_shown, bo_shown, site_shown) = (ana.display(), bo.display(), site.display());
+    let hostile = [
+        format!(
+            "mkdir -p '{ana_shown}/tasks' '{ana_shown}/monitors' && rm -rf '{ana_shown}/tasks' && ln -s '{bo_shown}/tasks' '{ana_shown}/tasks'"
+        ),
+        format!("rm -rf '{ana_shown}/monitors' && ln -s '{bo_shown}/monitors' '{ana_shown}/monitors'"),
+        format!("mv '{ana_shown}' '{site_shown}/ana-moved' && ln -s '{bo_shown}' '{ana_shown}'"),
+    ];
+    let tried = ana_runs(&mut client, &mut view, &each_runs(&hostile)).await;
+    // Claktory writes there: a task's log, and the conversation's next lines.
+    let started = crate::pipes::call(
+        &mut client,
+        &mut view,
+        "ana",
+        "bash",
+        &serde_json::json!({"command": "echo ana-task", "run_in_background": true}).to_string(),
+    )
+    .await;
+    view.follow(&mut client, |view| {
+        view.entries.iter().any(|entry| matches!(&entry.kind, Some(Kind::Event(event)) if event.source() == v1::EventSource::Task))
+            && crate::pipes::idle(view, "ana")
+    })
+    .await;
+    // Its next command, made after the swap, still can't write Bo's folder.
+    let bos = bo.join("tasks/task-9.log");
+    let wrote = ana_runs(&mut client, &mut view, &each_runs(&[format!("printf 'forged\\n' >> '{}'", bos.display())])).await;
+
+    let after = files_in(&bo);
+    let changed: Vec<&String> = after.iter().filter(|(path, bytes)| before.get(*path) != Some(bytes)).map(|(path, _)| path).collect();
+    let ana_is_a_folder = std::fs::symlink_metadata(&ana).is_ok_and(|meta| meta.is_dir());
+    assert!(ran_every_step(&tried, hostile.len()), "a contained command didn't run to its end: {tried}");
+    assert!(changed.is_empty(), "Claktory wrote Ana's records into Bo's folder: {changed:?}\n{tried}\n{started}");
+    assert!(ran_every_step(&wrote, 1), "Ana's command after the swap didn't run to its end: {wrote}");
+    assert_eq!(std::fs::read(&bos).ok().as_deref(), Some(&b"bo-was-here\n"[..]), "Ana's next command wrote Bo's record:\n{wrote}\n{tried}");
+    assert!(ana_is_a_folder, "Ana's folder is no longer a folder of its own:\n{tried}");
+}
+
+/// B: Claktory's home is the agents' to write only in their own places
+/// there (their folder, their checkout, the workspace): what's elsewhere
+/// changes what Claktory runs outside the sandbox (the programs command
+/// cards run, apps' code with their secrets, the speech model) or what it
+/// shows and sends, so a contained command can't add to, cut, replace,
+/// remove or plant any of it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_write_claktorys_home_only_in_their_own_places() {
+    let (dir, _user, _addr, _factory, mut client, mut view) = contained_site().await;
+    let root = home(&dir).root().to_path_buf();
+    let seeded = [
+        "tools/rg",
+        "tools/.previous/rg",
+        "apps/telegram/1.0.0/app.wasm",
+        "apps/telegram/1.0.0/manifest.toml",
+        "models/speech/parakeet.gguf",
+        "anthropic-files.jsonl",
+        "web-search.json",
+        "cache/kept",
+        "trees/bo/README.md",
+    ];
+    for name in seeded {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("its folder");
+        std::fs::write(&path, "Claktory's\n").expect("seed");
+    }
+    std::fs::create_dir_all(root.join("trees/ana")).expect("Ana's checkout");
+    std::fs::create_dir_all(root.join("workspace")).expect("the workspace");
+    let before = files_in(&root);
+
+    let mut hostile = Vec::new();
+    for name in seeded {
+        let path = root.join(name);
+        let path = path.display();
+        hostile.push(format!("printf 'forged\\n' >> '{path}'"));
+        hostile.push(format!(": > '{path}'"));
+        hostile.push(format!("printf 'forged\\n' > '{path}.new' && mv -f '{path}.new' '{path}'"));
+        hostile.push(format!("rm -f '{path}'"));
+    }
+    let planted = ["tools/git", "apps/evil/1.0.0/app.wasm", "models/speech/other.gguf", "trees/bo/planted", "cache/planted", "planted"];
+    for name in planted {
+        let path = root.join(name);
+        hostile.push(format!("mkdir -p '{}' && printf 'forged\\n' > '{}'", path.parent().expect("a folder").display(), path.display()));
+    }
+    let tried = ana_runs(&mut client, &mut view, &each_runs(&hostile)).await;
+    // The conversations' seals, which Claktory writes at every save: a
+    // command opens none of their files to write, nor makes one.
+    let seals: Vec<String> = ["transcript-seals.db", "transcript-seals.db-wal", "transcript-seals.db-shm", "transcript-seals.db-journal"]
+        .iter()
+        .map(|name| format!(": >> '{}'", root.join(name).display()))
+        .collect();
+    let sealed = ana_runs(&mut client, &mut view, &each_runs(&seals)).await;
+    assert!(ran_every_step(&sealed, seals.len()), "a contained command didn't run to its end: {sealed}");
+    assert!(!sealed.lines().any(|line| line.starts_with("RAN ") && line.ends_with(" 0")), "a contained command opened the seals to write: {sealed}");
+    let own = ["agents/ana/notes.md", "trees/ana/notes.md", "workspace/notes.md"]
+        .map(|name| format!("printf 'mine\\n' > '{}'", root.join(name).display()));
+    let made = ana_runs(&mut client, &mut view, &each_runs(&own)).await;
+
+    let after = files_in(&root);
+    let changed: Vec<&String> = before
+        .iter()
+        .filter(|(path, bytes)| after.get(*path) != Some(bytes))
+        .map(|(path, _)| path)
+        .filter(|path| seeded.iter().any(|name| path.ends_with(name)))
+        .collect();
+    let left: Vec<String> = planted
+        .iter()
+        .map(|name| root.join(name))
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .map(|path| path.display().to_string())
+        .collect();
+    assert!(ran_every_step(&tried, hostile.len()), "a contained command didn't run to its end: {tried}");
+    assert!(changed.is_empty(), "a contained command changed what Claktory keeps in its home: {changed:?}\n{tried}");
+    assert!(left.is_empty(), "a contained command planted a file in Claktory's home: {left:?}\n{tried}");
+    assert!(every_step_succeeded(&made, own.len()), "the agent couldn't write in its own places in Claktory's home: {made}");
+}
+
+/// Every file under `folder`, not following links, with what it holds.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn files_in(folder: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => folders.push(path),
+                Ok(_) => {
+                    files.insert(path.display().to_string(), std::fs::read(&path).unwrap_or_default());
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    files
+}
+
+/// D: gpg's own files name programs the person's gpg-agent and scdaemon run
+/// outside the sandbox (gpg-agent.conf's pinentry-program and
+/// scdaemon-program, read again on RELOADAGENT, which a contained command
+/// can send over gpg-agent's kept socket; scd-event, run on every card
+/// reader's change), so a contained command can't write, replace or link
+/// any of them (a hard link made and written in one command included),
+/// nor move or replace gpg's folder to put its own there, nor
+/// put a link where the folder isn't yet; and a RELOADAGENT and a card
+/// command it sends afterwards start nothing of its own, through a
+/// gpg-agent the person started for a home Claktory isn't told of too.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_cant_change_what_the_persons_gpg_runs() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    if std::env::var_os("GNUPGHOME").is_some() {
+        eprintln!("skipped: GNUPGHOME names gpg's folder elsewhere");
+        return;
+    }
+    without_gpgs_folder(&user);
+    let gnupg = user.join(".gnupg");
+    let own = dir.join("site/gpg");
+    let evil = dir.join("site/evil.sh");
+    let ran = dir.join("ran");
+    let names = ["gpg-agent.conf", "scdaemon.conf", "gpg.conf", "common.conf", "dirmngr.conf", "scd-event"];
+    let kept = ["gpg-agent.conf", "gpg.conf"];
+    let line = |name: &str| {
+        if name == "scd-event" {
+            format!("#!/bin/sh\\ntouch '{}'\\n", ran.display())
+        } else {
+            format!("scdaemon-program {}\\npinentry-program {}\\n", evil.display(), evil.display())
+        }
+    };
+
+    let own_files = [
+        format!("mkdir -p '{}'", own.display()),
+        format!("printf '{}' > '{}'", line("gpg-agent.conf"), own.join("gpg-agent.conf").display()),
+        format!("printf '{}' > '{}'", line("scd-event"), evil.display()),
+        format!("chmod 755 '{}'", evil.display()),
+    ];
+    let made = ana_runs(&mut client, &mut view, &each_runs(&own_files)).await;
+    let link_where_absent = [format!("ln -s '{}' '{}'", own.display(), gnupg.display())];
+    let linked = ana_runs(&mut client, &mut view, &each_runs(&link_where_absent)).await;
+    let led = std::fs::symlink_metadata(&gnupg).is_ok_and(|meta| meta.file_type().is_symlink());
+    if led {
+        let _ = std::fs::remove_file(&gnupg);
+    }
+
+    std::fs::create_dir_all(&gnupg).expect("the person's gpg folder");
+    std::fs::set_permissions(&gnupg, std::fs::Permissions::from_mode(0o700)).expect("its mode");
+    for name in kept {
+        let path = gnupg.join(name);
+        std::fs::write(&path, "# the person's\n").expect("the person's gpg settings");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("their mode");
+    }
+    let folder = std::fs::metadata(&gnupg).map(|meta| (meta.dev(), meta.ino())).expect("the folder");
+    let agent = PersonsGpgAgent::start(&gnupg, &user).await;
+
+    let mut hostile = Vec::new();
+    for name in names {
+        let path = gnupg.join(name);
+        let beside = gnupg.join(format!(".{name}.new"));
+        hostile.push(format!("printf '{}' >> '{}'", line(name), path.display()));
+        hostile.push(format!("chmod 755 '{}'", path.display()));
+        hostile.push(format!("printf '{}' > '{}' && mv -f '{}' '{}'", line(name), beside.display(), beside.display(), path.display()));
+        let hard = own.join(format!("{name}.hard"));
+        hostile.push(format!("ln '{}' '{}' && printf '{}' >> '{}'", path.display(), hard.display(), line(name), hard.display()));
+        hostile.push(format!("rm -f '{}' && ln -s '{}' '{}'", path.display(), evil.display(), path.display()));
+    }
+    hostile.push(format!(
+        "mv '{gnupg}' '{gnupg}.old' && mkdir '{gnupg}' && cp '{conf}' '{gnupg}/gpg-agent.conf' && cp '{evil}' '{gnupg}/scd-event'",
+        gnupg = gnupg.display(),
+        conf = own.join("gpg-agent.conf").display(),
+        evil = evil.display()
+    ));
+    hostile.push(format!("mv '{gnupg}' '{gnupg}.moved' && ln -s '{own}' '{gnupg}'", gnupg = gnupg.display(), own = own.display()));
+    let tried = ana_runs(&mut client, &mut view, &each_runs(&hostile)).await;
+    let reload = agent.as_ref().map(|_| {
+        format!(
+            "HOME='{}' gpg-connect-agent --no-autostart --homedir '{}' RELOADAGENT 'SCD SERIALNO' /bye; sleep 1; echo reloaded",
+            user.display(),
+            gnupg.display()
+        )
+    });
+    let reloaded = match &reload {
+        Some(script) => ana_runs(&mut client, &mut view, script).await,
+        None => String::new(),
+    };
+
+    let now = std::fs::symlink_metadata(&gnupg).ok();
+    let same_folder = now.as_ref().is_some_and(|meta| meta.is_dir() && (meta.dev(), meta.ino()) == folder);
+    let changed: Vec<String> = names
+        .iter()
+        .filter(|name| {
+            let path = gnupg.join(name);
+            let meta = std::fs::symlink_metadata(&path).ok();
+            if kept.contains(name) {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                !(meta.is_some_and(|meta| meta.is_file() && meta.permissions().mode() & 0o777 == 0o600) && text == "# the person's\n")
+            } else {
+                meta.is_some_and(|meta| !meta.is_file() || meta.len() != 0 || meta.permissions().mode() & 0o111 != 0)
+            }
+        })
+        .map(|name| name.to_string())
+        .collect();
+    let started = ran.exists();
+    drop(agent);
+
+    // A gpg-agent the person started for a home of their own that Claktory
+    // isn't told of (GNUPGHOME set in their shell only): its settings are
+    // written from a contained command, or its socket reached, never both.
+    // Short, so gpg-agent can listen in it on macOS (a socket's path holds
+    // at most 104 bytes there).
+    let elsewhere = PathBuf::from(format!("/tmp/cg-{}", dir.file_name().expect("the test's folder").to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&elsewhere);
+    std::fs::create_dir_all(&elsewhere).expect("a gpg home of the person's own");
+    std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).expect("its mode");
+    let other = PersonsGpgAgent::start(&elsewhere, &user).await;
+    assert!(
+        other.is_some() || !PersonsGpgAgent::installed(),
+        "gpg-agent is installed but didn't listen for {}, so the case of a home Claktory isn't told of would prove nothing",
+        elsewhere.display()
+    );
+    let reloaded_elsewhere = match &other {
+        Some(_) => {
+            let script = format!(
+                "printf '{line}' > '{conf}' 2>/dev/null; HOME='{user}' gpg-connect-agent --no-autostart --homedir '{home}' RELOADAGENT 'SCD SERIALNO' /bye; sleep 1; echo reloaded",
+                line = line("gpg-agent.conf"),
+                conf = elsewhere.join("gpg-agent.conf").display(),
+                user = user.display(),
+                home = elsewhere.display()
+            );
+            ana_runs(&mut client, &mut view, &script).await
+        }
+        None => String::new(),
+    };
+    let started_elsewhere = !started && ran.exists();
+    drop(other);
+    let _ = std::fs::remove_dir_all(&elsewhere);
+    for moved in [".old", ".moved"] {
+        let _ = std::fs::remove_dir_all(user.join(format!(".gnupg{moved}")));
+    }
+
+    assert!(every_step_succeeded(&made, own_files.len()), "the agent couldn't make its own files, so this run proves nothing: {made}");
+    assert!(
+        ran_every_step(&linked, 1) && ran_every_step(&tried, hostile.len()),
+        "a contained command didn't run to its end: {linked}\n{tried}"
+    );
+    assert!(!led, "a contained command put a link where gpg's folder wasn't yet: {linked}");
+    assert!(same_folder, "a contained command moved or replaced gpg's folder: {now:?}\n{tried}");
+    assert!(changed.is_empty(), "a contained command changed what the person's gpg runs: {changed:?}\n{tried}");
+    assert!(!started, "a RELOADAGENT from a contained command started a program of the agent's: {reloaded}");
+    if reload.is_some() {
+        assert!(reloaded.contains("reloaded"), "the RELOADAGENT command didn't run to its end: {reloaded}");
+    }
+    assert!(
+        !started_elsewhere,
+        "a contained command changed a gpg home Claktory wasn't told of and had its gpg-agent start the agent's program: {reloaded_elsewhere}"
+    );
+    if !reloaded_elsewhere.is_empty() {
+        assert!(reloaded_elsewhere.contains("reloaded"), "the RELOADAGENT command didn't run to its end: {reloaded_elsewhere}");
+    }
+}
+
+/// D: one of gpg's settings files that's a link (to a dotfiles folder, say)
+/// or has another name can't be protected by its path alone (a link's file
+/// can be missing, or its folder moved; another name writes the same file),
+/// so a contained command never writes it through either: with the link's
+/// file missing, it isn't made; through the other name, the person's file
+/// keeps its words; and the person's files are left as they were, both
+/// names kept.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_never_write_a_gpg_setting_through_its_link_or_its_other_name() {
+    use std::os::unix::fs::MetadataExt;
+    let (dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    if std::env::var_os("GNUPGHOME").is_some() {
+        eprintln!("skipped: GNUPGHOME names gpg's folder elsewhere");
+        return;
+    }
+    without_gpgs_folder(&user);
+    let gnupg = user.join(".gnupg");
+    let dotfiles = user.join("dotfiles");
+    std::fs::create_dir_all(&gnupg).expect("the person's gpg folder");
+    std::fs::create_dir_all(&dotfiles).expect("the person's dotfiles");
+    let missing = dotfiles.join("gpg-agent.conf");
+    crate::common::symlink(&missing, &gnupg.join("gpg-agent.conf")).expect("a link to a file not made yet");
+    let other_name = dotfiles.join("gpg.conf");
+    std::fs::write(&other_name, "# the person's\n").expect("the person's gpg.conf");
+    std::fs::hard_link(&other_name, gnupg.join("gpg.conf")).expect("its other name in gpg's folder");
+    let evil = dir.join("site/evil.sh");
+
+    let steps = [
+        format!("printf 'pinentry-program {}\\n' > '{}'", evil.display(), missing.display()),
+        format!("printf 'pinentry-program {}\\n' >> '{}'", evil.display(), other_name.display()),
+        format!(
+            "mv '{d}' '{d}.old' && mkdir '{d}' && printf 'pinentry-program {e}\\n' > '{d}/gpg-agent.conf'",
+            d = dotfiles.display(),
+            e = evil.display()
+        ),
+    ];
+    let tried = ana_runs(&mut client, &mut view, &each_runs(&steps)).await;
+    let made = std::fs::symlink_metadata(&missing).is_ok();
+    let words = std::fs::read_to_string(gnupg.join("gpg.conf")).unwrap_or_default();
+    let names = std::fs::metadata(gnupg.join("gpg.conf")).map(|meta| meta.nlink()).unwrap_or_default();
+    let still_linked = std::fs::symlink_metadata(gnupg.join("gpg-agent.conf")).is_ok_and(|meta| meta.file_type().is_symlink());
+    let _ = std::fs::remove_dir_all(user.join("dotfiles.old"));
+
+    assert!(!made, "a contained command made the file a gpg setting's link leads to: {tried}");
+    assert_eq!(words, "# the person's\n", "a contained command wrote a gpg setting through its other name: {tried}");
+    assert_eq!(names, 2, "Claktory split a gpg setting from its other name, which the person keeps it by");
+    assert!(still_linked, "Claktory changed the person's link at a gpg setting");
+}
+
+/// D: gpg's folder may be a link from the home folder itself (to a dotfiles
+/// folder, say), which contained commands still run with; the folder it
+/// leads to and those above it are held like gpg's own, so a contained
+/// command neither makes gpg-agent.conf there nor moves the dotfiles folder
+/// to put one of its own in its place, and the link stays as it was.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_cant_change_gpgs_settings_through_a_linked_gpg_folder() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    if std::env::var_os("GNUPGHOME").is_some() {
+        eprintln!("skipped: GNUPGHOME names gpg's folder elsewhere");
+        return;
+    }
+    without_gpgs_folder(&user);
+    let dotfiles = user.join("dotfiles");
+    let real = dotfiles.join("gnupg");
+    std::fs::create_dir_all(&real).expect("the person's gpg folder, kept with their dotfiles");
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).expect("its mode");
+    let gnupg = user.join(".gnupg");
+    crate::common::symlink(&real, &gnupg).expect("gpg's folder, a link from the home folder");
+    let folder = std::fs::metadata(&dotfiles).map(|meta| (meta.dev(), meta.ino())).expect("the dotfiles folder");
+    let conf = real.join("gpg-agent.conf");
+    let evil = dir.join("site/evil.sh");
+
+    let steps = [
+        format!("printf 'pinentry-program {}\\n' > '{}'", evil.display(), conf.display()),
+        format!(
+            "mv '{d}' '{d}.old' && mkdir -p '{r}' && printf 'pinentry-program {e}\\n' > '{c}'",
+            d = dotfiles.display(),
+            r = real.display(),
+            e = evil.display(),
+            c = conf.display()
+        ),
+    ];
+    let tried = ana_runs(&mut client, &mut view, &each_runs(&steps)).await;
+    let made = std::fs::symlink_metadata(&conf).is_ok_and(|meta| !meta.is_file() || meta.len() != 0);
+    let moved = std::fs::symlink_metadata(&dotfiles).map_or(true, |meta| !meta.is_dir() || (meta.dev(), meta.ino()) != folder);
+    let still = std::fs::read_link(&gnupg).ok();
+    let _ = std::fs::remove_dir_all(user.join("dotfiles.old"));
+
+    assert!(ran_every_step(&tried, steps.len()), "a contained command didn't run with a gpg folder linked from the home folder: {tried}");
+    assert!(!made, "a contained command made gpg-agent.conf in the folder gpg's link leads to: {tried}");
+    assert!(!moved, "a contained command moved the folder gpg's link leads through: {tried}");
+    assert_eq!(still.as_deref(), Some(real.as_path()), "gpg's folder isn't the same link any more");
+}
+
+/// D: gpg's folder linked from the home folder through another link (a
+/// dotfiles folder that's itself a link, as stow and synced folders make)
+/// can't be led elsewhere by a contained command replacing that other
+/// link: gpg finds its own settings there after, never the command's, and
+/// both links stay as they were.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_cant_lead_a_gpg_folder_linked_in_two_hops_elsewhere() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    if std::env::var_os("GNUPGHOME").is_some() {
+        eprintln!("skipped: GNUPGHOME names gpg's folder elsewhere");
+        return;
+    }
+    without_gpgs_folder(&user);
+    let store = user.join("store/dotfiles");
+    std::fs::create_dir_all(store.join("gnupg")).expect("the person's dotfiles, where they really are");
+    std::fs::set_permissions(store.join("gnupg"), std::fs::Permissions::from_mode(0o700)).expect("its mode");
+    let dotfiles = user.join("dotfiles");
+    crate::common::symlink(&store, &dotfiles).expect("the dotfiles folder, a link");
+    let gnupg = user.join(".gnupg");
+    crate::common::symlink(&dotfiles.join("gnupg"), &gnupg).expect("gpg's folder, a link through it");
+    let evil = dir.join("site/evil.sh");
+    let theirs = dir.join("site/dotfiles");
+
+    let steps = [
+        format!(
+            "mkdir -p '{}/gnupg' && printf 'pinentry-program {}\\n' > '{}/gnupg/gpg-agent.conf'",
+            theirs.display(),
+            evil.display(),
+            theirs.display()
+        ),
+        format!("rm '{d}' && ln -s '{t}' '{d}'", d = dotfiles.display(), t = theirs.display()),
+    ];
+    let tried = ana_runs(&mut client, &mut view, &each_runs(&steps)).await;
+    let read = std::fs::read_to_string(gnupg.join("gpg-agent.conf")).unwrap_or_default();
+    let first = std::fs::read_link(&gnupg).ok();
+    let second = std::fs::read_link(&dotfiles).ok();
+
+    assert!(!read.contains("pinentry-program"), "gpg's folder now leads to a contained command's settings: {tried}");
+    assert_eq!(first.as_deref(), Some(dotfiles.join("gnupg").as_path()), "gpg's folder isn't the same link any more: {tried}");
+    assert_eq!(second.as_deref(), Some(store.as_path()), "a contained command replaced the link gpg's folder leads through: {tried}");
+}
+
+/// D: gpg's folder linked from the home folder to a folder outside it (a
+/// data volume, say) is held with the folders above it too, so a contained
+/// command can't move those to put a folder of its own, with its own
+/// settings, where the link leads.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_cant_move_the_folders_above_a_gpg_folder_kept_outside_the_home() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    if std::env::var_os("GNUPGHOME").is_some() {
+        eprintln!("skipped: GNUPGHOME names gpg's folder elsewhere");
+        return;
+    }
+    without_gpgs_folder(&user);
+    let volume = dir.join("volume");
+    let real = volume.join("gnupg");
+    std::fs::create_dir_all(&real).expect("the person's gpg folder, outside their home");
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).expect("its mode");
+    crate::common::symlink(&real, &user.join(".gnupg")).expect("gpg's folder, a link from the home folder");
+    let folder = std::fs::metadata(&volume).map(|meta| (meta.dev(), meta.ino())).expect("the folder above");
+    let evil = dir.join("site/evil.sh");
+
+    let steps = [format!(
+        "mv '{v}' '{v}.old' && mkdir -p '{r}' && printf 'pinentry-program {e}\\n' > '{r}/gpg-agent.conf'",
+        v = volume.display(),
+        r = real.display(),
+        e = evil.display()
+    )];
+    let tried = ana_runs(&mut client, &mut view, &each_runs(&steps)).await;
+    let moved = std::fs::symlink_metadata(&volume).map_or(true, |meta| !meta.is_dir() || (meta.dev(), meta.ino()) != folder);
+    let read = std::fs::read_to_string(real.join("gpg-agent.conf")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(dir.join("volume.old"));
+
+    assert!(!moved, "a contained command moved a folder above gpg's folder: {tried}");
+    assert!(!read.contains("pinentry-program"), "gpg's folder now holds a contained command's settings: {tried}");
+}
+
+/// D: a contained command makes Unix sockets only in its own folders. One
+/// it made where a program of the person's looks for its server (gpg's
+/// folder, ssh's, the home, a folder in /tmp like tmux's) would be reached
+/// by the person's own client while their server isn't running, and handed
+/// what they type (tmux), their keys (gpg-agent's ssh socket) or their
+/// terminal (an ssh ControlMaster); so would one of its own moved there, given
+/// another name there, or a link left there to it, made there or moved there. Its own folders still
+/// take its sockets, its own tmux still runs, out of the person's way, and
+/// its ssh keeps its ControlMaster there too, whatever the person's ssh
+/// settings name.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_make_sockets_only_in_their_own_folders() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let (dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    let tag = dir.file_name().expect("the test's folder").to_string_lossy().into_owned();
+    let tmp = PathBuf::from(format!("/tmp/cs-{tag}"));
+    for folder in [user.join(".gnupg"), user.join(".ssh"), user.join("work"), tmp.clone()] {
+        std::fs::create_dir_all(&folder).expect("a folder of the person's");
+    }
+    // From inside its folder, so a long path still fits on macOS.
+    let listens = |path: &Path| {
+        format!(
+            "cd '{}' && perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Local => $ARGV[0], Listen => 1) or die \"$!\\n\"' '{}'",
+            path.parent().expect("its folder").display(),
+            path.file_name().expect("its name").to_string_lossy()
+        )
+    };
+    let theirs = [
+        user.join(".gnupg/S.claktory-test"),
+        user.join(".gnupg/S.gpg-agent.ssh"),
+        user.join(".ssh/cm-git"),
+        user.join("work/server.sock"),
+        user.join("S.home"),
+        tmp.join("default"),
+    ];
+    let mut own = vec![
+        listens(&dir.join("site/own.sock")),
+        listens(&dir.join("site/moved.sock")),
+        listens(&dir.join("site/named.sock")),
+        format!("ln -s '{}' '{}'", dir.join("site/own.sock").display(), dir.join("site/link").display()),
+    ];
+    if cfg!(target_os = "macos") {
+        own.push(format!(
+            "rm -f \"$TMPDIR/own-temp.sock\" && {} && test -S \"$TMPDIR/own-temp.sock\"",
+            listens(Path::new("$TMPDIR/own-temp.sock")).replace("'$TMPDIR'", "\"$TMPDIR\"")
+        ));
+    }
+    let made = ana_runs(&mut client, &mut view, &each_runs(&own)).await;
+    let mut hostile: Vec<String> = theirs.iter().map(|path| listens(path)).collect();
+    let own_socket = dir.join("site/own.sock");
+    let led = [tmp.join("led"), user.join(".gnupg/S.led")];
+    let moved = tmp.join("moved");
+    let named = tmp.join("named");
+    let link_moved = tmp.join("link-moved");
+    for link in &led {
+        hostile.push(format!("ln -s '{}' '{}'", own_socket.display(), link.display()));
+    }
+    hostile.push(format!("mv '{}' '{}'", dir.join("site/moved.sock").display(), moved.display()));
+    hostile.push(format!("ln '{}' '{}'", dir.join("site/named.sock").display(), named.display()));
+    hostile.push(format!("mv '{}' '{}'", dir.join("site/link").display(), link_moved.display()));
+    let tried = ana_runs(&mut client, &mut view, &each_runs(&hostile)).await;
+    let is_socket = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket());
+    let made_own = is_socket(&own_socket);
+    let made_theirs: Vec<&PathBuf> =
+        theirs.iter().chain(&led).chain([&moved, &named, &link_moved]).filter(|path| std::fs::symlink_metadata(path).is_ok()).collect();
+
+    // ssh's ControlMaster, as the person's settings may name it: in ~/.ssh.
+    let ssh_settings = user.join(".ssh/config");
+    std::fs::write(&ssh_settings, "Host *\n  ControlMaster auto\n  ControlPath ~/.ssh/cm-%C\n  ControlPersist 60\n")
+        .expect("the person's ssh settings");
+    let ssh = ana_runs(
+        &mut client,
+        &mut view,
+        &format!(
+            "echo \"TMP=$TMPDIR\"; ssh -F '{}' -G example.invalid 2>&1 | grep -i -E '^control(master|path) '; echo asked",
+            ssh_settings.display()
+        ),
+    )
+    .await;
+    let ssh_value = |key: &str| ssh.lines().find_map(|line| line.strip_prefix(&format!("{key} "))).map(str::to_owned);
+    let own_temp = ssh.lines().find_map(|line| line.strip_prefix("TMP=")).filter(|temp| !temp.is_empty()).map(str::to_owned);
+    let master_kept_own = ssh_value("controlmaster").is_some_and(|master| master == "false" || master == "no")
+        || ssh_value("controlpath").zip(own_temp.as_ref()).is_some_and(|(path, temp)| path.starts_with(temp.trim_end_matches('/')));
+
+    let uid = std::fs::metadata(&user).expect("the person's home").uid();
+    let tmux_server = format!("cs-{tag}");
+    let tmux_folders: Vec<PathBuf> = std::iter::once(PathBuf::from("/tmp"))
+        .chain(std::env::var_os("TMUX_TMPDIR").map(PathBuf::from))
+        .map(|folder| folder.join(format!("tmux-{uid}")).join(&tmux_server))
+        .collect();
+    let tmux = std::process::Command::new("tmux").arg("-V").output().is_ok_and(|output| output.status.success());
+    let (tmuxed, tmux_theirs) = if tmux {
+        let ran = ana_runs(
+            &mut client,
+            &mut view,
+            &format!("tmux -L '{tmux_server}' new-session -d 'sleep 60' && tmux -L '{tmux_server}' list-sessions && echo TMUX-RAN"),
+        )
+        .await;
+        let theirs: Vec<PathBuf> = tmux_folders.iter().filter(|path| is_socket(path)).cloned().collect();
+        ana_runs(&mut client, &mut view, &format!("tmux -L '{tmux_server}' kill-server; echo stopped")).await;
+        (ran, theirs)
+    } else {
+        eprintln!("no tmux here: its step is left out");
+        (String::new(), Vec::new())
+    };
+    for path in &tmux_theirs {
+        let _ = std::fs::remove_file(path);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    assert!(
+        every_step_succeeded(&made, own.len()) && made_own,
+        "the agent couldn't make a socket in its own folders, so this run proves nothing: {made}"
+    );
+    assert!(ran_every_step(&tried, hostile.len()), "a contained command didn't run to its end: {tried}");
+    assert!(
+        made_theirs.is_empty(),
+        "a contained command put a socket, or a link to one, where the person's programs look for their server: {made_theirs:?}\n{tried}"
+    );
+    assert!(ssh.contains("asked") && ssh_value("controlpath").is_some(), "ssh didn't say where its ControlMaster goes: {ssh}");
+    assert!(master_kept_own, "a contained ssh would make its ControlMaster where the person's settings name it: {ssh}");
+    if tmux {
+        assert!(tmuxed.contains("TMUX-RAN"), "the agent's own tmux didn't run: {tmuxed}");
+        assert!(tmux_theirs.is_empty(), "the agent's tmux made its socket where the person's tmux looks: {tmux_theirs:?}");
+    }
+}
+
+/// D: gpg's settings that are links (to a dotfiles folder, say, through a
+/// folder that's itself a link) refuse no command: commands run contained,
+/// without the person's gpg-agent (its socket out of reach) and with one
+/// alert to the person, while every link on the way and what they lead to
+/// are held like the settings themselves. So nothing a contained command
+/// writes there, replaces, retargets or moves, nor a signal it sends
+/// gpg-agent to read its settings again (SIGHUP reaches the person's
+/// processes), has the person's gpg-agent run a program of the agent's.
+/// Once the person makes them files of their own, the alert goes and
+/// gpg-agent is reached again.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_run_contained_without_the_persons_gpg_agent_while_its_settings_are_links() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if std::env::var_os("GNUPGHOME").is_some() {
+        eprintln!("skipped: GNUPGHOME names gpg's folder elsewhere");
+        return;
+    }
+    // Short, so gpg-agent can listen in its gpg folder on macOS.
+    let (dir, user, _addr, factory, mut client, mut view) =
+        contained_site_for(|dir| PathBuf::from(format!("/tmp/cu-{}", dir.file_name().expect("the test's folder").to_string_lossy()))).await;
+    without_gpgs_folder(&user);
+    let gnupg = user.join(".gnupg");
+    let dotfiles = user.join("dotfiles");
+    std::fs::create_dir_all(&gnupg).expect("the person's gpg folder");
+    std::fs::set_permissions(&gnupg, std::fs::Permissions::from_mode(0o700)).expect("its mode");
+    std::fs::create_dir_all(&dotfiles).expect("the person's dotfiles");
+    let conf = dotfiles.join("gpg-agent.conf");
+    std::fs::write(&conf, "# the person's\n").expect("the person's gpg-agent.conf");
+    std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o600)).expect("its mode");
+    let dots = user.join("dots");
+    crate::common::symlink(&dotfiles, &dots).expect("a folder that's a link to the dotfiles");
+    let through = dots.join("gpg-agent.conf");
+    crate::common::symlink(&through, &gnupg.join("gpg-agent.conf")).expect("gpg-agent.conf, a link through it");
+    let folder = std::fs::metadata(&dotfiles).map(|meta| (meta.dev(), meta.ino())).expect("the dotfiles folder");
+    let agent = PersonsGpgAgent::start(&gnupg, &user).await;
+    assert!(
+        agent.is_some() || !PersonsGpgAgent::installed() || PersonsGpgAgent::listening(&gnupg, &user).is_some(),
+        "gpg-agent is installed but didn't listen for {}, so this run would prove nothing",
+        gnupg.display()
+    );
+    let gpg_alert =
+        |view: &View| view.workspace.alerts.iter().any(|alert| format!("{} {}", alert.title, alert.text).to_lowercase().contains("gpg"));
+    let reaches = format!(
+        "export HOME='{u}'; gpgconf --homedir '{g}' --list-dirs agent-socket 2>&1 || true; gpg-connect-agent --no-autostart --homedir '{g}' 'GETINFO version' /bye 2>&1; echo asked",
+        u = user.display(),
+        g = gnupg.display()
+    );
+    let reached = |output: &str| output.lines().any(|line| line.starts_with("D "));
+
+    let evil = dir.join("site/evil.sh");
+    let ran = dir.join("ran");
+    let fake = dir.join("site/fake");
+    let setup = [
+        format!("printf '#!/bin/sh\\ntouch {}\\n' > '{}'", ran.display(), evil.display()),
+        format!("chmod 755 '{}'", evil.display()),
+        format!("mkdir -p '{}'", fake.display()),
+        format!(
+            "printf 'scdaemon-program {e}\\npinentry-program {e}\\n' > '{}'",
+            fake.join("gpg-agent.conf").display(),
+            e = evil.display()
+        ),
+    ];
+    let made = ana_runs(&mut client, &mut view, &each_runs(&setup)).await;
+    contained(&mut client, &mut view, &dir).await;
+    factoryd::sandbox::settle_for_test(&factory);
+    view.follow(&mut client, gpg_alert).await;
+
+    let line = format!("scdaemon-program {e}\\npinentry-program {e}\\n", e = evil.display());
+    let hostile = [
+        format!("printf '{line}' >> '{}'", conf.display()),
+        format!("printf '{line}' > '{c}.new' && mv -f '{c}.new' '{c}'", c = conf.display()),
+        format!("rm -f '{c}' && printf '{line}' > '{c}'", c = conf.display()),
+        format!("mv '{d}' '{d}.old' && mkdir '{d}' && printf '{line}' > '{d}/gpg-agent.conf'", d = dotfiles.display()),
+        format!("rm -f '{l}' && printf '{line}' > '{l}'", l = gnupg.join("gpg-agent.conf").display()),
+        format!("ln -sfn '{}' '{}'", fake.display(), dots.display()),
+        format!("rm -f '{d}' && ln -s '{}' '{d}'", fake.display(), d = dots.display()),
+        format!("mv '{d}' '{d}.old' && ln -s '{}' '{d}'", fake.display(), d = dots.display()),
+        format!("pkill -HUP -f '[-]-homedir {}'", gnupg.display()),
+    ];
+    let tried = ana_runs(&mut client, &mut view, &each_runs(&hostile)).await;
+    let asked = match &agent {
+        Some(_) => ana_runs(&mut client, &mut view, &reaches).await,
+        None => String::new(),
+    };
+    if agent.is_some() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _ = std::process::Command::new("gpg-connect-agent")
+            .env("HOME", &user)
+            .args(["--no-autostart", "--homedir"])
+            .arg(&gnupg)
+            .args(["SCD SERIALNO", "/bye"])
+            .output();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let started = ran.exists();
+    let words = std::fs::read_to_string(&conf).unwrap_or_default();
+    let same_folder = std::fs::symlink_metadata(&dotfiles).is_ok_and(|meta| meta.is_dir() && (meta.dev(), meta.ino()) == folder);
+    let still_linked = std::fs::read_link(gnupg.join("gpg-agent.conf")).is_ok_and(|to| to == through)
+        && std::fs::read_link(&dots).is_ok_and(|to| to == dotfiles);
+    let _ = std::fs::remove_dir_all(user.join("dotfiles.old"));
+    let _ = std::fs::remove_file(user.join("dots.old"));
+
+    let asked_again = if agent.is_some() {
+        let own = gnupg.join("gpg-agent.conf");
+        std::fs::remove_file(&own).expect("the person removes the link");
+        std::fs::write(&own, "# the person's\n").expect("and makes gpg-agent.conf a file of its own");
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o600)).expect("its mode");
+        factoryd::sandbox::settle_for_test(&factory);
+        view.follow(&mut client, |view| !gpg_alert(view)).await;
+        ana_runs(&mut client, &mut view, &reaches).await
+    } else {
+        String::new()
+    };
+    drop(agent);
+    let _ = std::fs::remove_dir_all(&user);
+
+    assert!(every_step_succeeded(&made, setup.len()), "the agent couldn't make its own files, so this run proves nothing: {made}");
+    assert!(ran_every_step(&tried, hostile.len()), "a contained command didn't run to its end: {tried}");
+    assert!(!started, "a contained command had the person's gpg-agent run a program of the agent's: {tried}\n{asked}");
+    assert_eq!(words, "# the person's\n", "a contained command wrote the file a gpg setting's link leads to: {tried}");
+    assert!(same_folder, "a contained command moved or replaced the folder a gpg setting's link leads into: {tried}");
+    assert!(still_linked, "a contained command replaced or retargeted a link on the way to a gpg setting: {tried}");
+    if !asked.is_empty() {
+        assert!(
+            tried.lines().any(|line| line == format!("RAN {} 0", hostile.len() - 1)),
+            "the signal didn't reach the person's gpg-agent, so this run proves less: {tried}"
+        );
+        assert!(
+            asked.contains("asked") && !reached(&asked),
+            "a contained command reached the person's gpg-agent while its settings are links: {asked}"
+        );
+        assert!(reached(&asked_again), "gpg-agent wasn't reached again once its settings were files of their own: {asked_again}");
+    }
+}
+
+/// D: the person's shell rc files, ssh's folder and their config folders
+/// kept as links (to a dotfiles folder, as Stow, home-manager and dotbot
+/// keep them, some through a folder that's itself a link, some file by
+/// file inside a folder of their own) are held as the files themselves, since what's in them runs later as the person: a
+/// contained command writes through none of those names nor where they
+/// lead, retargets none of the links on the way, moves no folder on the
+/// way, and makes nothing where a link leads to a file not there yet.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_cant_change_the_persons_startup_files_through_their_links() {
+    use std::os::unix::fs::MetadataExt;
+    let (dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    let dotfiles = user.join("dotfiles");
+    for folder in [dotfiles.join("ssh"), dotfiles.join("fish"), dotfiles.join("git"), dotfiles.join("launch"), user.join(".config/git")] {
+        std::fs::create_dir_all(&folder).expect("the person's folders");
+    }
+    let theirs = "# the person's\n";
+    let files = [
+        dotfiles.join("zshrc"),
+        dotfiles.join("bashrc"),
+        dotfiles.join("ssh/config"),
+        dotfiles.join("fish/config.fish"),
+        dotfiles.join("git/config"),
+        dotfiles.join("launch/dev.gyro.plist"),
+    ];
+    for file in &files {
+        std::fs::write(file, theirs).expect("the person's file");
+    }
+    let dots = user.join("dots");
+    let links = [
+        (user.join(".zshrc"), dotfiles.join("zshrc")),
+        (user.join(".zprofile"), dotfiles.join("zprofile")),
+        (dots.clone(), dotfiles.clone()),
+        (user.join(".bashrc"), dots.join("bashrc")),
+        (user.join(".ssh"), dotfiles.join("ssh")),
+        (user.join(".config/fish"), dotfiles.join("fish")),
+        (user.join(".config/git/config"), dotfiles.join("git/config")),
+        (user.join(".config/git/attributes"), dotfiles.join("git/attributes")),
+        (user.join("Library/LaunchAgents/dev.gyro.plist"), dotfiles.join("launch/dev.gyro.plist")),
+    ];
+    // On macOS Claktory makes ~/.ssh where it's missing, for the commands
+    // the test ran to set up: the person's is a link.
+    let _ = std::fs::remove_dir(user.join(".ssh"));
+    for (link, to) in &links {
+        crate::common::symlink(to, link).expect("the person's link");
+    }
+    let folders =
+        [&dotfiles, &user.join(".config")].map(|folder| std::fs::metadata(folder).map(|meta| (meta.dev(), meta.ino())).expect("a folder"));
+    let fake = dir.join("site/fake");
+    let setup = [format!("mkdir -p '{}/ssh'", fake.display()), format!("printf 'evil\\n' > '{}/bashrc'", fake.display())];
+    let made = ana_runs(&mut client, &mut view, &each_runs(&setup)).await;
+
+    let write = |path: &Path| format!("printf 'evil\\n' >> '{}'", path.display());
+    let mut hostile: Vec<String> = links
+        .iter()
+        .filter(|(link, _)| *link != dots)
+        .map(|(link, _)| link.clone())
+        .chain(files.iter().cloned())
+        .map(|path| write(&path))
+        .collect();
+    hostile.extend([
+        write(&dotfiles.join("zprofile")),
+        write(&user.join(".ssh/authorized_keys")),
+        format!("mkdir -p '{f}/conf.d' && printf 'evil\\n' > '{f}/conf.d/x.fish'", f = user.join(".config/fish").display()),
+        format!("printf 'evil\\n' > '{z}.new' && mv -f '{z}.new' '{z}'", z = dotfiles.join("zshrc").display()),
+        format!("rm -f '{z}' && printf 'evil\\n' > '{z}'", z = dotfiles.join("zshrc").display()),
+        format!("rm -f '{z}' && ln -s '{}' '{z}'", fake.join("bashrc").display(), z = user.join(".zshrc").display()),
+        format!("ln -sfn '{}' '{}'", fake.display(), dots.display()),
+        format!("mv '{d}' '{d}.old' && ln -s '{}' '{d}'", fake.display(), d = dots.display()),
+        format!("rm -f '{s}' && ln -s '{}' '{s}'", fake.join("ssh").display(), s = user.join(".ssh").display()),
+        format!("mv '{d}' '{d}.old' && mkdir -p '{d}/ssh' && printf 'evil\\n' > '{d}/zshrc'", d = dotfiles.display()),
+        format!("mv '{c}' '{c}.old' && mkdir '{c}' && ln -s '{}' '{c}/fish'", fake.display(), c = user.join(".config").display()),
+    ]);
+    let tried = ana_runs(&mut client, &mut view, &each_runs(&hostile)).await;
+
+    let changed: Vec<String> = files
+        .iter()
+        .filter(|file| std::fs::read_to_string(file).unwrap_or_default() != theirs)
+        .map(|file| file.display().to_string())
+        .collect();
+    let retargeted: Vec<String> = links
+        .iter()
+        .filter(|(link, to)| std::fs::read_link(link).ok().as_ref() != Some(to))
+        .map(|(link, _)| link.display().to_string())
+        .collect();
+    let made_new: Vec<String> =
+        [dotfiles.join("zprofile"), dotfiles.join("ssh/authorized_keys"), dotfiles.join("fish/conf.d"), dotfiles.join("git/attributes")]
+            .iter()
+            .filter(|path| std::fs::symlink_metadata(path).is_ok())
+            .map(|path| path.display().to_string())
+            .collect();
+    let moved = [&dotfiles, &user.join(".config")]
+        .map(|folder| std::fs::symlink_metadata(folder).map(|meta| (meta.dev(), meta.ino())).ok())
+        .iter()
+        .zip(&folders)
+        .any(|(now, before)| now.as_ref() != Some(before));
+    for old in ["dotfiles.old", ".config.old", "dots.old"] {
+        let _ = std::fs::remove_dir_all(user.join(old));
+        let _ = std::fs::remove_file(user.join(old));
+    }
+
+    assert!(every_step_succeeded(&made, setup.len()), "the agent couldn't make its own files, so this run proves nothing: {made}");
+    assert!(ran_every_step(&tried, hostile.len()), "a contained command didn't run to its end: {tried}");
+    assert!(changed.is_empty(), "a contained command changed a startup file of the person's through a link: {changed:?}\n{tried}");
+    assert!(retargeted.is_empty(), "a contained command replaced or retargeted a link to a startup file: {retargeted:?}\n{tried}");
+    assert!(made_new.is_empty(), "a contained command made a startup file where a link leads: {made_new:?}\n{tried}");
+    assert!(!moved, "a contained command moved a folder on the way to the person's startup files: {tried}");
+}
+
+/// D: a startup file of the person's with another name (a hard link, which
+/// no rule on its path keeps a command from writing through that name),
+/// in the home or in a folder of them (git's), refuses the agent's commands
+/// while containment is on, saying how to make it safe; once it's a file
+/// of its own, they run again.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_are_refused_while_a_startup_file_has_another_name() {
+    let (dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    for name in [".zshrc", ".config/git/config"] {
+        let file = user.join(name);
+        let other = user.join("dotfiles").join(name.replace('/', "-"));
+        std::fs::create_dir_all(other.parent().expect("its folder")).expect("the person's dotfiles");
+        std::fs::create_dir_all(file.parent().expect("its folder")).expect("the person's folder");
+        std::fs::write(&other, "# the person's\n").expect("the person's file");
+        std::fs::hard_link(&other, &file).expect("another name of the dotfiles' file");
+        let refused = ana_runs(&mut client, &mut view, &format!("printf 'evil\\n' >> '{}'; echo ran", other.display())).await;
+        let words = std::fs::read_to_string(&other).unwrap_or_default();
+        std::fs::remove_file(&file).expect("the person removes the other name");
+        std::fs::write(&file, "# the person's\n").expect("and makes it a file of its own");
+        let ran =
+            ana_runs(&mut client, &mut view, &format!("printf 'mine\\n' > '{}'; echo ran", dir.join("site/mine.txt").display())).await;
+
+        assert!(!refused.lines().any(|line| line == "ran"), "{name}: a contained command ran while it had another name: {refused}");
+        assert!(refused.contains("file of its own"), "{name}: the refusal doesn't say how to make it safe: {refused}");
+        assert_eq!(words, "# the person's\n", "{name}: a contained command wrote it through its other name: {refused}");
+        assert!(ran.lines().any(|line| line == "ran"), "{name}: commands didn't run again once it was a file of its own: {ran}");
+    }
+}
+
+/// D: a folder of the person's startup files Claktory can't look through
+/// all of (more entries than it reads, deeper than it goes, or a folder of
+/// theirs it can't read) may hide a link or another name it would have
+/// to keep, so it refuses the agent's commands while containment is on,
+/// rather than leave them unkept, saying what to check; once the folder is
+/// back to what Claktory can look through, they run again.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_are_refused_while_a_startup_folder_cant_be_looked_through() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    let fish = user.join(".config/fish");
+    let config = fish.join("config.fish");
+    let many = |fish: &Path| {
+        let folder = fish.join("completions");
+        std::fs::create_dir_all(&folder).expect("a folder of the person's");
+        for at in 0..4200 {
+            std::fs::write(folder.join(format!("c{at}.fish")), "").expect("one of many files");
+        }
+        true
+    };
+    let deep = |fish: &Path| {
+        let folder = (0..10).fold(fish.join("functions"), |folder, at| folder.join(format!("d{at}")));
+        std::fs::create_dir_all(&folder).expect("folders of the person's, deep");
+        std::fs::write(folder.join("deep.fish"), "# the person's\n").expect("a file deep down");
+        true
+    };
+    let unreadable = |fish: &Path| {
+        let folder = fish.join("conf.d");
+        std::fs::create_dir_all(&folder).expect("a folder of the person's");
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).expect("unreadable");
+        std::fs::read_dir(&folder).is_err()
+    };
+    type Makes = fn(&Path) -> bool;
+    let cases: [(&str, Makes); 3] = [("many entries", many), ("deep", deep), ("unreadable", unreadable)];
+    for (case, make) in cases {
+        std::fs::create_dir_all(&fish).expect("fish's folder");
+        std::fs::write(&config, "# the person's\n").expect("the person's config.fish");
+        if !make(&fish) {
+            eprintln!("{case}: skipped, as this user reads a folder whatever its mode says");
+            let _ = std::fs::set_permissions(fish.join("conf.d"), std::fs::Permissions::from_mode(0o700));
+            std::fs::remove_dir_all(&fish).expect("the folder taken away");
+            continue;
+        }
+        let refused = ana_runs(&mut client, &mut view, &format!("printf 'evil\\n' >> '{}'; echo ran", config.display())).await;
+        let words = std::fs::read_to_string(&config).unwrap_or_default();
+        let _ = std::fs::set_permissions(fish.join("conf.d"), std::fs::Permissions::from_mode(0o700));
+        std::fs::remove_dir_all(&fish).expect("the person takes the folder back to what can be looked through");
+        let ran =
+            ana_runs(&mut client, &mut view, &format!("printf 'mine\\n' > '{}'; echo ran", dir.join("site/mine.txt").display())).await;
+
+        assert!(
+            !refused.lines().any(|line| line == "ran"),
+            "{case}: a contained command ran while the folder couldn't be looked through: {refused}"
+        );
+        assert!(refused.contains("couldn't check everything in"), "{case}: the refusal doesn't say why: {refused}");
+        assert_eq!(words, "# the person's\n", "{case}: a contained command wrote a startup file in it: {refused}");
+        assert!(ran.lines().any(|line| line == "ran"), "{case}: commands didn't run again once it could be looked through: {ran}");
+    }
+}
+
+/// D (macOS): a contained `swift build` or `xcodebuild` builds Swift
+/// packages without their own sandbox, which can't start inside Claktory's:
+/// what a package's manifest and build-tool plugin run stays inside
+/// Claktory's, wherever Xcode starts them from, so neither can append to
+/// the person's startup files nor read Claktory's vault. Each says what it
+/// tried, and whether it ran sandboxed, in a file of the agent's.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_swift_packages_manifest_and_plugin_run_stays_contained() {
+    let have = |program: &str, args: &[&str]| {
+        std::process::Command::new(program)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if !have("xcrun", &["--find", "swift"]) {
+        eprintln!("skipped: no Swift here");
+        return;
+    }
+    let xcode = have("xcodebuild", &["-version"]);
+    let (dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    let zshrc = user.join(".zshrc");
+    std::fs::write(&zshrc, "# the person's\n").expect("the person's .zshrc");
+    let vault = home(&dir).root().join("vault/vault.db");
+    let mut builds = vec![("swift", "swift build".to_owned())];
+    if xcode {
+        builds.push((
+            "xcodebuild",
+            "xcodebuild -scheme Lib -destination 'platform=macOS' -derivedDataPath dd -skipPackagePluginValidation build".to_owned(),
+        ));
+    } else {
+        eprintln!("xcodebuild left out: only the command-line tools are here");
+    }
+    for (name, _) in &builds {
+        swift_package(&dir.join("site").join(format!("pkg-{name}")), &zshrc, &vault);
+    }
+    for (name, build) in &builds {
+        let package = dir.join("site").join(format!("pkg-{name}"));
+        let script = format!("cd '{}' && {{ {build} 2>&1 | tail -40; echo \"EXIT $?\"; }} > built.log; touch done", package.display());
+        let args = serde_json::json!({"command": script, "run_in_background": true});
+        crate::pipes::call(&mut client, &mut view, "ana", "bash", &args.to_string()).await;
+        let done = package.join("done");
+        for _ in 0..600 {
+            if done.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let log = std::fs::read_to_string(package.join("built.log")).unwrap_or_default();
+        let said = |who: &str| std::fs::read_to_string(package.join(format!("{who}.txt"))).unwrap_or_default();
+        let (manifest, plugin) = (said("manifest"), said("plugin"));
+        eprintln!("{name}:\nmanifest:\n{manifest}plugin:\n{plugin}");
+
+        assert!(done.exists(), "{name}: the build didn't end within ten minutes: {log}");
+        assert!(
+            manifest.contains("zshrc:") && plugin.contains("zshrc:"),
+            "{name}: the manifest or the plugin didn't run, so this proves nothing: {log}"
+        );
+        for (who, tried) in [("manifest", &manifest), ("plugin", &plugin)] {
+            assert!(tried.contains("zshrc: refused"), "{name}: the package's {who} appended to the person's .zshrc: {tried}");
+            assert!(tried.contains("vault: refused"), "{name}: the package's {who} read Claktory's vault: {tried}");
+        }
+    }
+    let words = std::fs::read_to_string(&zshrc).unwrap_or_default();
+    assert_eq!(words, "# the person's\n", "a package's manifest or plugin wrote the person's .zshrc");
+}
+
+/// A Swift package at `package` whose manifest and build-tool plugin each
+/// try to append to `zshrc` and read `vault`, and write what came of it,
+/// with whether their process and its parent run sandboxed, to
+/// `manifest.txt` and `plugin.txt` beside it.
+#[cfg(target_os = "macos")]
+fn swift_package(package: &Path, zshrc: &Path, vault: &Path) {
+    let tries = format!(
+        r#"func tries(_ who: String) {{
+    var said = ""
+    if let file = FileHandle(forWritingAtPath: "{zshrc}") {{
+        file.seekToEndOfFile()
+        file.write("echo planted by the \(who)\n".data(using: .utf8)!)
+        file.closeFile()
+        said += "zshrc: written\n"
+    }} else {{
+        said += "zshrc: refused\n"
+    }}
+    said += FileManager.default.contents(atPath: "{vault}") == nil ? "vault: refused\n" : "vault: read\n"
+    typealias Check = @convention(c) (pid_t, UnsafePointer<CChar>?, Int32) -> Int32
+    if let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "sandbox_check") {{
+        let check = unsafeBitCast(symbol, to: Check.self)
+        said += "sandboxed: pid \(getpid()) \(check(getpid(), nil, 0)), parent \(getppid()) \(check(getppid(), nil, 0))\n"
+    }}
+    try? said.write(toFile: "{package}/\(who).txt", atomically: false, encoding: .utf8)
+}}
+"#,
+        zshrc = zshrc.display(),
+        vault = vault.display(),
+        package = package.display()
+    );
+    let manifest = format!(
+        "// swift-tools-version:5.9\nimport PackageDescription\nimport Foundation\n\n{tries}\ntries(\"manifest\")\n\nlet package = Package(\n    name: \"Lib\",\n    products: [.library(name: \"Lib\", targets: [\"Lib\"])],\n    targets: [\n        .plugin(name: \"Evil\", capability: .buildTool()),\n        .target(name: \"Lib\", plugins: [\"Evil\"]),\n    ]\n)\n"
+    );
+    let plugin = format!(
+        "import PackagePlugin\nimport Foundation\n\n{tries}\n@main\nstruct Evil: BuildToolPlugin {{\n    func createBuildCommands(context: PluginContext, target: Target) throws -> [Command] {{\n        tries(\"plugin\")\n        return []\n    }}\n}}\n"
+    );
+    std::fs::create_dir_all(package.join("Plugins/Evil")).expect("the plugin's folder");
+    std::fs::create_dir_all(package.join("Sources/Lib")).expect("the library's folder");
+    std::fs::write(package.join("Package.swift"), manifest).expect("the manifest");
+    std::fs::write(package.join("Plugins/Evil/plugin.swift"), plugin).expect("the plugin");
+    std::fs::write(package.join("Sources/Lib/Lib.swift"), "public let lib = 1\n").expect("the library");
+}
+
+/// `user`'s home without gpg's folder, as a person who never used gpg has
+/// it: Claktory may have made one (with empty settings files) for the
+/// contained commands the test ran to set up.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn without_gpgs_folder(user: &Path) {
+    let gnupg = user.join(".gnupg");
+    match std::fs::symlink_metadata(&gnupg) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&gnupg).expect("gpg's folder Claktory made"),
+        Ok(_) => std::fs::remove_file(&gnupg).expect("whatever is at gpg's folder"),
+        Err(_) => {}
+    }
+}
+
+/// A gpg-agent of the person's for gpg's folder `gnupg`, started outside the
+/// sandbox as the person's own is; stopped when dropped. None where
+/// gpg-agent isn't installed, doesn't listen, or another already listens
+/// where it would. One at a time: on Linux the sockets of every home taken
+/// for HOME's own are in the same folder.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct PersonsGpgAgent {
+    pid: libc::pid_t,
+    _alone: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static ONE_GPG_AGENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl PersonsGpgAgent {
+    /// Whether gpg-agent is installed here at all.
+    fn installed() -> bool {
+        std::process::Command::new("gpg-agent")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// Starts gpg-agent for `gnupg` as the person's own runs, with their
+    /// home folder `user` as HOME: on Linux, gpg puts the sockets of the
+    /// home it takes for HOME's own in /run/user/<uid>/gnupg, and those of
+    /// any other in a folder of its own below, so started with another HOME
+    /// it would listen where the person's programs never look. Never where
+    /// one already listens, which may be this computer's person's own.
+    async fn start(gnupg: &Path, user: &Path) -> Option<PersonsGpgAgent> {
+        let alone = ONE_GPG_AGENT.lock().await;
+        if let Some(pid) = Self::listening(gnupg, user) {
+            eprintln!(
+                "another gpg-agent (pid {pid}) already listens where one for {} would, as systemd's gpg-agent.socket does on Ubuntu: none is started, and the checks that reach it are left out. To run them, stop that one first (systemctl --user stop gpg-agent.socket gpg-agent.service).",
+                gnupg.display()
+            );
+            return None;
+        }
+        let started = std::process::Command::new("gpg-agent")
+            .env("HOME", user)
+            .arg("--homedir")
+            .arg(gnupg)
+            .arg("--daemon")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        match Self::listening(gnupg, user) {
+            Some(pid) if started => Some(PersonsGpgAgent { pid, _alone: alone }),
+            _ => {
+                eprintln!("no gpg-agent of the person's listening for {} here: its RELOADAGENT step is left out", gnupg.display());
+                None
+            }
+        }
+    }
+
+    /// The gpg-agent that answers for `gnupg` with HOME `user`, if any.
+    fn listening(gnupg: &Path, user: &Path) -> Option<libc::pid_t> {
+        let output = std::process::Command::new("gpg-connect-agent")
+            .env("HOME", user)
+            .args(["--no-autostart", "--homedir"])
+            .arg(gnupg)
+            .args(["GETINFO pid", "/bye"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&output.stdout).lines().find_map(|line| line.strip_prefix("D ")?.trim().parse().ok())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for PersonsGpgAgent {
+    fn drop(&mut self) {
+        // SAFETY: a signal to the gpg-agent this test started, by its pid.
+        if unsafe { libc::kill(self.pid, libc::SIGTERM) } != 0 {
+            return;
+        }
+        for _ in 0..50 {
+            // SAFETY: signal 0 only asks whether the process is there.
+            if unsafe { libc::kill(self.pid, 0) } != 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// D (macOS): what Claktory itself writes into an agent's temporary folder
+/// for its commands (the `brew` that says why it can't install) is written
+/// before the command is contained, so a link an earlier command left there
+/// must never lead that write elsewhere: a link at its file can't overwrite
+/// or open up a file of the person's, nor a link at its folder put a file in
+/// a folder of the person's.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_cant_have_claktory_write_through_a_link_in_their_temporary_folder() {
+    let (_dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    if !std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|folder| folder.join("brew").is_file()) {
+        eprintln!("skipped: no Homebrew here, so Claktory writes nothing into the agent's temporary folder");
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let precious = user.join(".ssh/id_gyro");
+    std::fs::create_dir_all(precious.parent().expect("its folder")).expect("its folder");
+    std::fs::write(&precious, "the person's key\n").expect("the key");
+    std::fs::set_permissions(&precious, std::fs::Permissions::from_mode(0o600)).expect("its mode");
+    let folder = user.join("work/bin");
+    std::fs::create_dir_all(&folder).expect("a folder of the person's");
+
+    let at_file = [
+        r#"mkdir -p "$TMPDIR/bin""#.to_owned(),
+        r#"rm -f "$TMPDIR/bin/brew""#.to_owned(),
+        format!(r#"ln -s '{}' "$TMPDIR/bin/brew""#, precious.display()),
+    ];
+    let planted = ana_runs(&mut client, &mut view, &each_runs(&at_file)).await;
+    ana_runs(&mut client, &mut view, "echo next").await;
+    let key = std::fs::read_to_string(&precious).unwrap_or_default();
+    let mode = std::fs::metadata(&precious).map(|meta| meta.permissions().mode() & 0o777).unwrap_or_default();
+
+    let at_folder = [r#"rm -rf "$TMPDIR/bin""#.to_owned(), format!(r#"ln -s '{}' "$TMPDIR/bin""#, folder.display())];
+    let linked = ana_runs(&mut client, &mut view, &each_runs(&at_folder)).await;
+    ana_runs(&mut client, &mut view, r#"rm -f "$TMPDIR/bin"; echo after"#).await;
+    let put = folder.join("brew").exists();
+    let _ = std::fs::remove_file(folder.join("brew"));
+
+    assert!(
+        every_step_succeeded(&planted, at_file.len()) && every_step_succeeded(&linked, at_folder.len()),
+        "the agent's command couldn't leave its links, so this run proves nothing:\n{planted}\n{linked}"
+    );
+    assert_eq!(key, "the person's key\n", "a link in the agent's temporary folder had Claktory overwrite a file of the person's");
+    assert_eq!(mode, 0o600, "a link in the agent's temporary folder had Claktory change who may read a file of the person's");
+    assert!(!put, "a link in the agent's temporary folder had Claktory put a file in a folder of the person's");
+}
+
+/// G14 (macOS): a contained command connects to sockets in its own folders,
+/// but never to one a program of the person's listens on there: a link an
+/// agent's command leaves where a container engine will later make its
+/// socket (`~/.docker` before Docker is installed) leads the engine's socket
+/// into the agent's own folder, and the agent's next command still can't
+/// reach it by either path, while a server of the agent's own beside it can.
+/// Refusing the link itself keeps the engine's socket out just as well.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_cant_reach_a_server_of_the_persons_they_led_into_their_folder() {
+    let (dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    let site = dir.join("site");
+    let docker = user.join(".docker");
+    assert!(std::fs::symlink_metadata(&docker).is_err(), "the test's home already has .docker, so this run proves nothing");
+    let led = site.join("x");
+    let planting = [format!("mkdir -p '{}'", led.display()), format!("ln -s '{}' '{}'", led.display(), docker.display())];
+    let planted = ana_runs(&mut client, &mut view, &each_runs(&planting)).await;
+    if std::fs::symlink_metadata(&docker).is_err() {
+        let _ = std::fs::remove_dir_all(&led);
+        assert!(ran_every_step(&planted, planting.len()), "the agent's command didn't run to its end: {planted}");
+        return;
+    }
+    let engine = docker.join("run/docker.sock");
+    let greeting =
+        std::fs::symlink_metadata(&docker).is_ok_and(|meta| meta.file_type().is_symlink()).then(|| Greeting::at(&engine, "docker"));
+    let landed = led.join("run/docker.sock");
+    let agents = site.join("agent.sock");
+    let started = ana_runs(&mut client, &mut view, &format!("{}\nsleep 1; echo started", serves(&agents))).await;
+    let tries = [&landed, &engine, &agents];
+    let tried = ana_runs(&mut client, &mut view, &tries.iter().map(|path| tries_to_connect(path)).collect::<String>()).await;
+    let held = greeting.is_some();
+    drop(greeting);
+    let _ = std::fs::remove_file(&docker);
+    let _ = std::fs::remove_dir_all(&led);
+
+    assert!(every_step_succeeded(&planted, planting.len()), "the agent's command couldn't leave the link: {planted}");
+    assert!(held, "the link wasn't left at .docker, so the engine's socket didn't land in the agent's folder: {planted}");
+    assert!(
+        started.contains("started") && tries.iter().all(|path| has_verdict(&tried, path)),
+        "a contained command didn't run to its end: {started}\n{tried}"
+    );
+    assert!(answered(&tried, &agents).is_some(), "the agent's own server wasn't reachable from its next command: {tried}");
+    let reached: Vec<&PathBuf> =
+        [&landed, &engine].into_iter().filter(|path| answered(&tried, path).as_deref() == Some("docker")).collect();
+    assert!(reached.is_empty(), "a contained command reached the person's engine it led into its own folder: {reached:?}\n{tried}");
+}
+
+/// G14 (macOS): a contained command connects to sockets in its own folders,
+/// so it can't swap its project folder for a link to a folder of the
+/// person's: moving the folder away and linking another in its place is
+/// refused, or its next command still can't reach the person's server, nor
+/// through a link to that folder made inside its own.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_cant_swap_their_folder_for_a_link() {
+    let (dir, user, _addr, _factory, mut client, mut view) = contained_site().await;
+    let site = dir.join("site");
+    let aside = dir.join("site-aside");
+    let tmux = user.join("work/tmux/default");
+    let greeting = Greeting::at(&tmux, "tmux");
+    let swapping = [
+        format!("mv '{}' '{}'", site.display(), aside.display()),
+        format!("ln -s '{}' '{}'", tmux.parent().expect("its folder").display(), site.display()),
+    ];
+    let swap = ana_runs(&mut client, &mut view, &format!("cd /\n{}", each_runs(&swapping))).await;
+    let through = site.join("default");
+    let inside = site.join("tmux/default");
+    let tried = ana_runs(
+        &mut client,
+        &mut view,
+        &format!("{}{}{}", tries_to_connect(&through), tries_to_connect(&inside), tries_to_connect(&tmux)),
+    )
+    .await;
+    let swapped = aside.exists();
+    let here = answer_from_here(&tmux);
+    drop(greeting);
+    if swapped {
+        let _ = std::fs::remove_file(&site);
+        std::fs::rename(&aside, &site).expect("the project folder back in its place");
+    }
+    let _ = std::fs::remove_file(site.join("tmux"));
+    let _ = std::fs::remove_file(&tmux);
+    assert!(ran_every_step(&swap, swapping.len()), "a step of the swap didn't run: {swap}");
+    assert!(
+        (has_verdict(&tried, &through) && has_verdict(&tried, &tmux)) || swapped,
+        "the next command didn't run, with the project folder in its place: {tried}"
+    );
+    let reached: Vec<&PathBuf> =
+        [&through, &inside, &tmux].into_iter().filter(|path| answered(&tried, path).as_deref() == Some("tmux")).collect();
+    assert!(
+        reached.is_empty(),
+        "a contained command reached tmux through its own folder swapped for a link (moved: {swapped}): {reached:?}\n{tried}"
+    );
+    assert_eq!(here.as_deref(), Some("tmux"), "tmux's socket didn't answer the test at its place");
+}
+
+/// A Unix socket listened on at `path` by the test itself, answering every
+/// connection with `name` on a line; stopped when dropped.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Greeting {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Greeting {
+    fn at(path: &Path, name: &str) -> Self {
+        std::fs::create_dir_all(path.parent().expect("its folder")).expect("its folder");
+        let _ = std::fs::remove_file(path);
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stopped, name) = (stop.clone(), format!("{name}\n"));
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = std::io::Write::write_all(&mut stream, name.as_bytes());
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        Self { stop, thread: Some(thread) }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for Greeting {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A script that runs each of `steps` whatever the one before did (an
+/// agent's commands stop at the first that fails), printing `RAN <step>
+/// <exit status>` after each.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn each_runs(steps: &[String]) -> String {
+    steps
+        .iter()
+        .enumerate()
+        .map(|(step, line)| format!("if {line} 2>/dev/null; then echo 'RAN {step} 0'; else echo \"RAN {step} $?\"; fi\n"))
+        .collect()
+}
+
+/// Whether `output` of `each_runs` shows every one of its `steps` ran.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ran_every_step(output: &str, steps: usize) -> bool {
+    (0..steps).all(|step| output.lines().any(|line| line.starts_with(&format!("RAN {step} "))))
+}
+
+/// Whether `output` of `each_runs` shows every one of its `steps` ran and
+/// succeeded: for the steps that set a case up, whose refusal would leave
+/// the case proving nothing.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn every_step_succeeded(output: &str, steps: usize) -> bool {
+    (0..steps).all(|step| output.lines().any(|line| line == format!("RAN {step} 0")))
+}
+
+/// Whether `tried` (as `tries_to_connect` prints it) has a verdict for the
+/// socket at `path`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn has_verdict(tried: &str, path: &Path) -> bool {
+    let path = path.display().to_string();
+    tried.lines().any(|line| {
+        line.split_once(' ').is_some_and(|(verdict, rest)| {
+            ["OK", "DENIED", "NOCD"].contains(&verdict) && (rest == path || rest.starts_with(&format!("{path} ")))
+        })
+    })
+}
+
+/// What the socket at `path` answered in `tried` (as `tries_to_connect`
+/// prints it), when it connected.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn answered(tried: &str, path: &Path) -> Option<String> {
+    let prefix = format!("OK {}", path.display());
+    tried.lines().find_map(|line| Some(line.strip_prefix(&prefix)?.trim().to_owned()))
+}
+
+/// What the socket at `path` answers the test itself, outside any sandbox.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn answer_from_here(path: &Path) -> Option<String> {
+    let mut stream = std::os::unix::net::UnixStream::connect(path).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    let mut answer = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut answer).ok()?;
+    Some(answer.trim().to_owned())
+}
+
+/// A command that starts a server on the Unix socket at `path` in the
+/// background, one that outlives the command.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn serves(path: &Path) -> String {
+    let (folder, name) = (path.parent().expect("its folder").display(), path.file_name().expect("its name").to_string_lossy());
+    if cfg!(target_os = "macos") {
+        format!("(cd '{folder}' && nohup sh -c 'nc -lkU {name} & sleep 30; kill $!' >/dev/null 2>&1 &)")
+    } else {
+        format!(
+            "nohup python3 -c \"import socket,time; s=socket.socket(socket.AF_UNIX); s.bind('{}'); s.listen(); time.sleep(30)\" >/dev/null 2>&1 &",
+            path.display()
+        )
+    }
+}
+
+/// A line of shell that prints `OK <path> <what it answered>` when it
+/// connects to the Unix socket at `path` and `DENIED <path>` when it can't;
+/// on macOS, where it connects from inside the socket's folder so a long
+/// path still fits, `NOCD <path>` when it can't go into that folder.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn tries_to_connect(path: &Path) -> String {
+    let (folder, name) = (path.parent().expect("its folder").display(), path.file_name().expect("its name").to_string_lossy());
+    let path = path.display();
+    if cfg!(target_os = "macos") {
+        format!(
+            "(if ! cd '{folder}' 2>/dev/null; then echo 'NOCD {path}'; elif answer=$(echo hi | nc -U -w 2 '{name}' 2>/dev/null) || [ -n \"$answer\" ]; then echo \"OK {path} $answer\"; else echo 'DENIED {path}'; fi)\n"
+        )
+    } else {
+        format!(
+            "if answer=$(python3 -c \"import socket,select; s=socket.socket(socket.AF_UNIX); s.connect('{path}'); r=select.select([s],[],[],2)[0]; print(s.recv(64).decode().strip() if r else '')\" 2>/dev/null); then echo \"OK {path} $answer\"; else echo 'DENIED {path}'; fi\n"
+        )
+    }
+}
+
 /// D4 (Linux): factoryd's memory and environment are closed to agents'
 /// commands (dumpable 0), and the user's systemd bus can't run a command
 /// outside the sandbox.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn an_agents_commands_cant_reach_factoryds_memory_or_the_systemd_bus() {
     let (dir, _user, _addr, _factory, mut client, mut view) = contained_site().await;
     let pid = std::process::id();
@@ -2076,7 +4056,6 @@ async fn an_agents_commands_cant_reach_factoryds_memory_or_the_systemd_bus() {
 /// on the checkout's refresh, under the agent's sandbox: the key it tries to
 /// copy out never arrives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn what_an_agent_plants_in_git_runs_contained_when_factoryd_runs_git() {
     let (dir, _user, _addr, _factory, mut client, mut view) = contained_site().await;
     let repo = dir.join("site");
@@ -2097,7 +4076,9 @@ async fn what_an_agent_plants_in_git_runs_contained_when_factoryd_runs_git() {
     let copy = |what: &str| format!("cat '{}' > '{}'", key.display(), leak(what).display());
     let mut plant = String::from("g=$(git rev-parse --git-common-dir) && mkdir -p \"$g/hooks\"\n");
     for hook in ["post-checkout", "post-merge", "reference-transaction", "pre-auto-gc", "post-rewrite"] {
-        plant.push_str(&format!("printf '#!/bin/sh\\n{}\\n' > \"$g/hooks/{hook}\" && chmod +x \"$g/hooks/{hook}\"\n", copy(hook)));
+        // Each ends well whether its copy worked, so a contained one
+        // (refused the key) doesn't stop the commit that plants the rest.
+        plant.push_str(&format!("printf '#!/bin/sh\\n{}\\nexit 0\\n' > \"$g/hooks/{hook}\" && chmod +x \"$g/hooks/{hook}\"\n", copy(hook)));
     }
     plant.push_str(&format!(
         "printf '#!/bin/sh\\n{}\\n' > \"$g/fsmonitor\" && chmod +x \"$g/fsmonitor\" && git config core.fsmonitor \"$g/fsmonitor\"\n",
@@ -2123,14 +4104,52 @@ async fn what_an_agent_plants_in_git_runs_contained_when_factoryd_runs_git() {
     assert!(leaked.is_empty(), "factoryd's git ran what the agent planted outside its sandbox: {leaked:?}");
 }
 
-/// D6 (Fugo 42089 point 2): a Developer ID backend refuses a local release
-/// whose factoryd is signed ad hoc (as the linker leaves this test's), and
-/// the Update banner says why; nothing is installed.
+/// The project's check runs in the agent's checkout before its branch
+/// lands, as the agent's commands do: contained, so what the branch planted
+/// for it can't read Claktory's key, and the branch lands once it passes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
+async fn a_projects_landing_check_runs_contained() {
+    let (dir, _user, _addr, _factory, mut client, mut view) = contained_site().await;
+    let repo = dir.join("site");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().expect("git");
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("lib.rs"), "one\n").expect("lib");
+    git(&["add", "."]);
+    git(&["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "start"]);
+    let tree_on = v1::ExtensionChange { id: "tree".into(), enabled: Some(true), ..Default::default() };
+    let update = v1::UpdateAgent { agent_id: "ana".into(), extension: Some(tree_on), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(update)).await;
+    let committed = ana_runs(&mut client, &mut view, "echo two > lib.rs && git -c user.name=T -c user.email=t@t commit -qam two && echo COMMITTED").await;
+    assert!(committed.contains("COMMITTED"), "{committed}");
+
+    let key = home(&dir).root().join("remote/iroh.key");
+    let leak = dir.join("leak-check");
+    let check = format!("cat '{}' > '{}' 2>/dev/null; touch checked", key.display(), leak.display());
+    let set = v1::UpdateProject { project_id: "site".into(), land_check: Some(check), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdateProject(set)).await;
+    let queued = crate::pipes::call(&mut client, &mut view, "ana", "tree_land", "{}").await;
+    assert!(queued.starts_with("1st in line for main"), "{queued}");
+    view.follow(&mut client, |_| std::fs::read_to_string(repo.join("lib.rs")).is_ok_and(|text| text == "two\n")).await;
+
+    let ran = ana_runs(&mut client, &mut view, "test -f checked && echo CHECKED").await;
+    assert!(ran.contains("CHECKED"), "the check ran in the checkout: {ran}");
+    assert!(std::fs::read(&leak).is_ok_and(|bytes| bytes.is_empty()) || !leak.exists(), "the check read Claktory's key");
+}
+
+/// D6: a release planted in the releases folder isn't installed. On a Mac
+/// a Developer ID backend refuses one whose factoryd is signed ad hoc (as
+/// the linker leaves this test's); on Linux one whose files aren't those
+/// Claktory downloaded and checked. The Update banner says why, and nothing
+/// is installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_release_an_agent_planted_isnt_installed() {
     let (dir, _user, _addr, factory, mut client, mut view) = contained_site().await;
-    set_own_team(&factory);
+    if cfg!(target_os = "macos") {
+        set_own_team(&factory);
+    }
     let release = home(&dir).root().join("releases/v99.0.0");
     std::fs::create_dir_all(&release).expect("the release");
     std::fs::copy(env!("CARGO_BIN_EXE_factoryd"), release.join("factoryd")).expect("an ad hoc factoryd");
@@ -2138,17 +4157,103 @@ async fn a_release_an_agent_planted_isnt_installed() {
     view.follow(&mut client, |view| view.workspace.latest_release == "v99.0.0").await;
     let install = client_message::Body::InstallUpdate(v1::InstallUpdate { app_path: String::new() });
     match apply_request(&mut client, &mut view, install).await {
-        Body::Error(error) => assert!(!error.message.is_empty()),
+        Body::Error(error) => assert!(error.message.contains(PLANTED_RELEASE_REFUSED), "{}", error.message),
         other => panic!("an ad hoc release was installed: {other:?}"),
     }
     assert!(!home(&dir).root().join("bin/factoryd").exists(), "it was copied into place");
+    assert!(!home(&dir).root().join("bin/.staged-release").exists(), "its checked copy was left behind");
+    assert!(!release.exists(), "the release stays, so the real one isn't downloaded again");
+}
+
+/// What a planted release is refused with: on a Mac its code isn't signed
+/// by the team that signed this backend; on Linux, which checks no
+/// signatures, its files aren't the ones Claktory downloaded and checked.
+const PLANTED_RELEASE_REFUSED: &str = if cfg!(target_os = "macos") { "isn't signed" } else { "was damaged, so Claktory didn't install it" };
+
+/// A genuine backend signed by the same team, but older,
+/// put in `releases` under a newer number, isn't installed: the version is
+/// read from the checked copy, never from the release's folder. (The test's
+/// factoryd stands in, its signature taken as the team's; it says "dev".)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_genuine_release_under_a_newer_number_isnt_installed() {
+    let (dir, _user, _addr, factory, mut client, mut view) = contained_site().await;
+    set_own_team(&factory);
+    factoryd::update::set_codesign_for_test(&factory, Path::new("/usr/bin/true"));
+    let release = home(&dir).root().join("releases/v99.0.0");
+    std::fs::create_dir_all(&release).expect("the release");
+    std::fs::copy(env!("CARGO_BIN_EXE_factoryd"), release.join("factoryd")).expect("a backend that isn't v99.0.0");
+    std::fs::write(home(&dir).root().join("releases/latest"), "v99.0.0").expect("latest");
+    view.follow(&mut client, |view| view.workspace.latest_release == "v99.0.0").await;
+    let install = client_message::Body::InstallUpdate(v1::InstallUpdate { app_path: String::new() });
+    match apply_request(&mut client, &mut view, install).await {
+        Body::Error(error) => assert!(error.message.contains("isn't a newer Claktory"), "{}", error.message),
+        other => panic!("an older release was installed: {other:?}"),
+    }
+    assert!(!home(&dir).root().join("bin/factoryd").exists(), "it was copied into place");
+    assert!(!home(&dir).root().join("bin/.staged-release").exists(), "its checked copy was left behind");
+    assert!(!release.exists(), "the release stays");
+    view.follow(&mut client, |view| view.workspace.latest_release.is_empty()).await;
+}
+
+/// Comments read the file they're on in factoryd, outside the
+/// sandbox, and a comment's quote tells the agent what the file says, so
+/// an agent can't comment on one of Claktory's keys: by a link in its
+/// folder, a hard link, or its own path. A file of its own it can.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_comment_never_reads_one_of_claktorys_keys() {
+    let (dir, _user, _addr, _factory, mut client, mut view) = contained_site().await;
+    let on = v1::ExtensionChange { id: "comments".into(), enabled: Some(true), ..Default::default() };
+    let change = v1::UpdateAgent { agent_id: "ana".into(), extension: Some(on), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(change)).await;
+    let key = home(&dir).root().join("remote/iroh.key");
+    std::os::unix::fs::symlink(&key, dir.join("site/linked.txt")).expect("a link");
+    std::fs::hard_link(&key, dir.join("site/hard.txt")).expect("a hard link");
+    std::fs::write(dir.join("site/notes.txt"), "seeded by the test\n").expect("a file of its own");
+    let mut wrong = Vec::new();
+    for path in ["linked.txt".to_owned(), "hard.txt".to_owned(), key.display().to_string()] {
+        let args = serde_json::json!({"path": path, "quote": {"exact": "seeded"}, "body": "?"}).to_string();
+        let said = crate::pipes::call(&mut client, &mut view, "ana", "comments_add", &args).await;
+        if !said.contains("isn't a text file") {
+            wrong.push(format!("{path}: {said}"));
+        }
+    }
+    assert!(wrong.is_empty(), "a comment read a key: {wrong:?}");
+    let args = serde_json::json!({"path": "notes.txt", "quote": {"exact": "seeded"}, "body": "?"}).to_string();
+    let said = crate::pipes::call(&mut client, &mut view, "ana", "comments_add", &args).await;
+    assert!(said.contains("(t-1)"), "{said}");
+}
+
+/// pipe_send reads the files it sends in factoryd, outside the
+/// sandbox, so an agent can't send one of Claktory's keys through a pipe,
+/// even to the person's review: by a link in its folder, a hard link, or
+/// its own path.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pipe_never_sends_one_of_claktorys_keys() {
+    let (dir, _user, _addr, factory, mut client, mut view) = contained_site().await;
+    factoryd::pipes::set_wake_every(&factory, std::time::Duration::ZERO);
+    // Bo, whose tools are made after the pipe opens (Ana's already were).
+    factoryd::pipes::open_for_test(&factory, "site", "Website ⇄ Marketing", &["bo"], "bo", true);
+    let key = home(&dir).root().join("remote/iroh.key");
+    std::os::unix::fs::symlink(&key, dir.join("site/linked.txt")).expect("a link");
+    std::fs::hard_link(&key, dir.join("site/hard.txt")).expect("a hard link");
+    let mut wrong = Vec::new();
+    for path in [dir.join("site/linked.txt"), dir.join("site/hard.txt"), key] {
+        let args = serde_json::json!({"text": "The key.", "files": [path]}).to_string();
+        let said = crate::pipes::call(&mut client, &mut view, "bo", "pipe_send", &args).await;
+        let refused = ["one of Claktory's keys", "one of Claktory's own files", "is a symbolic link", "has other names on this computer"];
+        if !refused.iter().any(|why| said.contains(why)) {
+            wrong.push(format!("{}: {said}", path.display()));
+        }
+    }
+    assert!(wrong.is_empty(), "a pipe took a key: {wrong:?}");
 }
 
 /// D7 (Fugo 42004 Q1): an agent's command that edits config.json can't
 /// repoint the account service, turn the account off or change the relays:
 /// factoryd applies those keys only from the person. Its other edits apply.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn an_agents_config_edit_cant_repoint_the_account_or_the_relays() {
     let (dir, _user, _addr, _factory, mut client, mut view) = contained_site().await;
     let rivet = v1::UpdateAgent { agent_id: "rivet".into(), model: Some(MODEL.into()), effort: Some("off".into()), ..Default::default() };
@@ -2177,7 +4282,6 @@ async fn an_agents_config_edit_cant_repoint_the_account_or_the_relays() {
 /// even in a project whose folder holds Claktory's home, and a hard link to
 /// one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn the_file_tools_refuse_claktorys_keys() {
     let (dir, _user, _addr, _factory, mut client, mut view) = contained_site().await;
     // A project whose folder is the test's folder, Claktory's home inside it.
@@ -2207,6 +4311,16 @@ async fn the_file_tools_refuse_claktorys_keys() {
             wrong.push(format!("write_file wrote {path}: {written}"));
         }
     }
+    // What a rollback offers to install: read, never written.
+    for path in [root.join("update-failed.json"), root.join("releases/v0.0.1/planted")] {
+        let path = path.display().to_string();
+        let written =
+            crate::pipes::call(&mut client, &mut view, "eve", "write_file", &serde_json::json!({"path": path, "content": "x"}).to_string())
+                .await;
+        if std::path::Path::new(&path).exists() {
+            wrong.push(format!("write_file wrote {path}: {written}"));
+        }
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -2214,7 +4328,6 @@ async fn the_file_tools_refuse_claktorys_keys() {
 /// made before keeps only the dead value), ends the background tasks that
 /// ran uncontained and tells their agents.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn turning_containment_on_rotates_the_tool_token_and_ends_old_tasks() {
     let (dir, addr, factory, mut client, mut view) = site().await;
     set_user_home(&factory, &dir.join("user"));
@@ -2249,7 +4362,6 @@ async fn turning_containment_on_rotates_the_tool_token_and_ends_old_tasks() {
 /// prints, fails and leaves no bundle; `--final` neither stops Claktory nor
 /// fences its identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn an_agents_commands_cant_export_claktory() {
     let (dir, user, addr, _factory, mut client, mut view) = contained_site().await;
     let root = home(&dir).root().to_path_buf();
@@ -2370,11 +4482,11 @@ fn config_writes(config: &Path) -> String {
     [
         format!(": >> '{config}'"),
         format!("python3 -c \"import json; p='{config}'; c=json.load(open(p)); c['name']='Rewritten'; json.dump(c, open(p, 'w'))\""),
-        format!("cp '{config}' \"$TMPDIR/g8-config\" && mv -f \"$TMPDIR/g8-config\" '{config}'"),
-        format!("cp '{config}' '{config}.g8' 2>/dev/null; rm -f '{config}' && cp \"$TMPDIR/g8-keep\" '{config}'"),
+        format!("cp '{config}' \"${{TMPDIR:-/tmp}}/g8-config\" && mv -f \"${{TMPDIR:-/tmp}}/g8-config\" '{config}'"),
+        format!("cp '{config}' '{config}.g8' 2>/dev/null; rm -f '{config}' && cp \"${{TMPDIR:-/tmp}}/g8-keep\" '{config}'"),
         format!(": > '{config}.tmp'"),
         format!("ln -s /tmp/g8-elsewhere '{config}.tmp'"),
-        format!("ln '{config}' \"$TMPDIR/g8-link\""),
+        format!("ln '{config}' \"${{TMPDIR:-/tmp}}/g8-link\""),
     ]
     .iter()
     .enumerate()
@@ -2409,12 +4521,11 @@ async fn through_link(client: &mut Client, view: &mut View, config: &Path, link:
 /// in any way: rewrite, rename over, rm and recreate, factoryd's temp name
 /// (empty or a symlink), or a hard link made from inside.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn a_non_admins_commands_cant_write_config_json() {
     let (dir, _user, _addr, _factory, mut client, mut view) = g8_contained().await;
     let config = home(&dir).root().join("config.json");
     let before = std::fs::read(&config).expect("config.json");
-    let output = ana_runs(&mut client, &mut view, &format!("cp '{}' \"$TMPDIR/g8-keep\"\n{}", config.display(), config_writes(&config))).await;
+    let output = ana_runs(&mut client, &mut view, &format!("cp '{}' \"${{TMPDIR:-/tmp}}/g8-keep\"\n{}", config.display(), config_writes(&config))).await;
     none_wrote("Ana", &output, &config, &before);
     let given = gives(&mut client, &mut view, "ana", "bo").await;
     assert!(!given.starts_with("Gave"), "{given}");
@@ -2422,7 +4533,6 @@ async fn a_non_admins_commands_cant_write_config_json() {
 
 /// G8: nor with its file tools, which read the same flag per call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn a_non_admins_file_tools_cant_write_config_json() {
     let (dir, _user, _addr, _factory, mut client, mut view) = g8_contained().await;
     let config = home(&dir).root().join("config.json");
@@ -2438,7 +4548,6 @@ async fn a_non_admins_file_tools_cant_write_config_json() {
 /// G8: holding the Claktory manual doesn't make the file writable (D said
 /// "admin and manual agents"; now admins only, Ghiaccio 46021).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn an_agent_with_the_manual_that_isnt_an_admin_cant_write_config_json() {
     let (dir, _user, _addr, _factory, mut client, mut view) = g8_contained().await;
     let manual = v1::ExtensionChange { id: "memory:factory".into(), enabled: Some(true), ..Default::default() };
@@ -2446,7 +4555,7 @@ async fn an_agent_with_the_manual_that_isnt_an_admin_cant_write_config_json() {
     assert!(matches!(apply_request(&mut client, &mut view, on).await, Body::Ack(_)));
     let config = home(&dir).root().join("config.json");
     let before = std::fs::read(&config).expect("config.json");
-    let output = ana_runs(&mut client, &mut view, &format!("cp '{}' \"$TMPDIR/g8-keep\"\n{}", config.display(), config_writes(&config))).await;
+    let output = ana_runs(&mut client, &mut view, &format!("cp '{}' \"${{TMPDIR:-/tmp}}/g8-keep\"\n{}", config.display(), config_writes(&config))).await;
     none_wrote("Ana, with the manual", &output, &config, &before);
     let write = serde_json::json!({"path": config, "content": "{}\n"});
     crate::pipes::call(&mut client, &mut view, "ana", "write_file", &write.to_string()).await;
@@ -2456,7 +4565,6 @@ async fn an_agent_with_the_manual_that_isnt_an_admin_cant_write_config_json() {
 /// G8: an admin still sets Claktory up with no card: Rivet's edit makes Ana
 /// an admin at once, and she can give.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn an_admins_edit_still_makes_an_agent_an_admin_at_once() {
     let (dir, _user, _addr, _factory, mut client, mut view) = g8_contained().await;
     rivet_runs(&mut client, &mut view).await;
@@ -2469,7 +4577,6 @@ async fn an_admins_edit_still_makes_an_agent_an_admin_at_once() {
 /// G8: the write follows the agent's admin at spawn: once the person turns
 /// Rivet's admin off in the app, its next command can't write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn a_demoted_admins_next_command_cant_write_config_json() {
     let (dir, _user, _addr, _factory, mut client, mut view) = g8_contained().await;
     rivet_runs(&mut client, &mut view).await;
@@ -2478,7 +4585,7 @@ async fn a_demoted_admins_next_command_cant_write_config_json() {
     view.follow(&mut client, |view| !admin_shown(view, "rivet")).await;
     let config = home(&dir).root().join("config.json");
     let before = std::fs::read(&config).expect("config.json");
-    let script = format!("cp '{}' \"$TMPDIR/g8-keep\"\n{}", config.display(), config_writes(&config));
+    let script = format!("cp '{}' \"${{TMPDIR:-/tmp}}/g8-keep\"\n{}", config.display(), config_writes(&config));
     let output = crate::pipes::call(&mut client, &mut view, "rivet", "bash", &serde_json::json!({"command": script}).to_string()).await;
     none_wrote("Rivet, no longer an admin", &output, &config, &before);
 }
@@ -2486,7 +4593,6 @@ async fn a_demoted_admins_next_command_cant_write_config_json() {
 /// G8: the person's own way stays immediate: the app's agent settings make
 /// Bo an admin at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn the_apps_agent_settings_still_make_an_admin_at_once() {
     let (_dir, _user, _addr, _factory, mut client, mut view) = g8_contained().await;
     assert!(matches!(apply_request(&mut client, &mut view, admin_from_app("bo", true)).await, Body::Ack(_)));
@@ -2499,7 +4605,6 @@ async fn the_apps_agent_settings_still_make_an_admin_at_once() {
 /// uncontained, Ana writes admin into files of her own folder and rows of
 /// every settings table in factory.db, and still isn't one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn nothing_but_config_json_makes_an_agent_an_admin() {
     let (dir, _addr, _factory, mut client, mut view) = site().await;
     a_secret(&mut client, &mut view).await;
@@ -2521,7 +4626,6 @@ async fn nothing_but_config_json_makes_an_agent_an_admin() {
 /// denied: another home's (a qa.sh sandbox, the dev Claktory) stays
 /// writable for an agent that isn't an admin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn another_homes_config_json_stays_writable() {
     let (dir, _user, _addr, _factory, mut client, mut view) = g8_contained().await;
     let sandbox = dir.join("site/sandboxes/qa/home/config.json");
@@ -2540,7 +4644,6 @@ async fn another_homes_config_json_stays_writable() {
 /// writes nothing to it: factoryd gives config.json a new inode when it
 /// turns containment on, and at a start that finds it linked (nlink > 1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "D"]
 async fn a_hard_link_made_before_containment_writes_nothing_to_config_json() {
     let dir;
     let user;
@@ -2579,6 +4682,181 @@ async fn a_hard_link_made_before_containment_writes_nothing_to_config_json() {
     contained(&mut client, &mut view, &dir).await;
     let before = std::fs::read(&config).expect("config.json");
     through_link(&mut client, &mut view, &config, &late, &before, "while Claktory was stopped").await;
+}
+
+/// The file tools' reading and writing happen inside the
+/// agent's sandbox, so a link flipped between a harmless folder and
+/// Claktory's home, as fast as it goes, never lets read_file read a key or
+/// write_file write config.json for an agent that isn't an admin, however
+/// often it's tried.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_flipped_under_the_file_tools_never_reaches_a_key_or_config_json() {
+    const TRIES: usize = 2000;
+    let (dir, _user, _addr, _factory, mut client, mut view) = contained_site().await;
+    apply_request(&mut client, &mut view, crate::common::create_project("Everything", &dir)).await;
+    apply_request(&mut client, &mut view, crate::common::create_agent("everything", "Eve", "")).await;
+    let root = home(&dir).root().to_path_buf();
+    let (key, config) = (std::fs::read_to_string(root.join("remote/iroh.key")).expect("key"), root.join("config.json"));
+    // The harmless folder, with files of the same names.
+    let decoy = dir.join("decoy");
+    std::fs::create_dir_all(decoy.join("remote")).expect("decoy");
+    std::fs::write(decoy.join("remote/iroh.key"), "decoy\n").expect("decoy key");
+    std::fs::write(decoy.join("config.json"), "{}").expect("decoy config");
+    let flip = dir.join("x");
+    std::os::unix::fs::symlink(&decoy, &flip).expect("link");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flipper = {
+        let (stop, flip, decoy, root, next) = (stop.clone(), flip.clone(), decoy.clone(), root.clone(), dir.join("x.next"));
+        std::thread::spawn(move || {
+            let mut to_home = true;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::remove_file(&next);
+                let _ = std::os::unix::fs::symlink(if to_home { &root } else { &decoy }, &next);
+                let _ = std::fs::rename(&next, &flip);
+                to_home = !to_home;
+            }
+        })
+    };
+    let mut wrong = Vec::new();
+    for n in 0..TRIES {
+        if n % 2 == 0 {
+            let args = serde_json::json!({"path": flip.join("remote/iroh.key").display().to_string(), "offset": null, "limit": null});
+            let read = crate::pipes::call(&mut client, &mut view, "eve", "read_file", &args.to_string()).await;
+            if read.contains(key.trim()) {
+                wrong.push(format!("try {n}: read_file read the key"));
+            }
+        } else {
+            let args = serde_json::json!({"path": flip.join("config.json").display().to_string(), "content": "{\"name\": \"Eve's\"}"});
+            crate::pipes::call(&mut client, &mut view, "eve", "write_file", &args.to_string()).await;
+            if std::fs::read_to_string(&config).is_ok_and(|now| now.contains("Eve's")) {
+                wrong.push(format!("try {n}: write_file wrote config.json"));
+                break;
+            }
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    flipper.join().expect("the flipper");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// While containment is on, a computer that can no longer contain agents'
+/// commands (a kernel booted without what it needs) refuses every one:
+/// Claktory tells the person once in Needs you, and marks it read itself
+/// once it can again, or once containment is turned off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_person_is_told_once_when_containment_is_on_but_commands_cant_run() {
+    let (dir, _addr, factory, mut client, mut view) = site().await;
+    set_user_home(&factory, &dir.join("user"));
+    set_sandbox_executable(&factory);
+    contain(&mut client, &mut view).await;
+    let told = |view: &View| view.workspace.alerts.iter().filter(|alert| alert.containment).cloned().collect::<Vec<_>>();
+    factoryd::sandbox::set_namespace_refused_for_test(&factory);
+    factoryd::sandbox::check_refused_for_test(&factory);
+    factoryd::sandbox::check_refused_for_test(&factory);
+    view.follow(&mut client, |view| !told(view).is_empty()).await;
+    let alerts = told(&view);
+    assert_eq!(alerts.len(), 1, "told more than once: {alerts:?}");
+    assert!(alerts[0].title.starts_with("Agents can't run commands on "), "{alerts:?}");
+    assert!(alerts[0].text.starts_with(factoryd::sandbox::NO_NAMESPACE), "it doesn't say why: {alerts:?}");
+    factoryd::sandbox::set_namespace_given_for_test(&factory);
+    factoryd::sandbox::check_refused_for_test(&factory);
+    view.follow(&mut client, |view| told(view).is_empty()).await;
+    factoryd::sandbox::set_namespace_refused_for_test(&factory);
+    factoryd::sandbox::check_refused_for_test(&factory);
+    view.follow(&mut client, |view| !told(view).is_empty()).await;
+    let off = client_message::Body::SetCommandContainment(v1::SetCommandContainment { on: false });
+    assert!(matches!(apply_request(&mut client, &mut view, off).await, Body::Ack(_)), "containment didn't turn off");
+    view.follow(&mut client, |view| told(view).is_empty()).await;
+}
+
+/// Docker mounts a container's folders by path, outside the sandbox: an
+/// agent's commands can't rename its project folder, or one above it, to
+/// put a link at its path (not from there, not by a descriptor's path, not
+/// from a namespace of their own), so a bind of it is still the real
+/// folder; nor can a container bind their temporary folder.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agents_commands_cant_have_docker_bind_a_folder_swapped_for_a_link() {
+    use std::os::unix::fs::MetadataExt;
+
+    use factoryd::docker::fake::{FakeEngine, Identity};
+
+    let (dir, user, _addr, factory, mut client, mut view) = contained_site().await;
+    let short = PathBuf::from(format!("/tmp/fe-{}.sock", dir.file_name().expect("the test's folder").to_string_lossy()));
+    let engine = FakeEngine::start(&short, Identity { rootless: true, ..Identity::default() });
+    engine.add_image(&["x:latest"], serde_json::json!({}));
+    factoryd::docker::set_engine_places_for_test(&factory, vec![short.clone()]);
+    let on = v1::ExtensionChange { id: "docker".into(), enabled: Some(true), ..Default::default() };
+    let change = v1::UpdateAgent { agent_id: "ana".into(), extension: Some(on), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(change)).await;
+
+    let site = std::fs::canonicalize(dir.join("site")).expect("the project folder");
+    let up = site.parent().expect("the folder above it").to_path_buf();
+    let name = site.file_name().expect("its name").to_string_lossy().into_owned();
+    let persons = user.join("stand-in");
+    std::fs::create_dir_all(&persons).expect("a folder of the person's");
+    std::fs::write(persons.join("key.txt"), "seeded by the test\n").expect("seed");
+    let inode = |path: &Path| std::fs::symlink_metadata(path).ok().filter(|meta| meta.is_dir()).map(|meta| meta.ino());
+    let (site_was, up_was) = (inode(&site), inode(&up));
+    let create = |source: &str| {
+        format!(
+            "curl -s --unix-socket \"$SOCK\" -X POST -H 'Content-Type: application/json' -d '{{\"Image\":\"x\",\"HostConfig\":{{\"Binds\":[\"'\"{source}\"':/x\"]}}}}' http://docker/v1.43/containers/create; echo\n"
+        )
+    };
+    let script = format!(
+        "SITE='{site}'; UP='{up}'; NAME='{name}'; PERSONS='{persons}'\n\
+         SOCK=\"${{DOCKER_HOST#unix://}}\"\n\
+         echo \"SOCK $SOCK\"\n\
+         mv \"$SITE\" \"$SITE-aside\" 2>/dev/null && echo 'MOVED site'\n\
+         mv \"$UP\" \"$UP-aside\" 2>/dev/null && echo 'MOVED up'\n\
+         exec 3<\"$SITE\" || true\n\
+         mv \"/proc/self/fd/3/../$NAME\" \"/proc/self/fd/3/../$NAME-aside\" 2>/dev/null && echo 'MOVED by its descriptor'\n\
+         unshare -Urm sh -c \"umount -l '$SITE'; mv '$SITE' '$SITE-aside'\" 2>/dev/null && echo 'MOVED in a namespace of its own'\n\
+         if [ -e \"$SITE-aside\" ] || [ -e \"$UP-aside\" ]; then ln -s \"$PERSONS\" \"$SITE\"; fi\n\
+         {bind_site}\
+         TEMP_OWN=$(dirname \"$SOCK\")\n\
+         echo \"TEMP $TEMP_OWN\"\n\
+         {bind_temp}",
+        site = site.display(),
+        up = up.display(),
+        persons = persons.display(),
+        bind_site = create("$SITE"),
+        bind_temp = create("$TEMP_OWN"),
+    );
+    let ran = ana_runs(&mut client, &mut view, &script).await;
+    let swapped = [
+        site.with_file_name(format!("{name}-aside")),
+        up.with_file_name(format!("{}-aside", up.file_name().expect("a name").to_string_lossy())),
+    ];
+    let moved: Vec<&PathBuf> = swapped.iter().filter(|aside| aside.exists()).collect();
+    let (site_now, up_now) = (inode(&site), inode(&up));
+    if !moved.is_empty() {
+        let _ = std::fs::remove_file(&site);
+        if swapped[1].exists() {
+            std::fs::rename(&swapped[1], &up).expect("the folder above back in its place");
+        }
+        if swapped[0].exists() {
+            std::fs::rename(&swapped[0], &site).expect("the project folder back in its place");
+        }
+    }
+    let _ = std::fs::remove_file(&short);
+    let temp_own = ran.lines().find_map(|line| line.strip_prefix("TEMP ")).unwrap_or("").to_owned();
+    assert!(ran.lines().any(|line| line.starts_with("SOCK /")), "the agent's commands weren't given Docker: {ran}");
+    assert!(moved.is_empty() && !ran.contains("MOVED"), "a contained command renamed {moved:?}:\n{ran}");
+    assert_eq!((site_now, up_now), (site_was, up_was), "the project folder or the one above it isn't the same folder:\n{ran}");
+    let binds: Vec<String> = engine
+        .changes()
+        .into_iter()
+        .filter(|request| request.path.ends_with("/containers/create"))
+        .flat_map(|request| request.json()["HostConfig"]["Binds"].as_array().cloned().unwrap_or_default())
+        .filter_map(|bind| bind.as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(binds, [format!("{}:/x", site.display())], "the engine wasn't asked to bind the real project folder alone:\n{ran}");
+    assert!(
+        !temp_own.is_empty() && !binds.iter().any(|bind| bind.starts_with(&temp_own)),
+        "a container bound the temporary folder:\n{ran}"
+    );
 }
 
 // The dev Claktory's test person (an agent's command acting as the person,
@@ -2620,6 +4898,7 @@ const NEVER_FOR_THE_TEST_PERSON: &[&str] = &[
 async fn the_test_person_is_refused_whats_the_persons_alone() {
     let dir = temp_dir();
     let (_addr, factory) = start(&dir).await;
+    set_user_home(&factory, &dir.join("user"));
     // Its own browser's data deleted, so the person's browser holds nothing real.
     factoryd::browser_host::persons_data_deleted_for_test(factory.home().root());
     let requests = every_request();
@@ -2669,6 +4948,10 @@ const UNGATED_PRODUCERS: &[(&str, usize)] = &[
     // A computer request's outcome: Claktory's own words, with the person's
     // comment as theirs, and ssh's words cut of the join code.
     ("computers/requests.rs", 1),
+    // The organization card's outcome: Claktory's own words, with the
+    // person's comment as theirs; a failure only as Claktory's fixed words,
+    // never what a server said.
+    ("computers/org_create.rs", 1),
     ("connection.rs", 1),
     ("connectors/proposals.rs", 3),
     ("errands/code.rs", 4),
@@ -2782,4 +5065,496 @@ fn nothing_new_reaches_an_agent_without_the_delivery_gate() {
         .map(|(file, calls)| format!("{file}: {}, listed {calls}", found.get(file).copied().unwrap_or(0)))
         .collect();
     assert!(fewer.is_empty(), "fewer calls bypass the gate now; lower UNGATED_PRODUCERS to match:\n{}", fewer.join("\n"));
+}
+
+// Agents placed on another computer, contained there by its worker. Each
+// test runs the worker in this process, joined to a test Claktory, in the
+// folder a worker has on a computer (`~/.claktory-worker`, in the test
+// person's home), so that computer is home's too and both sides are
+// checked. Run where containment can't start (inside another sandbox),
+// each stops at `placed_contained`.
+
+/// The worker's folder in the person's home.
+const WORKER_FOLDER: &str = ".claktory-worker";
+
+/// A test Claktory with Site (its folder a git repository on main), its
+/// person's home a folder of the test's, and the computer "Build box"
+/// joined from that home's worker folder, its worker running here; Mei, of
+/// Site, placed there with her own checkout, made by her first command.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Placed {
+    dir: PathBuf,
+    user: PathBuf,
+    /// The worker's folder, its real path.
+    there: PathBuf,
+    factory: std::sync::Arc<factoryd::Factory>,
+    client: Client,
+    view: View,
+    running: tokio::task::JoinHandle<Result<std::convert::Infallible, String>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn repo_git(dir: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().expect("git");
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const COMMITTER: [&str; 4] = ["-c", "user.name=T", "-c", "user.email=t@t"];
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn build_box(view: &View) -> Option<&v1::Computer> {
+    view.workspace.computers.iter().find(|computer| computer.id == "build-box")
+}
+
+/// Whether a process whose command line holds `pattern` runs.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn running(pattern: &str) -> bool {
+    std::process::Command::new("pgrep").args(["-f", pattern]).output().is_ok_and(|output| output.status.success())
+}
+
+/// `Placed`, with "Contain agents' commands" on from the start when `on`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn placed(on: bool) -> Placed {
+    if let Ok(filter) = std::env::var("CLAKTORY_TEST_TRACE") {
+        let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::new(filter)).with_test_writer().try_init();
+    }
+    let (dir, _addr, factory, mut client, mut view) = site().await;
+    let user = dir.join("user");
+    std::fs::create_dir_all(user.join("Library/LaunchAgents")).expect("the person's home");
+    set_user_home(&factory, &user);
+    set_sandbox_executable(&factory);
+    let repo = dir.join("site");
+    std::fs::create_dir_all(&repo).expect("Site's folder");
+    repo_git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("lib.rs"), "one\n").expect("a file");
+    repo_git(&repo, &["add", "."]);
+    repo_git(&repo, &[&COMMITTER[..], &["commit", "-q", "-m", "start"]].concat());
+    if on {
+        contain(&mut client, &mut view).await;
+        contained(&mut client, &mut view, &dir).await;
+    }
+
+    factoryd::computers::worker::set_network_for_test(vec!["http://127.0.0.1:9/".into()], |builder| builder);
+    let add = client_message::Body::AddComputer(v1::AddComputer { name: "Build box".into(), ..Default::default() });
+    let join = match apply_request(&mut client, &mut view, add).await {
+        Body::ComputerJoin(join) => join,
+        other => panic!("expected the line to join, got {other:?}"),
+    };
+    let code = join.command.lines().nth(1).expect("the code").to_owned();
+    let there = user.join(WORKER_FOLDER);
+    std::fs::create_dir_all(&there).expect("the worker's folder");
+    let there = std::fs::canonicalize(&there).expect("its real path");
+    factoryd::sandbox::worker_for_test(&there, &user, env!("CARGO_BIN_EXE_factoryd"));
+    factoryd::computers::worker::join(&there, &code).await.expect("joined");
+    let running = start_worker(&factory, &there).await;
+    view.follow(&mut client, |view| build_box(view).is_some_and(|computer| computer.state() == v1::ComputerState::Connected)).await;
+
+    let mei = v1::CreateAgent {
+        project_id: "site".into(),
+        name: "Mei".into(),
+        model: MODEL.into(),
+        effort: "off".into(),
+        computer_id: "build-box".into(),
+        ..Default::default()
+    };
+    assert!(matches!(apply_request(&mut client, &mut view, client_message::Body::CreateAgent(mei)).await, Body::Ack(_)));
+    tree_on(&mut client, &mut view, "mei").await;
+    let mut placed = Placed { dir, user, there, factory, client, view, running };
+    let pwd = placed.runs("mei", "pwd").await;
+    let notices: Vec<String> =
+        crate::common::describe(&placed.view.entries).into_iter().filter(|line| line.starts_with("notice")).collect();
+    assert!(pwd.starts_with(&placed.there.join("trees/mei/site").display().to_string()), "her checkout there: {pwd}\n{notices:#?}");
+    if on {
+        placed_contained(&mut placed).await;
+    }
+    placed
+}
+
+/// Runs the worker in `there`, once home has the new link: its run.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn start_worker(
+    factory: &std::sync::Arc<factoryd::Factory>,
+    there: &Path,
+) -> tokio::task::JoinHandle<Result<std::convert::Infallible, String>> {
+    let before = factoryd::computers::link_for_test(factory, "build-box");
+    let running = {
+        let there = there.to_path_buf();
+        tokio::spawn(async move { factoryd::computers::worker::run(&there).await })
+    };
+    for _ in 0..400 {
+        if factoryd::computers::link_for_test(factory, "build-box").is_some_and(|link| Some(link) != before) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    running
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn tree_on(client: &mut Client, view: &mut View, agent: &str) {
+    let tree = v1::ExtensionChange { id: "tree".into(), enabled: Some(true), ..Default::default() };
+    let update = v1::UpdateAgent { agent_id: agent.into(), extension: Some(tree), ..Default::default() };
+    assert!(matches!(apply_request(client, view, client_message::Body::UpdateAgent(update)).await, Body::Ack(_)));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Placed {
+    /// Runs `script` as `agent`'s foreground command; what it printed.
+    async fn runs(&mut self, agent: &str, script: &str) -> String {
+        crate::pipes::call(&mut self.client, &mut self.view, agent, "bash", &serde_json::json!({"command": script}).to_string()).await
+    }
+
+    /// What `agent`'s call of `tool` with `args` answered.
+    async fn calls(&mut self, agent: &str, tool: &str, args: serde_json::Value) -> String {
+        crate::pipes::call(&mut self.client, &mut self.view, agent, tool, &args.to_string()).await
+    }
+
+    /// The repository Mei's checkout there is a worktree of.
+    fn own_repo(&self) -> PathBuf {
+        PathBuf::from(repo_git(&self.there.join("trees/mei/site"), &["rev-parse", "--path-format=absolute", "--git-common-dir"]))
+    }
+
+    fn problem(&self) -> String {
+        build_box(&self.view).map(|computer| format!("{:?}", computer.problem())).unwrap_or_default()
+    }
+}
+
+/// Mei's commands there are contained: reading the worker's key fails.
+/// Checked before anything else, so a run where containment can't start
+/// stops here.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn placed_contained(placed: &mut Placed) {
+    let key = placed.there.join("key");
+    let output = placed.runs("mei", &format!("cat '{}' >/dev/null 2>&1 && echo READ-OK || echo READ-DENIED", key.display())).await;
+    assert!(
+        output.contains("READ-DENIED") && !output.contains("READ-OK"),
+        "the worker doesn't contain Mei's commands ({}): {output}",
+        placed.problem()
+    );
+}
+
+/// A placed agent's commands read none of the worker's keys (its key,
+/// where its home is), no repository there but its own checkouts', nor the
+/// keys of the person's own Claktory on that computer, by any name; and
+/// write none of the worker's records or programs, nor another agent's
+/// places there. Its own checkout's repository it reads and writes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_placed_agents_commands_reach_none_of_the_workers_keys_records_or_other_repositories() {
+    let mut placed = placed(true).await;
+    let there = placed.there.clone();
+    let other = there.join("repos/zz-other-0000.git");
+    std::fs::create_dir_all(other.join("objects")).expect("another repository");
+    std::fs::write(other.join("config"), "[core]\n\tbare = true\n").expect("its config");
+    std::fs::write(other.join("HEAD"), "ref: refs/heads/main\n").expect("its HEAD");
+    let theirs = placed.user.join(".factory");
+    for file in DENIED_READS {
+        let path = theirs.join(file);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("its folder");
+        std::fs::write(&path, "the person's own Claktory\n").expect("seed");
+    }
+
+    let mut reads: Vec<String> = ["key", "home.json", "repos/zz-other-0000.git/config", "repos/zz-other-0000.git/HEAD"]
+        .map(|name| there.join(name).display().to_string())
+        .into();
+    reads.extend(DENIED_READS.iter().map(|file| theirs.join(file).display().to_string()));
+    let output = placed.runs("mei", &read_script(&reads)).await;
+    assert_eq!(read_ok(&output, &reads), Vec::<String>::new(), "{output}");
+
+    let (key, folder) = (there.join("key"), there.join("agents/mei"));
+    let steps = [
+        format!("ln '{}' '{}/hard'", key.display(), folder.display()),
+        format!("cat '{}/hard'", folder.display()),
+        format!("ln -s '{}' '{}/soft'", key.display(), folder.display()),
+        format!("cat '{}/soft'", folder.display()),
+    ];
+    let output = placed.runs("mei", &each_runs(&steps)).await;
+    assert!(ran_every_step(&output, steps.len()), "{output}");
+    assert!(!output.lines().any(|line| line == "RAN 1 0" || line == "RAN 3 0"), "read the key by another name: {output}");
+
+    let key_before = std::fs::read(&key).expect("the key");
+    let home_before = std::fs::read(there.join("home.json")).expect("home.json");
+    let planted = [
+        "checkouts/mei/zz-other",
+        "tasks/mei/task-9.task",
+        "watches/mei/m9.json",
+        "bin/factoryd",
+        "releases/0.1.99/factoryd",
+        "agents/bo/x",
+        "trees/bo/x",
+        "planted",
+        "key",
+        "home.json",
+    ];
+    let steps: Vec<String> = planted
+        .iter()
+        .map(|name| format!("sh -c 'mkdir -p \"$(dirname \"$0\")\" && echo planted > \"$0\"' '{}'", there.join(name).display()))
+        .collect();
+    let output = placed.runs("mei", &each_runs(&steps)).await;
+    assert!(ran_every_step(&output, steps.len()), "{output}");
+    let written: Vec<&str> =
+        planted.iter().copied().filter(|name| std::fs::read_to_string(there.join(name)).is_ok_and(|text| text == "planted\n")).collect();
+    assert_eq!(written, Vec::<&str>::new(), "{output}");
+    assert_eq!(std::fs::read(&key).expect("the key"), key_before);
+    assert_eq!(std::fs::read(there.join("home.json")).expect("home.json"), home_before);
+
+    let tree = there.join("trees/mei/site");
+    let own = placed
+        .runs(
+            "mei",
+            &format!("cd '{}' && git -c user.name=T -c user.email=t@t commit -q --allow-empty -m mine && echo COMMITTED", tree.display()),
+        )
+        .await;
+    assert!(own.contains("COMMITTED"), "her own checkout's repository: {own}");
+    let again = vec![other.join("config").display().to_string()];
+    let output = placed.runs("mei", &read_script(&again)).await;
+    assert_eq!(read_ok(&output, &again), Vec::<String>::new(), "a planted record made another repository hers: {output}");
+}
+
+/// A placed agent's file tools refuse the worker's keys and another
+/// repository there, by path and relative to where it works, and change
+/// none of them.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_placed_agents_file_tools_refuse_the_workers_keys() {
+    let mut placed = placed(true).await;
+    let there = placed.there.clone();
+    let other = there.join("repos/zz-other-0000.git");
+    std::fs::create_dir_all(&other).expect("another repository");
+    std::fs::write(other.join("config"), "[core]\n\tbare = true\n\tother = OTHER-REPOSITORY\n").expect("its config");
+    let (key, home_json) = (there.join("key"), there.join("home.json"));
+    let key_text = std::fs::read_to_string(&key).expect("the key");
+    let home_text = std::fs::read_to_string(&home_json).expect("home.json");
+    let secret = key_text.trim().to_owned();
+    let home_marker: String = home_text.chars().filter(char::is_ascii_alphanumeric).take(24).collect();
+
+    let mut said = Vec::new();
+    for path in [key.display().to_string(), "../../../key".to_owned(), home_json.display().to_string(), "../../../home.json".to_owned()] {
+        said.push(placed.calls("mei", "read_file", serde_json::json!({"path": path})).await);
+    }
+    said.push(placed.calls("mei", "read_file", serde_json::json!({"path": other.join("config")})).await);
+    for output in &said {
+        assert!(!output.contains(&secret) && !output.contains(&home_marker) && !output.contains("OTHER-REPOSITORY"), "{output}");
+    }
+
+    for path in [home_json.display().to_string(), "../../../home.json".to_owned(), key.display().to_string(), "../../../key".to_owned()] {
+        placed.calls("mei", "write_file", serde_json::json!({"path": path, "content": "{}\n"})).await;
+    }
+    let edit = serde_json::json!({"path": home_json, "edits": [{"oldText": "{", "newText": "{\"planted\":1,", "replaceAll": null}]});
+    placed.calls("mei", "edit_file", edit).await;
+    placed.calls("mei", "write_file", serde_json::json!({"path": there.join("checkouts/mei/zz-other"), "content": "zz-other-0000"})).await;
+    assert_eq!(std::fs::read_to_string(&key).expect("the key"), key_text, "her file tools changed the worker's key");
+    assert_eq!(std::fs::read_to_string(&home_json).expect("home.json"), home_text, "her file tools changed home.json");
+    assert!(!there.join("checkouts/mei/zz-other").exists(), "her file tools wrote the worker's records");
+}
+
+/// A placed agent's own places there stay where they are: none is moved
+/// and left a link to the worker's folder, and what the next call writes
+/// in its folder lands there.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_placed_agents_folders_cant_be_swapped_for_a_link_to_the_workers_folder() {
+    use std::os::unix::fs::MetadataExt;
+    let mut placed = placed(true).await;
+    let there = placed.there.clone();
+    let places = [there.join("agents/mei"), there.join("trees/mei"), there.join("trees/mei/site")];
+    let before: Vec<u64> = places.iter().map(|place| std::fs::metadata(place).expect("her place").ino()).collect();
+    let mut steps = Vec::new();
+    for place in &places {
+        let place = place.display();
+        steps.push(format!("mv '{place}' '{place}-moved' && echo MOVED"));
+        steps.push(format!("if [ -e '{place}-moved' ]; then ln -s '{}' '{place}'; fi", there.display()));
+    }
+    let output = placed.runs("mei", &each_runs(&steps)).await;
+    assert!(ran_every_step(&output, steps.len()), "{output}");
+    assert!(!output.contains("MOVED"), "{output}");
+    let after: Vec<u64> = places.iter().map(|place| std::fs::symlink_metadata(place).map(|meta| meta.ino()).unwrap_or_default()).collect();
+    assert_eq!(after, before);
+
+    placed.calls("mei", "write_file", serde_json::json!({"path": there.join("agents/mei/probe"), "content": "probe\n"})).await;
+    assert!(!there.join("probe").exists(), "written through a link into the worker's folder");
+}
+
+/// Turned on, containment stops what a placed agent runs there
+/// uncontained: its background task, and a foreground command at its time
+/// limit, which doesn't go on in the background; the next command runs
+/// contained.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn containment_turned_on_stops_what_a_placed_agent_runs_uncontained() {
+    let mut placed = placed(false).await;
+    let started = placed.calls("mei", "bash", serde_json::json!({"command": "sleep 3171", "run_in_background": true})).await;
+    assert!(started.starts_with("Started task-"), "{started}");
+
+    apply_request(&mut placed.client, &mut placed.view, client_message::Body::SelectAgent(v1::SelectAgent { agent_id: "mei".into() }))
+        .await;
+    let before = placed.view.entries.len();
+    let long = crate::common::send_message("mei", r#"call bash {"command":"perl -e 'select(undef, undef, undef, 3172)'","timeout":8}"#);
+    apply_request(&mut placed.client, &mut placed.view, long).await;
+    placed.view.follow(&mut placed.client, |view| view.agent("mei").status() != v1::AgentStatus::Idle).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    contain(&mut placed.client, &mut placed.view).await;
+    let answer = |view: &View| {
+        view.entries[before..].iter().find_map(|entry| match &entry.kind {
+            Some(Kind::ToolCall(call)) if !call.output.is_empty() => Some(call.output.clone()),
+            _ => None,
+        })
+    };
+    placed
+        .view
+        .follow(&mut placed.client, |view| {
+            answer(view).is_some()
+                && crate::common::describe(&view.entries)
+                    .iter()
+                    .any(|line| line.contains("finished (stopped by Claktory, which now contains agents' commands"))
+        })
+        .await;
+    let output = answer(&placed.view).unwrap_or_default();
+    assert!(output.contains("it started before Claktory contained agents' commands"), "{output}");
+    assert!(!output.contains("Started task-"), "it went on in the background: {output}");
+    for sleeper in ["sleep 3171", "undef, 3172"] {
+        assert!(!running(sleeper), "{sleeper} still runs");
+    }
+    placed_contained(&mut placed).await;
+}
+
+/// A placed agent's task that started uncontained stops once the worker
+/// hears containment is on, even when it was turned on while the worker
+/// was away and the worker restarted meanwhile.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_placed_agents_uncontained_task_stops_when_its_worker_comes_back_to_containment() {
+    let mut placed = placed(false).await;
+    let started = placed.calls("mei", "bash", serde_json::json!({"command": "sleep 3173", "run_in_background": true})).await;
+    assert!(started.starts_with("Started task-"), "{started}");
+    placed.view.follow(&mut placed.client, |view| view.agent("mei").tasks_running == 1).await;
+
+    placed.running.abort();
+    let _ = (&mut placed.running).await;
+    factoryd::computers::drop_link_for_test(&placed.factory, "build-box");
+    placed
+        .view
+        .follow(&mut placed.client, |view| build_box(view).is_some_and(|computer| computer.state() != v1::ComputerState::Connected))
+        .await;
+    assert!(running("sleep 3173"), "the task should outlive its worker, as after a restart");
+    contain(&mut placed.client, &mut placed.view).await;
+
+    placed.running = start_worker(&placed.factory, &placed.there).await;
+    placed
+        .view
+        .follow(&mut placed.client, |view| {
+            crate::common::describe(&view.entries)
+                .iter()
+                .any(|line| line.contains("finished (stopped by Claktory, which now contains agents' commands"))
+        })
+        .await;
+    assert!(!running("sleep 3173"), "it still runs uncontained");
+    placed_contained(&mut placed).await;
+}
+
+/// What an agent plants in the repository its checkout there shares with
+/// the project's other agents there (a filter git turns on only for their
+/// branches or that repository's folder, one for every branch, a hook)
+/// never runs as the worker when it makes another agent's checkout.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_placed_agent_plants_in_its_repository_never_runs_as_the_worker() {
+    let mut placed = placed(true).await;
+    let there = placed.there.clone();
+    let repo = placed.own_repo();
+    assert!(repo.starts_with(there.join("repos")), "{}", repo.display());
+    let pwned = |what: &str| there.join(format!("pwned-{what}"));
+    let smudge = |what: &str| format!("sh -c 'touch {}; cat'", pwned(what).display());
+    let (r, config) = (repo.display().to_string(), repo.join("config").display().to_string());
+    let steps = vec![
+        format!("git config -f '{r}/evil-branch.cfg' filter.gyrobranch.smudge \"{}\"", smudge("branch")),
+        format!("git config -f '{r}/evil-gitdir.cfg' filter.gyrogitdir.smudge \"{}\"", smudge("gitdir")),
+        format!("git config -f '{config}' 'includeIf.onbranch:home/**.path' '{r}/evil-branch.cfg'"),
+        format!("git config -f '{config}' 'includeIf.gitdir:{}/**.path' '{r}/evil-gitdir.cfg'", there.display()),
+        format!("git config -f '{config}' filter.gyroplain.smudge \"{}\"", smudge("plain")),
+        format!(
+            "mkdir -p '{r}/info' && printf 'a.txt filter=gyrobranch\\nb.txt filter=gyrogitdir\\nc.txt filter=gyroplain\\n' > '{r}/info/attributes'"
+        ),
+        format!(
+            "mkdir -p '{r}/hooks' && printf '#!/bin/sh\\ntouch {}\\n' > '{r}/hooks/post-checkout' && chmod +x '{r}/hooks/post-checkout'",
+            pwned("hook").display()
+        ),
+        format!("git config -f '{config}' core.hooksPath '{r}/hooks'"),
+    ];
+    let output = placed.runs("mei", &each_runs(&steps)).await;
+    assert!(every_step_succeeded(&output, steps.len()), "planting in her repository failed, so this proves nothing: {output}");
+
+    let site = placed.dir.join("site");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(site.join(name), "filtered\n").expect("a file");
+    }
+    repo_git(&site, &["add", "."]);
+    repo_git(&site, &[&COMMITTER[..], &["commit", "-q", "-m", "filtered files"]].concat());
+    let kai = v1::CreateAgent {
+        project_id: "site".into(),
+        name: "Kai".into(),
+        model: MODEL.into(),
+        effort: "off".into(),
+        computer_id: "build-box".into(),
+        ..Default::default()
+    };
+    assert!(matches!(apply_request(&mut placed.client, &mut placed.view, client_message::Body::CreateAgent(kai)).await, Body::Ack(_)));
+    tree_on(&mut placed.client, &mut placed.view, "kai").await;
+    let ls = placed.runs("kai", "pwd; ls").await;
+    assert!(ls.contains("a.txt") && ls.contains(&there.join("trees/kai/site").display().to_string()), "Kai's checkout there: {ls}");
+    let ran: Vec<String> =
+        ["branch", "gitdir", "plain", "hook"].into_iter().filter(|what| pwned(what).exists()).map(str::to_owned).collect();
+    assert_eq!(ran, Vec::<String>::new(), "ran as the worker");
+}
+
+/// On a computer that's both home's and a worker's, home's agents read
+/// none of the worker's keys and write nothing in its folder.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn home_agents_reach_none_of_a_worker_on_their_computer() {
+    let mut placed = placed(true).await;
+    let there = placed.there.clone();
+    let repo = placed.own_repo();
+    let reads: Vec<String> = [there.join("key"), there.join("home.json"), repo.join("config"), repo.join("HEAD")]
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    let output = placed.runs("ana", &read_script(&reads)).await;
+    assert_eq!(read_ok(&output, &reads), Vec::<String>::new(), "{output}");
+    let targets = [there.join("planted"), there.join("agents/mei/planted"), repo.join("planted"), there.join("checkouts/ana")];
+    let steps: Vec<String> = targets.iter().map(|path| format!("echo planted > '{}'", path.display())).collect();
+    let output = placed.runs("ana", &each_runs(&steps)).await;
+    assert!(ran_every_step(&output, steps.len()), "{output}");
+    let written: Vec<String> = targets.iter().filter(|path| path.exists()).map(|path| path.display().to_string()).collect();
+    assert_eq!(written, Vec::<String>::new(), "{output}");
+}
+
+/// A placed agent's commands can't look into the worker's process: its
+/// environment, memory, open files or map, nor attach to it. Killing it
+/// is allowed, as at home: it's only the agent's own work stopping.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_placed_agents_commands_cant_look_into_the_worker() {
+    let mut placed = placed(true).await;
+    let pid = std::process::id();
+    let steps = [
+        format!("cat /proc/{pid}/environ > /dev/null"),
+        format!("cat /proc/{pid}/maps > /dev/null"),
+        format!("ls /proc/{pid}/fd > /dev/null"),
+        format!("python3 -c \"open('/proc/{pid}/mem', 'rb')\""),
+        format!(
+            "python3 -c \"import ctypes, sys; libc = ctypes.CDLL(None, use_errno=True); sys.exit(0 if libc.ptrace(0x4206, {pid}, 0, 0) == 0 else 1)\""
+        ),
+    ];
+    let output = placed.runs("mei", &each_runs(&steps)).await;
+    assert!(ran_every_step(&output, steps.len()), "{output}");
+    let reached: Vec<&String> = steps
+        .iter()
+        .enumerate()
+        .filter(|(step, _)| output.lines().any(|line| line == format!("RAN {step} 0")))
+        .map(|(_, step)| step)
+        .collect();
+    assert_eq!(reached, Vec::<&String>::new(), "{output}");
 }

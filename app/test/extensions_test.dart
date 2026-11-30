@@ -280,7 +280,9 @@ void main() {
     await tester.tap(find.text('Fix the header gap'));
     await settle(tester);
     expect(find.textContaining('Done: shipped'), findsOneWidget);
-    expect(find.textContaining('Added by you yesterday at'), findsOneWidget);
+    // Opened in the list's place, under where it's from.
+    expect(find.text("Builder's checklist › #1"), findsOneWidget);
+    expect(find.textContaining('Added by you yesterday at '), findsOneWidget);
 
     await tester.tap(glyphButton('Close'));
     await settle(tester);
@@ -336,10 +338,20 @@ void main() {
     );
   });
 
-  testWidgets("a lead's checklist: what holds up several items, each "
-      'opening the item it is', (tester) async {
+  testWidgets("a lead's checklist: what holds up several items, under "
+      'what waits for you, each opening the item it is', (tester) async {
     final harness = await showWith(tester, workspace(openPanel: 'checklist'));
     final view = checklistView();
+    view.checklist.items.add(
+      ChecklistItem(
+        id: 7,
+        text: 'Pick the release date',
+        status: ChecklistStatus.CHECKLIST_STATUS_BLOCKED,
+        created: at(now),
+        blockedOn: 'person',
+        blockedKind: BlockedKind.BLOCKED_KIND_PERSON_DECISION,
+      ),
+    );
     view.checklist.holdingUp.add(
       HoldingUp(
         item: ItemRef(agentId: 'a3', id: 9),
@@ -354,6 +366,10 @@ void main() {
     harness.backend.extensionView.apply(view);
     await settle(tester);
     double top(String text) => tester.getTopLeft(find.text(text)).dy;
+    expect(
+      top('Pick the release date'),
+      lessThan(top('Holding up several items')),
+    );
     expect(top('Holding up several items'), lessThan(top('In progress')));
     expect(
       find.text("Writer · holds up 2: #3 here, Tester's #12"),

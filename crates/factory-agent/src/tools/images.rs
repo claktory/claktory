@@ -45,14 +45,14 @@ fn refuse(message: String) -> Error {
     Error::Other(message)
 }
 
-pub async fn read_image(cwd: &Path, args: &Value, cancel: &CancellationToken) -> Result<ToolResult, Error> {
+pub async fn read_image(cwd: &Path, args: &Value, cancel: &CancellationToken, io: super::fileio::Io<'_>) -> Result<ToolResult, Error> {
     let args: ImageArgs = serde_json::from_value(args.clone())?;
     let target = workspace_path(cwd, &args.path).await?;
-    let size = tokio::fs::metadata(&target).await.map_err(|error| Error::fs(error, "stat", &target))?.len();
+    let size = super::fileio::size(io, &target).await.map_err(|failed| Error::fs(failed.error, failed.step, &target))?;
     if size > MAX_READ {
         return Err(refuse(format!("{} is {} MB; read_image reads images up to {} MB.", args.path, size >> 20, MAX_READ >> 20)));
     }
-    let bytes = tokio::fs::read(&target).await.map_err(|error| Error::fs(error, "open", &target))?;
+    let bytes = super::fileio::read(io, &target).await.map_err(|failed| Error::fs(failed.error, failed.step, &target))?;
     if cancel.is_cancelled() {
         return Err(Error::Aborted);
     }

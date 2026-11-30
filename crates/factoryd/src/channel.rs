@@ -157,7 +157,7 @@ fn team_in(codesign_output: &str) -> Option<String> {
 }
 
 /// The team this backend is signed by, if a Developer ID signed it.
-async fn own_team() -> Option<String> {
+pub(crate) async fn own_team() -> Option<String> {
     if !cfg!(target_os = "macos") {
         return None;
     }
@@ -170,10 +170,18 @@ async fn own_team() -> Option<String> {
 /// by `team`'s Developer ID Application certificate (`-R=` then the
 /// requirement's text): Apple's chain, the team, and the Developer ID
 /// Application field, so not the same team's development certificates.
-fn team_requirement(team: &str) -> String {
-    format!(
-        "-R=anchor apple generic and certificate leaf[subject.OU] = \"{team}\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
-    )
+pub(crate) fn team_requirement(team: &str) -> String {
+    format!("-R={}", team_clause(team))
+}
+
+/// `team_requirement`, for code signed as `identifier` only, so the team's
+/// other programs can't stand in for it.
+pub(crate) fn identified_requirement(team: &str, identifier: &str) -> String {
+    format!("-R=identifier \"{identifier}\" and {}", team_clause(team))
+}
+
+fn team_clause(team: &str) -> String {
+    format!("anchor apple generic and certificate leaf[subject.OU] = \"{team}\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists")
 }
 
 const DOWNLOAD_TIMEOUT_SECONDS: &str = "1800";
@@ -312,6 +320,24 @@ pub struct Manifest {
     /// Left out by manifests from before it.
     #[serde(default)]
     pub codex_client_version: Option<String>,
+    /// Claktory's container image of this release, for organizations'
+    /// hosts, by platform ("linux-x86_64", "linux-aarch64"): a host runs
+    /// one only by the id named here. Empty when the release has none.
+    #[serde(default)]
+    pub image: BTreeMap<String, Image>,
+}
+
+/// A release's container image for one platform: a docker-archive, and
+/// the id the image has once it's loaded.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Image {
+    pub url: String,
+    /// The archive's, in hex.
+    pub sha256: String,
+    /// The archive's, in bytes.
+    pub size: u64,
+    /// `sha256:` and the loaded image's config digest.
+    pub id: String,
 }
 
 /// A release's tarball for one platform.
@@ -405,6 +431,16 @@ impl Manifest {
         for (arch, tarball) in &mut manifest.windows {
             if let Err(reason) = tarball.check() {
                 return bad(&format!("Windows {arch}: {reason}"));
+            }
+        }
+        for (platform, image) in &mut manifest.image {
+            let mut archive = Tarball { url: image.url.clone(), sha256: image.sha256.clone(), size: image.size };
+            if let Err(reason) = archive.check() {
+                return bad(&format!("image {platform}: {reason}"));
+            }
+            image.sha256 = archive.sha256;
+            if !crate::computers::host::image_id(&image.id) {
+                return bad(&format!("image {platform}: its id isn't one"));
             }
         }
         Ok(manifest)
@@ -512,6 +548,76 @@ async fn curl(url: &str, timeout: &str, max_bytes: &str, output: Option<&Path>) 
     Ok(result.stdout)
 }
 
+/// Where the files of the releases downloaded from a channel are recorded,
+/// by version, each file's SHA-256 by its path in the release: in the home,
+/// which agents' contained commands can't write.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) const VERIFIED: &str = "releases-verified.json";
+
+#[cfg(any(test, target_os = "linux"))]
+type Verified = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
+/// Tests: `release`'s files as a channel's download of `version` records them.
+#[cfg(test)]
+pub(crate) fn record_verified_for_test(home: &Home, version: &str, release: &Path) {
+    record_verified(home, version, release).expect("recorded");
+}
+
+/// Records the files of `release`, downloaded and checked as `version`.
+#[cfg(any(test, target_os = "linux"))]
+fn record_verified(home: &Home, version: &str, release: &Path) -> std::io::Result<()> {
+    let mut files = std::collections::BTreeMap::new();
+    hash_files(release, release, &mut files)?;
+    let path = home.root().join(VERIFIED);
+    let mut all: Verified = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    all.retain(|kept, _| home.releases().join(kept).is_dir());
+    all.insert(version.to_owned(), files);
+    let (tmp, mut file) = crate::factory::fresh_partial(&path)?;
+    let json = serde_json::to_vec(&all).map_err(std::io::Error::other)?;
+    let written = std::io::Write::write_all(&mut file, &json).and_then(|()| std::fs::rename(&tmp, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn hash_files(root: &Path, folder: &Path, files: &mut std::collections::BTreeMap<String, String>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_dir() {
+            hash_files(root, &path, files)?;
+        } else if kind.is_file() {
+            let relative = path.strip_prefix(root).map_err(std::io::Error::other)?.to_string_lossy().into_owned();
+            files.insert(relative, crate::encoding::sha256_file(&path, 1 << 16)?);
+        }
+    }
+    Ok(())
+}
+
+/// The files of the release `version` as they were downloaded, by path in
+/// it; None when it wasn't downloaded from a channel since the record began.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn verified(home: &Home, version: &str) -> Option<std::collections::BTreeMap<String, String>> {
+    let all: Verified = serde_json::from_slice(&std::fs::read(home.root().join(VERIFIED)).ok()?).ok()?;
+    all.get(version).cloned()
+}
+
+/// Forgets every release's record: what an agent's command could have
+/// written before its commands were contained isn't taken.
+pub(crate) fn forget_verified(home: &Home) {
+    #[cfg(target_os = "linux")]
+    if let Err(error) = std::fs::remove_file(home.root().join(VERIFIED))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::error!(%error, "the record of the releases downloaded wasn't forgotten");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = home;
+}
+
 /// Downloads `expected` to `to`. Ok(Err(reason)) when what came isn't what
 /// the manifest says (its size or SHA-256).
 pub(crate) async fn download_checked(expected: &Tarball, to: &Path) -> Result<Result<(), String>, ChannelError> {
@@ -598,6 +704,15 @@ impl Channel {
             .await
             .map_err(|error| ChannelError::Unsigned(format!("its signature couldn't be fetched ({error})")))?;
         verify_manifest(manifest, &sidecar, keys).map_err(ChannelError::Unsigned)
+    }
+
+    /// The manifest at the channel's address, signed as `find` takes one,
+    /// without comparing it with what runs here: for a host reading a
+    /// release's container image.
+    pub async fn manifest(&self) -> Result<Manifest, ChannelError> {
+        let bytes = curl(&self.url, MANIFEST_TIMEOUT_SECONDS, MANIFEST_MAX_BYTES, None).await?;
+        self.check_signature(&bytes).await?;
+        Manifest::parse(&bytes)
     }
 
     /// Checks now, and downloads a newer release if there is one.
@@ -825,6 +940,13 @@ impl Channel {
         // before stamps).
         let stamp = manifest.issued_ms.map(|issued| format!("{issued}\n")).unwrap_or_default();
         tokio::fs::write(partial.join(DOWNLOADED_FROM), format!("{}\n{stamp}", self.url)).await?;
+        // Linux has no signature to check as an update goes in: what's
+        // checked is that each file is still what came from here.
+        #[cfg(target_os = "linux")]
+        {
+            let (home, version, partial) = (self.home.clone(), manifest.version.clone(), partial.to_path_buf());
+            tokio::task::spawn_blocking(move || record_verified(&home, &version, &partial)).await.map_err(std::io::Error::other)??;
+        }
         Ok(())
     }
 

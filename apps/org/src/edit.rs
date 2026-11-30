@@ -5,6 +5,7 @@
 
 use serde_json::{Value, json};
 
+use crate::chat::Chat;
 use crate::topics::Topic;
 use crate::{Document, Host, Membership, OrgError};
 
@@ -48,11 +49,19 @@ pub struct Changed {
     pub published: bool,
 }
 
-/// Applies `edit` to the document in force and publishes the result.
+/// Applies `edit` to the document in force and publishes the result. A
+/// grants document is built for the chat Claktory too ([`Chat`]).
 pub fn change(host: &mut impl Host, topic: Topic, scope: &str, edit: impl Fn(&Value) -> Result<Value, String>) -> Result<Changed, Failure> {
+    let chat = if topic == Topic::Grants { Chat::of(host, scope)? } else { Chat::Nothing };
+    let changed = apply(host, topic, scope, |before| chat.build(before, edit(before).map_err(Failure::Edit)?))?;
+    chat.follow(host, &changed)?;
+    Ok(changed)
+}
+
+fn apply(host: &mut impl Host, topic: Topic, scope: &str, edit: impl Fn(&Value) -> Result<Value, Failure>) -> Result<Changed, Failure> {
     let mut held = read(host, topic, scope)?;
     for _ in 0..TRIES {
-        let next = edit(&held.body).map_err(Failure::Edit)?;
+        let next = edit(&held.body)?;
         if next == held.body {
             return Ok(Changed { version: held.version, body: held.body, published: false });
         }
@@ -68,13 +77,22 @@ pub fn change(host: &mut impl Host, topic: Topic, scope: &str, edit: impl Fn(&Va
     Err(Failure::Org(OrgError::Stale(held.version)))
 }
 
-/// Publishes `body` as it is, over `after`: an agent's whole document.
+/// Publishes `body` as it is, over `after`: an agent's whole document. A
+/// grants document is built for the chat Claktory first ([`Chat`]).
 pub fn put(host: &mut impl Host, topic: Topic, scope: &str, body: &Value, after: u64) -> Result<u64, Failure> {
     if topic == Topic::Settings {
         let held = read(host, topic, scope)?;
         settings_allowed(host, &held.body, body)?;
     }
-    host.publish(topic.name(), scope, body, after).map_err(Failure::Org)
+    if topic != Topic::Grants {
+        return host.publish(topic.name(), scope, body, after).map_err(Failure::Org);
+    }
+    let chat = Chat::of(host, scope)?;
+    let held = read(host, topic, scope)?;
+    let body = chat.build(&held.body, body.clone())?;
+    let version = host.publish(topic.name(), scope, &body, after).map_err(Failure::Org)?;
+    chat.follow(host, &Changed { version, body, published: true })?;
+    Ok(version)
 }
 
 /// Claktory keeps every settings field the driver can't read as it is, so a

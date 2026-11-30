@@ -420,7 +420,7 @@ async fn settings(factory: Arc<Factory>, agent: String, args: SettingsArgs) -> R
     // pipe at all, as the pipe's settings say.
     if change.commands.contains(&record.bound) {
         description.push_str(&format!(
-            " {} is then no longer limited to the pipe: it can run commands, reach your files and use secrets on this computer.",
+            " {} is then no longer limited to the pipe and can run commands, reach your files and use secrets on this computer.",
             named(&record.bound)
         ));
     }

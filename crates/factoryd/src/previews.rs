@@ -452,9 +452,7 @@ fn keep(folder: &Path, file: &Path, kept: &Kept) {
     if std::fs::create_dir_all(folder).is_err() {
         return;
     }
-    let partial = file.with_extension("partial");
-    if std::fs::write(&partial, kept.encode()).and_then(|()| std::fs::rename(&partial, file)).is_err() {
-        let _ = std::fs::remove_file(&partial);
+    if crate::factory::replace_file(file, &kept.encode(), None).is_err() {
         return;
     }
     trim(folder, BUDGET);
@@ -462,11 +460,7 @@ fn keep(folder: &Path, file: &Path, kept: &Kept) {
 
 /// Keeps a preview made in memory, as `keep` does.
 fn keep_bytes(folder: &Path, file: &Path, header: &Header, bytes: &[u8]) -> std::io::Result<()> {
-    let partial = file.with_extension("partial");
-    let written = std::fs::write(&partial, [header.bytes().as_slice(), bytes].concat()).and_then(|()| std::fs::rename(&partial, file));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&partial);
-    }
+    let written = crate::factory::replace_file(file, &[header.bytes().as_slice(), bytes].concat(), None);
     trim(folder, BUDGET);
     written
 }
@@ -474,19 +468,13 @@ fn keep_bytes(folder: &Path, file: &Path, header: &Header, bytes: &[u8]) -> std:
 /// Keeps a preview made into a file of its own (`payload`, or none
 /// needed), as `keep` does.
 fn keep_file(folder: &Path, file: &Path, header: &Header, payload: Option<&Path>) -> std::io::Result<()> {
-    let partial = file.with_extension("partial");
-    let written = (|| {
-        let mut out = std::fs::File::create(&partial)?;
-        std::io::Write::write_all(&mut out, &header.bytes())?;
+    let written = crate::factory::replace_with(file, None, |out| {
+        std::io::Write::write_all(out, &header.bytes())?;
         if let Some(payload) = payload {
-            std::io::copy(&mut std::fs::File::open(payload)?, &mut out)?;
+            std::io::copy(&mut std::fs::File::open(payload)?, out)?;
         }
-        out.sync_all()?;
-        std::fs::rename(&partial, file)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&partial);
-    }
+        out.sync_all()
+    });
     trim(folder, BUDGET);
     written
 }

@@ -20,7 +20,8 @@ use rusqlite::params;
 use super::checkouts::{self, Plan, said};
 use super::{Offline, There, repos, wire};
 use crate::factory::{Factory, RequestError};
-use crate::trees::{self, git};
+use crate::programs::Program;
+use crate::trees;
 
 /// PlaceAgent: starts moving `agent_id` to `computer_id` (home when empty),
 /// once it's idle with no task running. How it goes shows in the agent's
@@ -46,8 +47,16 @@ pub(crate) fn place(factory: &Arc<Factory>, request: &v1::PlaceAgent) -> Result<
             if factory.computers.role(factory, &to) == Some(v1::ComputerRole::Host) {
                 return refused(super::host_takes_no_agents(&there.name));
             }
-            if factory.computers.link(factory, &to).is_err() {
-                return refused(format!("{} isn't online, so {name} can't move there now.", there.name));
+            match factory.computers.link(factory, &to) {
+                Ok(_) => {}
+                Err(Offline::NoContainment(why)) => {
+                    let computer = &there.name;
+                    return refused(format!(
+                        "{name} can't move to {computer}: {computer} can't contain agents' commands. {}",
+                        super::reported(&why)
+                    ));
+                }
+                Err(_) => return refused(format!("{} isn't online, so {name} can't move there now.", there.name)),
             }
         }
         let running = factory.store.running_counts().unwrap_or_default().get(&agent).copied().unwrap_or(0);
@@ -132,6 +141,7 @@ fn offline(there: &There, name: &str, why: Offline) -> String {
         ),
         Offline::OtherVersion => format!("{computer} runs a newer version of Claktory than this one. Update Claktory, then try again."),
         Offline::Removed => format!("{computer} was removed from Claktory."),
+        Offline::NoContainment(why) => super::calls::no_containment(computer, &why),
     }
 }
 
@@ -154,11 +164,11 @@ async fn come_home(factory: &Arc<Factory>, agent: &str, from: &str, to: &str) ->
     if let (Some(plan), Some(checkout)) = (&plan, home_checkout) {
         let connection = factory.computers.link(factory, from).map_err(|why| offline(&there, &name, why))?;
         moved_to(factory, agent, to, v1::PlacementStage::Copying);
-        let main = checkouts::main_branch(plan).await.map_err(said)?;
+        let main = checkouts::main_branch(factory, plan).await.map_err(said)?;
         let main_tip = checkouts::sync_main(factory, &connection, plan, &main).await.map_err(said)?;
+        let (shared, as_agent) = gits(factory, agent)?;
         let file = repos::temporary(&factory.home.root().join("computers"), "checkout")?;
         let received = async {
-            let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
             let request = wire::Request::Depart {
                 repo: plan.key.clone(),
                 agent: agent.to_owned(),
@@ -166,7 +176,7 @@ async fn come_home(factory: &Arc<Factory>, agent: &str, from: &str, to: &str) ->
                 branch: plan.checkout.branch.clone(),
                 not: vec![main_tip],
             };
-            wire::write(&mut send, &request).await?;
+            let (mut send, mut receive) = connection.open(&request).await?;
             let _ = send.finish();
             wire::read::<wire::Answer>(&mut receive, wire::SMALL).await?.into_result()?;
             wire::receive_file(&mut receive, &file, checkouts::LAND_MOST).await
@@ -176,7 +186,7 @@ async fn come_home(factory: &Arc<Factory>, agent: &str, from: &str, to: &str) ->
         let settled = match received {
             Ok(()) => {
                 let (agent, file) = (agent.to_owned(), file.clone());
-                blocking(move || settle_home(&checkout, &agent, &file)).await
+                blocking(move || settle_home(&checkout, &agent, &file, &shared, &as_agent)).await
             }
             Err(why) => Err(why),
         };
@@ -224,12 +234,12 @@ async fn come_home(factory: &Arc<Factory>, agent: &str, from: &str, to: &str) ->
 
 /// The checkout here from a bundle its worker made: its branch and its
 /// work not committed, put back as changes not committed.
-fn settle_home(checkout: &trees::Checkout, agent: &str, file: &Path) -> Result<(), String> {
+fn settle_home(checkout: &trees::Checkout, agent: &str, file: &Path, shared: &Program, as_agent: &Program) -> Result<(), String> {
     let repo = &checkout.repo;
     let file = file.to_str().ok_or("Claktory's folder isn't a path git takes.")?;
-    git(repo, &["bundle", "verify", "-q", file]).map_err(|why| format!("What came isn't a bundle git takes: {why}"))?;
+    git(repo, &["bundle", "verify", "-q", file], shared).map_err(|why| format!("What came isn't a bundle git takes: {why}"))?;
     let moved = repos::work_ref(agent);
-    let heads = git(repo, &["bundle", "list-heads", file, &moved])?;
+    let heads = git(repo, &["bundle", "list-heads", file, &moved], shared)?;
     let work = heads
         .lines()
         .filter_map(|line| line.split_once(' '))
@@ -239,12 +249,12 @@ fn settle_home(checkout: &trees::Checkout, agent: &str, file: &Path) -> Result<(
         .ok_or("What came doesn't hold the agent's work.")?;
     // A checkout left here from before it moved is the branch's old state.
     if checkout.tree.exists() {
-        trees::discard(checkout)?;
+        trees::discard(checkout, as_agent)?;
     }
     let branch = format!("+refs/heads/{0}:refs/heads/{0}", checkout.branch);
-    git(repo, &["-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-tags", "--no-write-fetch-head", file, &branch, &moved])?;
-    trees::ensure(checkout)?;
-    repos::apply_work(&checkout.tree, &work)
+    git(repo, &["-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-tags", "--no-write-fetch-head", file, &branch, &moved], shared)?;
+    trees::ensure(checkout, as_agent)?;
+    repos::apply_work(&checkout.tree, &work, as_agent)
 }
 
 /// The agent goes to `to`, with its checkout here.
@@ -290,7 +300,11 @@ async fn go_there(factory: &Arc<Factory>, agent: &str, to: &str) -> Result<(), S
         tracing::error!(agent, %error, "could not move an agent's monitors with it");
     }
     if let (true, Some(local)) = (carried, local)
-        && let Err(error) = blocking(move || trees::discard(&local)).await
+        && let Err(error) = blocking({
+            let as_agent = crate::sandbox::git_for(factory, agent);
+            move || trees::discard(&local, &as_agent?)
+        })
+        .await
     {
         tracing::warn!(agent, %error, "could not remove a checkout whose agent moved to another computer");
     }
@@ -300,24 +314,18 @@ async fn go_there(factory: &Arc<Factory>, agent: &str, to: &str) -> Result<(), S
 
 /// Sends the checkout here there: main first, then a bundle of its branch
 /// and its work not committed.
-async fn carry(
-    factory: &Arc<Factory>,
-    connection: &iroh::endpoint::Connection,
-    plan: &Plan,
-    local: &trees::Checkout,
-) -> Result<(), String> {
-    let main = checkouts::main_branch(plan).await.map_err(said)?;
+async fn carry(factory: &Arc<Factory>, connection: &wire::Link, plan: &Plan, local: &trees::Checkout) -> Result<(), String> {
+    let main = checkouts::main_branch(factory, plan).await.map_err(said)?;
     let main_tip = checkouts::sync_main(factory, connection, plan, &main).await.map_err(said)?;
-    let scratch = factory.home.root().join("computers");
-    let file = repos::temporary(&scratch, "checkout")?;
+    let (shared, as_agent) = gits(factory, &plan.agent)?;
+    let file = repos::temporary(&factory.home.root().join("computers"), "checkout")?;
     let packed = {
         let (local, file, agent) = (local.clone(), file.clone(), plan.agent.clone());
-        blocking(move || pack_here(&local, &agent, &scratch, &file, &main_tip)).await
+        blocking(move || pack_here(&local, &agent, &file, &main_tip, &shared, &as_agent)).await
     };
     let sent = match packed {
         Ok(work) => {
             async {
-                let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
                 let request = wire::Request::Arrive {
                     repo: plan.key.clone(),
                     agent: plan.agent.clone(),
@@ -325,7 +333,7 @@ async fn carry(
                     branch: plan.checkout.branch.clone(),
                     work: Some(work),
                 };
-                wire::write(&mut send, &request).await?;
+                let (mut send, mut receive) = connection.open(&request).await?;
                 wire::send_file(&mut send, &file).await?;
                 wire::read::<wire::Answer>(&mut receive, wire::SMALL).await?.into_result()
             }
@@ -339,12 +347,33 @@ async fn carry(
 
 /// A bundle of the checkout's branch and its work not committed, without
 /// what main there holds; the work's commit.
-fn pack_here(local: &trees::Checkout, agent: &str, scratch: &Path, file: &Path, main_tip: &str) -> Result<String, String> {
-    let work = repos::work_commit(&local.tree, scratch)?;
+fn pack_here(
+    local: &trees::Checkout,
+    agent: &str,
+    file: &Path,
+    main_tip: &str,
+    shared: &Program,
+    as_agent: &Program,
+) -> Result<String, String> {
+    let work = repos::work_commit(&local.tree, as_agent)?;
     let moved = repos::work_ref(agent);
-    git(&local.repo, &["update-ref", &moved, &work])?;
+    git(&local.repo, &["update-ref", &moved, &work], shared)?;
     let path = file.to_str().ok_or("Claktory's folder isn't a path git takes.")?;
-    let made = repos::bundle_checkout(&local.repo, path, &format!("refs/heads/{}", local.branch), &moved, &[main_tip.to_owned()]);
-    let _ = git(&local.repo, &["update-ref", "-d", &moved]);
+    let head = format!("refs/heads/{}", local.branch);
+    let made = repos::bundle_checkout(&local.repo, path, &head, &moved, &[main_tip.to_owned()], shared);
+    let _ = git(&local.repo, &["update-ref", "-d", &moved], shared);
     made.map(|_| work)
+}
+
+/// git for a move here: factoryd's for the main checkout's repository its
+/// agents share, and the agent's own for its checkout (adding or removing
+/// it, its work committed or put back), as its commands run.
+fn gits(factory: &Factory, agent: &str) -> Result<(Program, Program), String> {
+    let shared = checkouts::shared_git(factory).map_err(said)?;
+    let as_agent = crate::sandbox::git_for(factory, agent).map_err(|why| format!("{}: {why}", factory_agent::sandbox::REFUSED))?;
+    Ok((shared, as_agent))
+}
+
+fn git(dir: &Path, args: &[&str], run: &Program) -> Result<String, String> {
+    repos::git_as(dir, args, run)
 }

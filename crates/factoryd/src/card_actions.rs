@@ -20,7 +20,7 @@ use crate::factory::Factory;
 pub(crate) mod apps;
 
 /// The tools whose result can be such a card.
-pub(crate) const TOOLS: [&str; 13] = [
+pub(crate) const TOOLS: [&str; 16] = [
     AUTO_CONTINUE_TOOL,
     UNINSTALL_TOOL,
     PIPE_TOOL,
@@ -34,6 +34,9 @@ pub(crate) const TOOLS: [&str; 13] = [
     crate::extensions::app_grants::UNDO_TOOL,
     crate::extensions::app_grants::SECRET_TOOL,
     crate::extensions::browsers::CHANGE_TOOL,
+    crate::capabilities::asking::TOOL,
+    crate::extensions::docker::asking::TOOL,
+    crate::extensions::settings::containment::TOOL,
 ];
 pub(crate) const AUTO_CONTINUE_TOOL: &str = "models_auto_continue";
 pub(crate) const UNINSTALL_TOOL: &str = "apps_uninstall";
@@ -127,6 +130,9 @@ pub(crate) enum Action {
     /// Kept so such a request still reads; it can only be dismissed now
     /// (`crate::errands::code::sign_out_gone`).
     BrowserSignOut { provider: String, secret: String, errand: String },
+    /// Letting an agent have Claktory run Homebrew for it
+    /// (`crate::capabilities::asking`).
+    Homebrew(crate::capabilities::asking::Whose),
     /// Turns on an agent's browser (`crate::errands::turn_on`): only the
     /// person's Approve, from their own device.
     Browser(crate::errands::turn_on::Whose),
@@ -134,6 +140,13 @@ pub(crate) enum Action {
     /// (`crate::extensions::browsers`): only their Approve, from their own
     /// device, and only while things are as the card showed them.
     BrowserSettings(Box<crate::extensions::browsers::Asked>),
+    /// Turns on an agent's Docker (`crate::extensions::docker::asking`):
+    /// only the person's Approve.
+    Docker(crate::extensions::docker::asking::Whose),
+    /// Turns off containing agents' commands
+    /// (`crate::extensions::settings::containment`): only the person's
+    /// Approve, while it's still on.
+    ContainmentOff,
 }
 
 /// What approving a card stands for, which decides who may approve it
@@ -256,6 +269,16 @@ impl Action {
             Action::Handoff { .. } | Action::BrowserSignOut { .. } => Underlying::Here(Here::Handoff),
             Action::Browser(whose) => browser_on(whose),
             Action::BrowserSettings(asked) => request(asked.change.underlying()),
+            Action::Docker(whose) => request(crate::extensions::docker::asking::underlying(whose)),
+            Action::ContainmentOff => request(crate::extensions::settings::containment::underlying()),
+            Action::Homebrew(whose) => {
+                let change = v1::ExtensionChange {
+                    id: crate::capabilities::homebrew::CAPABILITY.to_owned(),
+                    enabled: Some(true),
+                    ..Default::default()
+                };
+                request(Body::UpdateAgent(v1::UpdateAgent { agent_id: whose.agent.clone(), extension: Some(change), ..Default::default() }))
+            }
         }
     }
 }
@@ -361,7 +384,9 @@ fn lsof() -> Option<std::path::PathBuf> {
     let fixed = ["/usr/sbin/lsof", "/usr/bin/lsof"].into_iter().map(std::path::PathBuf::from);
     let path = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).map(|dir| dir.join("lsof")).collect::<Vec<_>>()).unwrap_or_default();
     let nix = ["/run/current-system/sw/bin/lsof"].into_iter().map(std::path::PathBuf::from);
-    fixed.chain(path).chain(nix).find(|path| path.is_absolute() && path.is_file())
+    // While agents' commands are contained, only one only an administrator
+    // could have put there (`crate::programs`).
+    fixed.chain(path).chain(nix).find(|path| path.is_absolute() && path.is_file() && (!crate::sandbox::containing() || crate::programs::trusted(path)))
 }
 
 /// The program of user `uid` lsof sees listening on `port`: the one a
@@ -860,8 +885,10 @@ impl PipeChange {
             said.push(if done {
                 format!("let {who} go, no longer limited by it")
             } else {
-                let (are, get) = if self.lets_go.len() == 1 { ("it's", "gets its") } else { ("they're", "get their") };
-                format!("let {who} go, so {are} no longer limited by it and {get} tools back")
+                match self.lets_go.len() {
+                    1 => format!("let {who} go: {who} is no longer limited by it, and {who}'s tools come back"),
+                    _ => format!("let {who} go: they're no longer limited by it, and their tools come back"),
+                }
             });
         }
         said
@@ -1184,6 +1211,9 @@ pub(crate) fn check(factory: &Factory, action: &str) -> Result<(), String> {
             }
         },
         Action::BrowserSignOut { .. } => Err(crate::errands::code::sign_out_gone()),
+        Action::Homebrew(whose) => crate::capabilities::asking::check(factory, &whose),
+        Action::Docker(whose) => crate::extensions::docker::asking::check(factory, &whose),
+        Action::ContainmentOff => crate::extensions::settings::containment::check(factory),
         Action::Browser(whose) => crate::errands::turn_on::check(factory, &whose),
         Action::BrowserSettings(asked) => crate::extensions::browsers::check(factory, &asked),
     }
@@ -1300,6 +1330,9 @@ pub(crate) async fn apply(factory: &Arc<Factory>, action: &str) -> Result<String
         Action::Execute(_) => Err("A command runs only from its request's Execute.".to_owned()),
         Action::Handoff { .. } => Err("A handoff is answered in its request.".to_owned()),
         Action::BrowserSignOut { .. } => Err(crate::errands::code::sign_out_gone()),
+        Action::Homebrew(whose) => crate::capabilities::asking::turn_on(factory, &whose),
+        Action::Docker(whose) => crate::extensions::docker::asking::turn_on(factory, &whose).await,
+        Action::ContainmentOff => crate::extensions::settings::containment::turn_off(factory),
         Action::Browser(whose) => crate::errands::turn_on::turn_on(factory, &whose).await,
         Action::BrowserSettings(asked) => crate::extensions::browsers::apply(factory, &asked).await,
     }

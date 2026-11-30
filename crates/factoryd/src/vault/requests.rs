@@ -389,9 +389,47 @@ pub(crate) async fn grant_secret(
         factory.vault_changed();
         return Ok(session.answer());
     }
+    let again = held(factory, &request.id, &request.agent_id);
     give(factory, &request.id, &request.agent_id, "")?;
-    answer_waiting(factory, &request.id, &request.agent_id)?;
+    answer_waiting(factory, &request.id, &request.agent_id, if again { How::Again } else { How::New })?;
     Ok(session.answer())
+}
+
+/// How a request's secret reached its agent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// One it didn't have.
+    New,
+    /// One it had, with the same values.
+    Again,
+    /// One the person gave new values to first, for everyone who has it.
+    Replaced,
+}
+
+/// Whether `agent` has `secret` (by id or name) for its commands, not only
+/// to fill in its browser.
+fn held(factory: &Factory, secret: &str, agent: &str) -> bool {
+    let state = factory.vault.state(|_, _| false);
+    state
+        .secrets
+        .iter()
+        .find(|found| found.id == secret || found.name == secret)
+        .is_some_and(|found| found.grants.iter().any(|grant| grant.agent_id == agent && !grant.fill_only))
+}
+
+/// The secret `agent` already has for its commands that answers what it
+/// asks for (`name`, or every one of `variables`, by its own names or the
+/// other names it was given them under): its id, name and what it sets, as
+/// its prompt says it.
+pub(crate) fn held_for(factory: &Factory, agent: &str, name: &str, variables: &[&str]) -> Option<(String, String, String)> {
+    let state = factory.vault.state(|_, _| false);
+    let found = state.secrets.iter().find(|secret| {
+        let Some(grant) = secret.grants.iter().find(|grant| grant.agent_id == agent && !grant.fill_only) else { return false };
+        let sets = |wanted: &&str| secret.variables.iter().any(|variable| variable.name == *wanted) || grant.aliases.contains_key(*wanted);
+        secret.name.trim().eq_ignore_ascii_case(name.trim()) || (!variables.is_empty() && variables.iter().all(sets))
+    })?;
+    let label = factory.vault.granted(agent).remove(&found.id).unwrap_or_else(|| found.name.clone());
+    Some((found.id.clone(), found.name.clone(), label))
 }
 
 /// The person gave `agent` a secret from Settings → Secrets (#358, K1):
@@ -400,7 +438,7 @@ pub(crate) async fn grant_secret(
 /// which closes the card and wakes the agent. With others waiting and none
 /// of them for it, the agent is woken and told, so it can withdraw any it
 /// no longer needs; nothing is closed for it.
-fn answer_waiting(factory: &Arc<Factory>, secret: &str, agent: &str) -> Result<(), RequestError> {
+fn answer_waiting(factory: &Arc<Factory>, secret: &str, agent: &str, how: How) -> Result<(), RequestError> {
     let state = factory.vault.state(|_, _| false);
     let Some(given) = state.secrets.iter().find(|found| found.id == secret || found.name == secret) else { return Ok(()) };
     let waiting: Vec<v1::SecretRequest> = factory
@@ -420,13 +458,14 @@ fn answer_waiting(factory: &Arc<Factory>, secret: &str, agent: &str) -> Result<(
             || (!wanted.is_empty() && wanted.iter().all(|name| sets.contains(name)))
     });
     for asked in &answered {
-        settle_request(factory, asked, Some((given.id.clone(), given.name.clone())), "", false)?;
+        settle_request(factory, asked, Some((given.id.clone(), given.name.clone())), how, "", false)?;
     }
     if answered.is_empty() && !others.is_empty() {
         let person = factory.person_capitalized();
         let label = factory.vault.granted(agent).remove(&given.id).unwrap_or_else(|| given.name.clone());
         let names: Vec<String> = others.iter().map(|asked| format!("\"{}\"", asked.secret_name)).collect();
-        let summary = format!("{person} gave you {}: pass it in bash's `secrets`", given.name);
+        let again = if how == How::Again { " again, with the same value" } else { "" };
+        let summary = format!("{person} gave you {}{again}: pass it in bash's `secrets`", given.name);
         let text = format!(
             "{summary}.\n\nIt's {label}. They gave it in Settings, not on your request for {}, which still waits: if this covers it, withdraw it with secrets_request_cancel.",
             names.join(", ")
@@ -598,7 +637,14 @@ pub(crate) fn decide_request(factory: &Arc<Factory>, request: &v1::DecideSecretR
         if request.comment.trim().is_empty() {
             return Err(VaultError::Invalid("Write a reply, or give a secret or dismiss the request.".to_owned()).into());
         }
-        return settle_request(factory, &asked, None, &request.comment, true);
+        return settle_request(factory, &asked, None, How::New, &request.comment, true);
+    }
+    // It has the secret already: back to its error, giving nothing.
+    if request.ask_what_failed {
+        if request.approve {
+            return Err(VaultError::Invalid("Ask what failed, or give a secret: not both.".to_owned()).into());
+        }
+        return ask_what_failed(factory, &asked, &request.comment);
     }
     if asked.login && request.approve {
         return decide_login(factory, &asked, request);
@@ -632,9 +678,14 @@ pub(crate) fn decide_request(factory: &Arc<Factory>, request: &v1::DecideSecretR
         return approve_to_admin(factory, &asked, &request.comment);
     }
     let mut added = false;
+    let mut how = How::New;
     let given = if request.approve {
         let mut aliases = std::collections::BTreeMap::new();
-        let secret = if !request.secret_id.is_empty() {
+        let secret = if !request.secret_id.is_empty() && !request.entries.is_empty() {
+            aliases = aliases_for(factory, &asked, request)?;
+            how = How::Replaced;
+            replace_values(factory, &request.secret_id, agent, &request.entries)?
+        } else if !request.secret_id.is_empty() {
             aliases = aliases_for(factory, &asked, request)?;
             request.secret_id.clone()
         } else if !request.entries.is_empty() {
@@ -653,6 +704,9 @@ pub(crate) fn decide_request(factory: &Arc<Factory>, request: &v1::DecideSecretR
         if !added {
             not_a_login(factory, &secret, agent, Giver::Card)?;
         }
+        if how == How::New && !added && held(factory, &secret, agent) {
+            how = How::Again;
+        }
         let name = factory.vault.grant_as(&secret, agent, "", &aliases)?;
         Some((secret, name))
     } else {
@@ -661,7 +715,60 @@ pub(crate) fn decide_request(factory: &Arc<Factory>, request: &v1::DecideSecretR
     if added {
         factory.vault.mark_added(&asked.id)?;
     }
-    settle_request(factory, &asked, given, &request.comment, false)
+    if how == How::Replaced {
+        factory.vault.mark_replaced(&asked.id)?;
+    }
+    settle_request(factory, &asked, given, how, &request.comment, false)
+}
+
+/// The person pastes new values for `secret` (by id or name) on `agent`'s
+/// request: one for each of its variables, by the same names. It's
+/// replaced for every agent that has it, since a key that stopped working
+/// stopped for all of them. Returns its id.
+fn replace_values(factory: &Factory, secret: &str, agent: &str, entries: &[v1::SecretEntry]) -> Result<String, RequestError> {
+    let state = factory.vault.state(|_, _| false);
+    let Some(found) = state.secrets.iter().find(|found| found.id == secret || found.name == secret) else {
+        return Err(VaultError::NoSecret(secret.to_owned()).into());
+    };
+    not_a_login(factory, &found.id, agent, Giver::Card)?;
+    let mut has: Vec<&str> = found.variables.iter().map(|variable| variable.name.as_str()).collect();
+    let mut given: Vec<&str> = entries.iter().map(|entry| entry.variable.trim()).collect();
+    has.sort_unstable();
+    given.sort_unstable();
+    if has != given {
+        return Err(VaultError::Invalid(format!("Give a new value for each of {}'s variables: {}.", found.name, has.join(", "))).into());
+    }
+    factory.vault.update_secret(&found.id, &found.name, &found.description, Some(&values(entries)))?;
+    Ok(found.id.clone())
+}
+
+/// The person sends the agent back to the error it got: it has the secret
+/// it asks for already, so giving it again would change nothing. Nothing
+/// is given; the request closes, and the agent is told to say what failed.
+fn ask_what_failed(factory: &Arc<Factory>, asked: &v1::SecretRequest, comment: &str) -> Result<(), RequestError> {
+    let agent = asked.agent_id.as_str();
+    let wanted: Vec<&str> =
+        asked.new_secret.iter().flat_map(|wanted| wanted.variables.iter().map(|variable| variable.name.as_str())).collect();
+    let Some((_, name, label)) = held_for(factory, agent, &asked.secret_name, &wanted) else {
+        let asker = factory.agent_name(agent);
+        return Err(
+            VaultError::Invalid(format!("{asker} doesn't have a secret that answers this request: give one, or dismiss it.")).into()
+        );
+    };
+    let decided = factory.vault.decide_request(agent, &asked.id, None, comment, false)?;
+    let decided = factory.vault.mark_asked_what_failed(&decided.id).unwrap_or(decided);
+    factory.vault_changed();
+    show_everywhere(factory, decided);
+    let person = factory.person_capitalized();
+    let about = crate::extensions::checklist::card_decided(factory, &Card::Secret(asked.id.clone()), false);
+    let summary = format!("{person} asked what failed with {name}");
+    let text = format!(
+        "{summary}: you already have {label}, so giving it again would hand you the same value. Read the error your command got and say what failed. If it says the key is expired, revoked or lacks a permission, ask again with replace: true and say so: {person} can replace its value.{}\n\nYou asked because: {}{about}",
+        note(&person, comment),
+        asked.reason
+    );
+    factory.deliver_event(agent, text, host_event(format!("{summary}.")));
+    Ok(())
 }
 
 /// The person signs an agent in on its login card: Sign in
@@ -729,7 +836,7 @@ fn decide_login(factory: &Arc<Factory>, asked: &v1::SecretRequest, request: &v1:
     if added {
         factory.vault.mark_added(&asked.id)?;
     }
-    settle_request(factory, asked, Some((secret, name)), &request.comment, false)?;
+    settle_request(factory, asked, Some((secret, name)), How::New, &request.comment, false)?;
     let signing = factory.vault.set_login_outcome(&asked.id, v1::SecretLoginOutcome::SigningIn)?;
     show_everywhere(factory, signing);
     Ok(())
@@ -794,7 +901,7 @@ fn decide_signup(
         factory.vault.mark_added(&asked.id)?;
     }
     let asked = factory.vault.change_signup(&asked.id, Some(&username), Some(&super::generate::password_ask(&spec)))?;
-    settle_request(factory, &asked, Some((secret, name)), &request.comment, false)?;
+    settle_request(factory, &asked, Some((secret, name)), How::New, &request.comment, false)?;
     let signing = factory.vault.set_login_outcome(&asked.id, v1::SecretLoginOutcome::SigningIn)?;
     show_everywhere(factory, signing);
     Ok(())
@@ -963,6 +1070,7 @@ fn settle_request(
     factory: &Arc<Factory>,
     asked: &v1::SecretRequest,
     given: Option<(String, String)>,
+    how: How,
     comment: &str,
     replied: bool,
 ) -> Result<(), RequestError> {
@@ -1025,7 +1133,12 @@ fn settle_request(
                     String::new(),
                 )
             } else {
-                (format!("{person} gave you {name}: pass it in bash's `secrets`"), format!("\n\nIt's {label}."))
+                let gave = match how {
+                    How::New => format!("{person} gave you {name}"),
+                    How::Again => format!("{person} gave you {name} again, with the same value"),
+                    How::Replaced => format!("{person} replaced {name}'s value and gave it to you"),
+                };
+                (format!("{gave}: pass it in bash's `secrets`"), format!("\n\nIt's {label}."))
             }
         }
         None if replied => (format!("{person} replied to your request for {}", asked.secret_name), String::new()),

@@ -158,6 +158,7 @@ async fn sudo_and_the_like_are_stopped_in_agents_commands_and_the_agent_is_told(
     let (sender, mut finished) = tokio::sync::mpsc::unbounded_channel();
     let started: Arc<Mutex<Vec<factory_agent::Task>>> = Arc::default();
     let background = factory_agent::Background {
+        slots: None,
         dir: dir.path().join("tasks"),
         environment: vec![("FACTORY_AGENT_ID".to_owned(), "lea".to_owned())],
         started: {
@@ -167,6 +168,7 @@ async fn sudo_and_the_like_are_stopped_in_agents_commands_and_the_agent_is_told(
         finished: Arc::new(move |done| {
             let _ = sender.send(done);
         }),
+        contain: None,
     };
     let bash = tool(dir.path(), Some(background));
     let (said, took) = run(&bash, &format!("echo before; '{}' 30; echo after", bin.join(like("sudo")).display())).await;
@@ -458,12 +460,14 @@ async fn the_real_sudo_is_stopped_even_as_a_commands_first_program() {
     // In the background, through its log.
     let (sender, mut finished) = tokio::sync::mpsc::unbounded_channel();
     let background = factory_agent::Background {
+        slots: None,
         dir: dir.path().join("tasks"),
         environment: Vec::new(),
         started: Arc::new(|_| {}),
         finished: Arc::new(move |done| {
             let _ = sender.send(done);
         }),
+        contain: None,
     };
     let bash = tool(dir.path(), Some(background));
     let result = bash.execute(&json!({"command": format!("{with} {ask}"), "run_in_background": true}), &CancellationToken::new(), &|_| {}).await.expect("started");

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The pairing page's App Link and organizations' join links, in the
+<!-- The pairing page's App Link and organizations' join links (and
+     claktory.com/join, which opens Join an organization), in the
      release build only: Claktory Dev isn't in claktory.com's
      assetlinks.json, so it never takes the real app's links. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -12,6 +13,7 @@
                 <data android:scheme="https"/>
                 <data android:host="claktory.com"/>
                 <data android:path="/pair"/>
+                <data android:path="/join"/>
             </intent-filter>
             <!-- https://<organization>.claktory.com/join (JoinLinks). A
                  filter of its own, so its host and path don't combine with

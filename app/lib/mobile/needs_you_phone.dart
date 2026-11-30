@@ -24,11 +24,13 @@ import '../dictation.dart' show Dictation, DictationFor, addingWords;
 import '../identity.dart';
 import '../backend.dart' show fireAndLog;
 import '../account_join.dart' show joinOpenLine;
+import '../account_page_approval.dart' show pageRequestLine;
 import '../inbox.dart'
     show
         NeedsYouCard,
         NeedsYouItem,
         NeedsYouKind,
+        needsYouActionLabel,
         needsYouWho,
         needsYouWords,
         signInAccount,
@@ -703,7 +705,10 @@ class _Card extends StatelessWidget {
                   // under the thumb's reach (a list's row does it on a tap).
                   if (item.isAction)
                     Button(
-                      label: _actionLabel(item),
+                      label: needsYouActionLabel(
+                        item,
+                        session.backend.workspace.workspace,
+                      ),
                       primary: true,
                       onPressed: () => _act(context, item),
                     ),
@@ -716,13 +721,6 @@ class _Card extends StatelessWidget {
     );
   }
 }
-
-/// What an action item's button says.
-String _actionLabel(NeedsYouItem item) => switch (item.kind) {
-  NeedsYouKind.signIn => 'Sign in again',
-  NeedsYouKind.vault => 'Unlock secrets…',
-  _ => 'Save recovery key…',
-};
 
 /// Does what an action item asks, as Needs you's list does on a tap: signs
 /// in again (Settings → Providers shows how it goes), or opens the form
@@ -789,6 +787,8 @@ class _WhoAsks extends StatelessWidget {
     // time left.
     final shown = item.kind == NeedsYouKind.join
         ? joinOpenLine(backend, item.sessionId)
+        : item.kind == NeedsYouKind.accountPage
+        ? pageRequestLine(backend, item.sessionId)
         : what;
     final time = entries.timeOf(item, workspace);
     final watch = focusWatchOf(item) != null;
@@ -1685,6 +1685,7 @@ String _systemGlyph(NeedsYouItem item) => switch (item.kind) {
   NeedsYouKind.lidStuck => 'laptop-minimal',
   NeedsYouKind.protectedPlace => 'folder-lock',
   NeedsYouKind.join => 'server',
+  NeedsYouKind.accountPage => 'shield-alert',
   NeedsYouKind.chat => 'message-circle',
   NeedsYouKind.signIn => 'user',
   _ => 'arrow-left-right',

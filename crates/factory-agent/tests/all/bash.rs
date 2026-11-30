@@ -303,6 +303,7 @@ async fn a_background_task_outlives_whoever_started_it_and_can_be_picked_up_agai
     let dir = tempfile::tempdir().expect("tempdir");
     let started: Arc<Mutex<Vec<factory_agent::Task>>> = Arc::default();
     let background = factory_agent::Background {
+        slots: None,
         dir: dir.path().join("tasks"),
         environment: Vec::new(),
         started: {
@@ -311,6 +312,7 @@ async fn a_background_task_outlives_whoever_started_it_and_can_be_picked_up_agai
         },
         // Whoever started it is gone before it ends.
         finished: Arc::new(|_| {}),
+        contain: None,
     };
     let tools = coding_tools(dir.path(), &[], Some(background));
     let bash = tools.into_iter().find(|tool| tool.spec.name == "bash").expect("bash");
@@ -460,6 +462,7 @@ fn watched(dir: &Path) -> Watched {
     let (sender, finished) = tokio::sync::mpsc::unbounded_channel();
     let started: Arc<Mutex<Vec<factory_agent::Task>>> = Arc::default();
     let background = factory_agent::Background {
+        slots: None,
         dir: dir.join("tasks"),
         environment: Vec::new(),
         started: {
@@ -469,6 +472,7 @@ fn watched(dir: &Path) -> Watched {
         finished: Arc::new(move |done| {
             let _ = sender.send(done);
         }),
+        contain: None,
     };
     Watched { background, _reaper: Reaper(started.clone()), started, finished }
 }
@@ -495,6 +499,11 @@ async fn foreground_output_goes_through_a_log_that_short_output_leaves_behind_an
     assert_eq!(std::fs::read_dir(dir.path().join("tasks")).expect("tasks").count(), 0, "its log and status are gone");
     let killed = bash.execute(&json!({"command": "kill -TERM $$"}), &CancellationToken::new(), &no_update).await.expect("ran");
     assert!(shown(&killed).ends_with("\n[signal SIGTERM]"), "{}", shown(&killed));
+    // 255 is an exit code of its own (npm's and ssh's failures), never 128
+    // plus a signal.
+    let failed = bash.execute(&json!({"command": "exit 255"}), &CancellationToken::new(), &no_update).await.expect("ran");
+    assert_eq!(shown(&failed), "\n[exit 255]");
+    assert_eq!(failed.details["exitCode"], 255);
 
     // Past 30,000 characters: its start and end, and where the whole output is.
     let long = bash
@@ -536,6 +545,32 @@ async fn a_command_past_its_timeout_moves_to_the_background_and_reports_when_it_
     assert_eq!((done.id.as_str(), done.status.as_str(), done.tail.as_str()), ("task-1", "exit 4", "first\nsecond\n"));
     assert!(done.seconds.is_some_and(|seconds| seconds >= 0.3), "{:?}", done.seconds);
     assert!(done.text().starts_with("Background task-1 finished (exit 4, "), "{}", done.text());
+}
+
+/// A command that started uncontained, still running at its timeout once
+/// its commands are to be contained: stopped, never run on uncontained
+/// in the background.
+#[tokio::test]
+async fn a_command_that_started_uncontained_is_stopped_not_moved_once_commands_are_contained() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut watched = watched(dir.path());
+    let containing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let now = containing.clone();
+    watched.background.contain = Some(Arc::new(move || {
+        if now.load(std::sync::atomic::Ordering::SeqCst) { Err("contained from now on".to_owned()) } else { Ok(None) }
+    }));
+    let bash = bash_with(dir.path(), &watched.background);
+    let command = format!("echo first; {}", until_file("never"));
+    let timeout = if cfg!(windows) { 4.0 } else { 1.0 };
+    // Contained from once it runs: its first output.
+    let update = move |_: ToolResult| containing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (input, token) = (json!({"command": command, "timeout": timeout}), CancellationToken::new());
+    let run = bash.execute(&input, &token, &update);
+    let result = tokio::time::timeout(HANG, run).await.expect("it didn't wait for the command").expect("ran");
+
+    assert!(result.details["stopped"].as_str().is_some_and(|why| why.contains("before Claktory contained")), "{}", text(&result));
+    assert!(result.details["movedToBackground"].is_null(), "{}", text(&result));
+    assert!(watched.started.lock().is_empty(), "it went on in the background");
 }
 
 #[tokio::test]
@@ -746,4 +781,100 @@ async fn a_sandbox_refused_inside_a_sandbox_is_explained() {
     assert!(output.ends_with(factory_agent::tools::nested_sandbox::LINE), "{output}");
     assert!(output.contains("--disable-sandbox"));
     assert_eq!(result.details[factory_agent::tools::nested_sandbox::DETAILS_KEY], true);
+}
+
+/// One slot, handed out by the test: a heavy job waits until the test
+/// gives it its turn; `freed` counts the slots given back.
+#[derive(Default)]
+struct Gate {
+    turns: Mutex<Vec<tokio::sync::oneshot::Sender<()>>>,
+    freed: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct Freed(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Freed {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl factory_agent::tools::slots::Slots for Gate {
+    fn queue(&self, _agent: &str, _task: &str, _lane: factory_agent::tools::slots::Lane) -> factory_agent::tools::slots::Queued {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.turns.lock().push(send);
+        let freed = self.freed.clone();
+        let turn: factory_agent::tools::slots::Turn = Box::pin(async move {
+            receive.await.ok()?;
+            Some(Box::new(Freed(freed)) as factory_agent::tools::slots::Slot)
+        });
+        factory_agent::tools::slots::Queued::Wait { ahead: 1, turn }
+    }
+}
+
+/// A heavy job waits for its build slot before it runs, recorded meanwhile
+/// with no process; it runs once it has the slot, and gives it back when it
+/// ends. Its time limit counts the wait. Only a background command can be
+/// one, and only where there are slots.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_heavy_job_waits_for_its_slot_runs_and_gives_it_back() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gate = Arc::new(Gate::default());
+    let Watched { mut background, started, mut finished, _reaper } = watched(dir.path());
+    let plain = bash_with(dir.path(), &background);
+    let refused = plain.execute(&json!({"command": "true", "run_in_background": true, "heavy": true}), &CancellationToken::new(), &no_update).await;
+    assert!(matches!(&refused, Err(Error::Other(why)) if why.starts_with("Heavy jobs aren't available here")), "{refused:?}");
+    background.slots = Some(gate.clone());
+    let bash = bash_with(dir.path(), &background);
+    let foreground = bash.execute(&json!({"command": "true", "heavy": true}), &CancellationToken::new(), &no_update).await;
+    assert!(matches!(&foreground, Err(Error::Other(why)) if why.starts_with("heavy is for background commands")), "{foreground:?}");
+
+    let ran = dir.path().join("ran");
+    let command = format!("echo built > {}", ran.display());
+    let queued = bash.execute(&json!({"command": command, "run_in_background": true, "heavy": true}), &CancellationToken::new(), &no_update).await.expect("queued");
+    assert!(text(&queued).starts_with("Queued task-1: it waits for a build slot (1 ahead of it), then runs in the background."), "{}", text(&queued));
+    assert_eq!(started.lock().iter().map(|task| task.pid).collect::<Vec<_>>(), [0]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!ran.exists(), "it waits for its turn");
+    let turn = gate.turns.lock().remove(0);
+    let _ = turn.send(());
+    let done = tokio::time::timeout(HANG, finished.recv()).await.expect("finished in time").expect("finished");
+    assert_eq!((done.id.as_str(), done.status.as_str()), ("task-1", "exit 0"));
+    assert_eq!(std::fs::read_to_string(&ran).expect("it ran"), "built\n");
+    assert!(started.lock().get(1).is_some_and(|task| task.pid > 0), "told again as it started");
+    assert_eq!(gate.freed.load(std::sync::atomic::Ordering::SeqCst), 1, "the slot is given back");
+
+    // Its time limit passes while it waits: it never runs.
+    let late = bash
+        .execute(&json!({"command": command, "run_in_background": true, "heavy": "release", "timeout": 0.3}), &CancellationToken::new(), &no_update)
+        .await
+        .expect("queued");
+    assert!(text(&late).starts_with("Queued task-2"), "{}", text(&late));
+    std::fs::remove_file(&ran).expect("remove");
+    let done = tokio::time::timeout(HANG, finished.recv()).await.expect("finished in time").expect("finished");
+    assert!(done.status.starts_with("stopped at its time limit (") && done.status.ends_with(") before a build slot was free"), "{}", done.status);
+    assert!(!ran.exists());
+    let named = bash.execute(&json!({"command": "true", "run_in_background": true, "heavy": "now"}), &CancellationToken::new(), &no_update).await;
+    assert!(matches!(&named, Err(Error::Other(why)) if why.starts_with("heavy is true, or \"release\"")), "{named:?}");
+}
+
+/// A heavy job still waiting when Claktory stopped never started: picked
+/// up again, it ends at once, saying so.
+#[test]
+fn a_heavy_job_that_was_still_waiting_ends_as_never_started() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let task = factory_agent::Task {
+        id: "task-4".into(),
+        command: "cargo test".into(),
+        pid: 0,
+        log: dir.path().join("task-4.log"),
+        started: 1,
+        folder: dir.path().into(),
+        deadline: u64::MAX,
+    };
+    assert!(task.lost());
+    let done = task.lost_end(&factory_agent::Redaction::default());
+    assert_eq!(done.status, "never started: Claktory stopped while it waited for a build slot");
+    assert!(done.text().contains("Start it again if the work still needs it."), "{}", done.text());
 }

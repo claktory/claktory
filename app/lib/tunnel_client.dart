@@ -55,12 +55,15 @@ abstract interface class Tunnels {
 /// Tunnels that also reach an organization's Claktories, each as that
 /// organization's identity on this device.
 abstract interface class OrgTunnels implements Tunnels {
-  /// A tunnel to the organization's Claktory [endpointId] as the identity
-  /// whose key is [deviceKey]: on an endpoint of that identity's own, homed
-  /// only on the organization's [relays], which no Claktory changes, and
-  /// looking it up only in the organization's [lookup] (empty: none).
+  /// A tunnel to the organization [org]'s (its key, base64url) Claktory
+  /// [endpointId] as the identity whose key is [deviceKey]: on an endpoint
+  /// of that identity's own, homed only on the organization's [relays] as
+  /// its link answer writes them, which no Claktory changes, each
+  /// connection to one saying it's [org]'s, and looking it up only in the
+  /// organization's [lookup] (empty: none).
   Future<Tunnel> openOrg({
     required String deviceKey,
+    required String org,
     required String endpointId,
     required List<String> relays,
     List<String> addresses = const [],
@@ -171,6 +174,7 @@ class RustTunnels implements OrgTunnels {
   @override
   Future<Tunnel> openOrg({
     required String deviceKey,
+    required String org,
     required String endpointId,
     required List<String> relays,
     List<String> addresses = const [],
@@ -179,6 +183,7 @@ class RustTunnels implements OrgTunnels {
     await load();
     final handle = await rust.openOrgTunnel(
       deviceKey: deviceKey,
+      org: org,
       endpointId: endpointId,
       relays: relays,
       addresses: addresses,

@@ -14,7 +14,7 @@ use factory_agent::clock::now_ms;
 use factory_agent::credentials::{Credential, FileCredentialStore};
 use factory_agent::errors::Error;
 use factory_agent::limits::{Identity, ResetAnswer, UsageReset};
-use factory_agent::providers::models::{AccountNote, Notes, Registry, default_providers};
+use factory_agent::providers::models::{AccountNote, Hold, Notes, Registry, default_providers};
 use factory_agent::providers::{Provider, catalog};
 use factory_agent::stream::{LlmContext, StreamOptions, Transport};
 use factory_agent::types::{AssistantMessage, AssistantPart, Message, Model, StopReason, StreamEvent, UserMessage};
@@ -2121,4 +2121,136 @@ async fn requests_go_back_to_the_first_account_with_room_in_the_order() {
     assert_eq!(ask(&registry, &notes, &model, StreamOptions::default()).await, Ok("hi".into()));
     assert_eq!(asked(7), std::slice::from_ref(&second), "the first skipped, Julie's not asked");
     assert_eq!(in_use().await.as_deref(), Some("2"));
+}
+
+/// An account held out of use (an organization's person leaving, signed out
+/// in a moment) serves no call to its provider: not a request, not even as
+/// the last left, nor a usage or plan read; it's still listed, not in use,
+/// and signing out of it works. Let go, it's used again.
+#[tokio::test]
+async fn a_held_account_serves_no_call_to_its_provider_and_can_still_be_signed_out() {
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("auth.json");
+    let server = mock(Arc::new(|_| claude_reply())).await;
+    store_accounts(&file, "anthropic", vec![account("a", "a@x.com", &claude_token("a")), account("b", "b@x.com", &claude_token("b"))]);
+    let registry = registry(&file, &server.base_url);
+    let (notes, _) = recorder();
+    let held = |accounts: &[&str]| Hold {
+        accounts: vec![("anthropic".to_owned(), accounts.iter().map(|id| (*id).to_owned()).collect())],
+        all_but: None,
+    };
+    let sent_as_a = || server.seen.lock().iter().filter(|seen| seen.token == claude_token("a")).count();
+
+    registry.hold_accounts(held(&["a"]));
+    assert_eq!(ask(&registry, &notes, &claude(&server.base_url), StreamOptions::default()).await, Ok("hi".into()));
+    assert_eq!(server.tokens("/v1/messages"), [claude_token("b")], "straight to b");
+    let _ = registry.account_usage("anthropic", Some("a")).await;
+    let _ = registry.account_plan("anthropic", Some("a")).await;
+    let auth = registry.get_auth(&claude(&server.base_url)).await.expect("auth").expect("b's");
+    assert_eq!(auth.auth.api_key.as_deref(), Some(claude_token("b").as_str()));
+    assert_eq!(sent_as_a(), 0, "nothing goes as a: {:?}", server.seen.lock());
+    let listed = registry.accounts("anthropic").await.expect("accounts");
+    let in_use: Vec<(String, bool)> = listed.iter().map(|account| (account.id.clone(), account.in_use)).collect();
+    assert_eq!(in_use, [("a".to_owned(), false), ("b".to_owned(), true)], "listed, b in use");
+
+    // Both held: no account, even though both have room.
+    registry.hold_accounts(held(&["a", "b"]));
+    let said = ask(&registry, &notes, &claude(&server.base_url), StreamOptions::default()).await.expect_err("no account");
+    assert!(said.contains("signed out"), "{said}");
+    assert!(registry.get_auth(&claude(&server.base_url)).await.expect("auth").is_none());
+    assert!(!registry.room_for("anthropic", &claude(&server.base_url).id).await);
+    assert_eq!(sent_as_a(), 0);
+
+    // Signing out of a held account works; let go, b serves again.
+    registry.logout_account("anthropic", "a").await.expect("signed out");
+    registry.hold_accounts(Hold::default());
+    let ids: Vec<String> = registry.accounts("anthropic").await.expect("accounts").into_iter().map(|account| account.id).collect();
+    assert_eq!(ids, ["b"]);
+    assert_eq!(ask(&registry, &notes, &claude(&server.base_url), StreamOptions::default()).await, Ok("hi".into()));
+    assert_eq!(sent_as_a(), 0);
+}
+
+/// With a provider's first account held, what's asked of "its first"
+/// (None) is asked of, and done to, the first that isn't held, the one
+/// whose sign-in asked: reading the plan names that one, never the held
+/// one with another's identity, and a reset clears that one's limits,
+/// never the held one's (Fugo, S-2).
+#[tokio::test]
+async fn with_the_first_account_held_its_plan_and_reset_go_to_the_next() {
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("auth.json");
+    let resets = now_ms() / 1000 + 3600;
+    let server = mock(Arc::new(move |seen| match seen.path.as_str() {
+        "/api/oauth/profile" => {
+            let who = seen.token.trim_start_matches("sk-ant-oat01-");
+            json_answer(
+                200,
+                Vec::new(),
+                json!({"account": {"uuid": format!("uuid-{who}"), "email": format!("{who}@x.com")}, "organization": {"uuid": "org-1"}}),
+            )
+        }
+        "/api/organizations/org-1/reset_rate_limits" => {
+            json_answer(200, Vec::new(), json!({"result": "reset", "resets_left": 1, "cleared": ["five_hour"]}))
+        }
+        _ => claude_limit(resets),
+    }))
+    .await;
+    store_accounts(&file, "anthropic", vec![account("a", "", &claude_token("a")), account("b", "", &claude_token("b"))]);
+    let registry = registry(&file, &server.base_url);
+    let (notes, _) = recorder();
+    // Both at their limits.
+    let _ = ask(&registry, &notes, &claude(&server.base_url), StreamOptions::default()).await;
+    let spent = async || -> Vec<(String, String, bool)> {
+        let accounts = registry.accounts("anthropic").await.expect("accounts");
+        accounts.into_iter().map(|account| (account.id, account.label, account.exhausted_until > 0)).collect()
+    };
+    assert_eq!(spent().await, [("a".to_owned(), String::new(), true), ("b".to_owned(), String::new(), true)]);
+
+    registry.hold_accounts(Hold { accounts: vec![("anthropic".to_owned(), vec!["a".to_owned()])], all_but: None });
+    let _ = registry.account_plan("anthropic", None).await;
+    let answer = registry.use_reset("anthropic", None, reset("grant_1", "5-hour reset", 2)).await.expect("used").expect("a subscription");
+    assert!(answer.reset, "{answer:?}");
+    assert_eq!(server.tokens("/reset_rate_limits"), [claude_token("b")]);
+    let as_a: Vec<String> =
+        server.seen.lock().iter().filter(|seen| seen.token == claude_token("a")).map(|seen| seen.path.clone()).collect();
+    assert!(as_a.iter().all(|path| path.starts_with("/v1/messages")), "only the request before the hold went as a: {as_a:?}");
+    assert_eq!(
+        spent().await,
+        [("a".to_owned(), String::new(), true), ("b".to_owned(), "b@x.com".to_owned(), false)],
+        "a keeps its name and its limit; b is named and reset"
+    );
+}
+
+/// Held as "all but": every stored account of every provider that isn't
+/// on the list is held, one signed in later too; one on the list isn't.
+#[tokio::test]
+async fn accounts_held_as_all_but_a_list_take_in_one_that_comes_later() {
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("auth.json");
+    let server = mock(Arc::new(|_| claude_reply())).await;
+    store_accounts(&file, "anthropic", vec![account("a", "a@x.com", &claude_token("a"))]);
+    let registry = registry(&file, &server.base_url);
+    let (notes, _) = recorder();
+    registry.hold_accounts(Hold { accounts: Vec::new(), all_but: Some(vec![("anthropic".to_owned(), vec!["b".to_owned()])]) });
+    assert!(registry.is_held("anthropic", "a"));
+    assert!(!registry.is_held("anthropic", "b"));
+    let said = ask(&registry, &notes, &claude(&server.base_url), StreamOptions::default()).await.expect_err("no account");
+    assert!(said.contains("signed out"), "{said}");
+    // b comes in after a: not held, and the one requests go to.
+    store_accounts(&file, "anthropic", vec![account("a", "a@x.com", &claude_token("a")), account("b", "b@x.com", &claude_token("b"))]);
+    assert_eq!(ask(&registry, &notes, &claude(&server.base_url), StreamOptions::default()).await, Ok("hi".into()));
+    assert_eq!(server.tokens("/v1/messages"), [claude_token("b")]);
+    // c comes in too: held, though no list named it.
+    store_accounts(
+        &file,
+        "anthropic",
+        vec![
+            account("c", "c@x.com", &claude_token("c")),
+            account("a", "a@x.com", &claude_token("a")),
+            account("b", "b@x.com", &claude_token("b")),
+        ],
+    );
+    assert!(registry.is_held("anthropic", "c"));
+    assert_eq!(ask(&registry, &notes, &claude(&server.base_url), StreamOptions::default()).await, Ok("hi".into()));
+    assert_eq!(server.tokens("/v1/messages"), [claude_token("b"), claude_token("b")]);
 }

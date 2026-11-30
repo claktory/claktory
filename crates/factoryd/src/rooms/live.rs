@@ -41,6 +41,9 @@ pub(crate) struct Live {
     posted: Mutex<HashMap<String, VecDeque<Instant>>>,
     /// The organization's chat Claktory, as its documents said last.
     chat: Mutex<Option<Key>>,
+    /// Tests: the chat Claktory the directory names, in place of one read.
+    #[cfg(feature = "test-hooks")]
+    pub(super) chat_for_tests: Mutex<Option<Key>>,
 }
 
 /// The organization's chat Claktory, as its documents said last.

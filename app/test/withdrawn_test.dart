@@ -198,6 +198,64 @@ void main() {
     expect(find.text('Dismissed', findRichText: true), findsNothing);
   });
 
+  for (final kind in [
+    NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_QUESTION,
+    NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_UPDATE_REQUEST,
+  ]) {
+    testWidgets("History lists a card ($kind) closed when its conversation "
+        "was cleared: Withdrawn, and why in Claktory's words, never as the "
+        "agent's, whatever its card says", (tester) async {
+      final now = DateTime.now();
+      const cleared = "Builder's conversation was cleared.";
+      final harness = Harness(snapshot())
+        ..backend.needsYouHistory = [
+          NeedsYouRecord(
+            kind: kind,
+            // The card it carries still says declined.
+            updateRequest:
+                kind == NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_UPDATE_REQUEST
+                ? UpdateRequest(
+                    state: UpdateRequestState.UPDATE_REQUEST_STATE_DECLINED,
+                  )
+                : null,
+            agentId: 'a1',
+            agentName: 'Builder',
+            seq: Int64(7),
+            title: 'Restart the build server?',
+            outcome: NeedsYouOutcome.NEEDS_YOU_OUTCOME_WITHDRAWN,
+            closedReason: cleared,
+            askedMs: Int64(
+              now.subtract(const Duration(hours: 3)).millisecondsSinceEpoch,
+            ),
+            decidedMs: Int64(
+              now.subtract(const Duration(hours: 2)).millisecondsSinceEpoch,
+            ),
+          ),
+        ];
+      await harness.show(tester, size: const Size(1200, 900));
+      await settle(tester);
+      harness.page.value = AppPage.inbox;
+      await pumpFrames(tester);
+      await tester.tap(find.text('History'));
+      await settle(tester);
+      await settle(tester);
+      expect(find.text('Restart the build server?'), findsOneWidget);
+      expect(find.text('Withdrawn', findRichText: true), findsOneWidget);
+      expect(
+        find.textContaining('Withdrawn by', findRichText: true),
+        findsNothing,
+      );
+      expect(find.text(cleared), findsOneWidget);
+      // How it ended, then why, as the record's own page reads.
+      expect(
+        tester.getTopLeft(find.text('Withdrawn', findRichText: true)).dy,
+        lessThan(tester.getTopLeft(find.text(cleared)).dy),
+      );
+      expect(find.textContaining('“'), findsNothing);
+      expect(find.textContaining('Declined', findRichText: true), findsNothing);
+    });
+  }
+
   testWidgets("a withdrawn review keeps its file's name but has nothing to "
       'review, and isn\'t headed as needing an answer (Abbacchio row 1032)', (
     tester,

@@ -276,7 +276,7 @@ fn confirmed(factory: &Factory, place: &Place, body: &[u8]) -> Result<Vec<u8>, R
 }
 
 /// The Claktory at `key` as the directory names it, else its endpoint.
-fn named(factory: &Factory, key: &Key) -> String {
+pub(crate) fn named(factory: &Factory, key: &Key) -> String {
     let id = key.hex();
     let listed = feed::documents(factory)
         .into_iter()

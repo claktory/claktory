@@ -45,6 +45,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::factory::{Factory, Inner, RequestError};
+use factory_agent::own_files::OwnFolder;
 use crate::pipe_link::{self, Incoming, LinkStatus, Outgoing, Peer, PipeError, Side, Via};
 use crate::transcript::now_ms;
 
@@ -759,6 +760,12 @@ fn slug(name: &str) -> String {
 /// its agents may send) and `inbox` (what arrives).
 pub(crate) fn folder(factory: &Factory, record: &Record) -> Option<PathBuf> {
     folder_of(&factory.lock().config, record)
+}
+
+/// The project folder the pipe's folder is in, whose files Claktory writes
+/// only through `OwnFolder`, as agents' commands write there too.
+pub(crate) fn project_files(factory: &Factory, record: &Record) -> Option<OwnFolder> {
+    factory.lock().config.project(&record.project).map(|project| OwnFolder::new(&project.path))
 }
 
 pub(crate) fn folder_of(config: &crate::config::Config, record: &Record) -> Option<PathBuf> {
@@ -2088,9 +2095,9 @@ fn checked_send_only(
 }
 
 fn make_folders(factory: &Factory, record: &Record) {
-    let Some(folder) = folder(factory, record) else { return };
+    let (Some(folder), Some(files)) = (folder(factory, record), project_files(factory, record)) else { return };
     for sub in ["outbox", "inbox"] {
-        if let Err(error) = std::fs::create_dir_all(folder.join(sub)) {
+        if let Err(error) = files.create_dir_all(&folder.join(sub)) {
             tracing::warn!(pipe = %record.id, %error, "could not make the pipe's folder");
         }
     }
@@ -2819,12 +2826,13 @@ pub(crate) fn decide_message(factory: &Arc<Factory>, request: &v1::DecidePipeMes
             // Its files go to the inbox only now.
             if !message.files.is_empty()
                 && let Some(inbox) = folder(factory, &record).map(|folder| folder.join("inbox"))
+                && let Some(files) = project_files(factory, &record)
             {
-                let _ = std::fs::create_dir_all(&inbox);
+                let _ = files.create_dir_all(&inbox);
                 let moved: Vec<FileRecord> = message
                     .files
                     .iter()
-                    .filter_map(|file| into_inbox(&inbox, &pipe_link::InFile { name: file.name.clone(), path: file.path.clone() }))
+                    .filter_map(|file| into_inbox(&files, &inbox, &pipe_link::InFile { name: file.name.clone(), path: file.path.clone() }))
                     .collect();
                 set_files(factory, &record.id, message.seq, &moved);
                 forget_held(&message);
@@ -3052,8 +3060,9 @@ fn set_files(factory: &Factory, pipe: &str, seq: u64, files: &[FileRecord]) {
     }
 }
 
-/// Moves a received file into the pipe's inbox, under a safe name.
-fn into_inbox(inbox: &Path, file: &pipe_link::InFile) -> Option<FileRecord> {
+/// Moves a received file (in Claktory's own folder) into the pipe's inbox
+/// in `files`, under a safe name.
+fn into_inbox(files: &OwnFolder, inbox: &Path, file: &pipe_link::InFile) -> Option<FileRecord> {
     let mut name: String = file
         .name
         .chars()
@@ -3069,15 +3078,15 @@ fn into_inbox(inbox: &Path, file: &pipe_link::InFile) -> Option<FileRecord> {
     };
     let mut target = inbox.join(&name);
     let mut number = 2;
-    while target.exists() {
+    while std::fs::symlink_metadata(&target).is_ok() {
         target = inbox.join(format!("{stem} {number}{extension}"));
         number += 1;
     }
-    if std::fs::rename(&file.path, &target).is_err() {
-        std::fs::copy(&file.path, &target).ok()?;
+    let size = std::fs::metadata(&file.path).map(|meta| meta.len()).unwrap_or_default();
+    if files.move_in(&file.path, &target).is_err() {
+        files.replace_with(&target, None, |out| std::io::copy(&mut std::fs::File::open(&file.path)?, out).map(drop)).ok()?;
         let _ = std::fs::remove_file(&file.path);
     }
-    let size = std::fs::metadata(&target).map(|meta| meta.len()).unwrap_or_default();
     Some(FileRecord { name: target.file_name()?.to_string_lossy().into_owned(), size, path: target, sha256: String::new() })
 }
 
@@ -3143,13 +3152,16 @@ impl pipe_link::Store for Link {
             return Err("Too many messages already wait for this side's person.".to_owned());
         }
         // Held, its files wait out of every agent's reach until it's let in.
-        let place =
-            if held.is_some() { Some(held_dir(factory, pipe)) } else { folder(factory, &record).map(|folder| folder.join("inbox")) };
+        let place = if held.is_some() {
+            Some((OwnFolder::new(factory.home.root()), held_dir(factory, pipe)))
+        } else {
+            folder(factory, &record).map(|folder| folder.join("inbox")).zip(project_files(factory, &record)).map(|(inbox, files)| (files, inbox))
+        };
         let mut files = Vec::new();
-        if let Some(place) = &place {
-            let _ = std::fs::create_dir_all(place);
+        if let Some((own, place)) = &place {
+            let _ = own.create_dir_all(place);
             for file in message.files.iter().take(pipe_link::MAX_FILES) {
-                if let Some(kept) = into_inbox(place, file) {
+                if let Some(kept) = into_inbox(own, place, file) {
                     files.push(kept);
                 }
             }

@@ -15,6 +15,7 @@
 //! for it everywhere an extension id does: in config.json, panels and the
 //! protocol. The extension serves its instances with the same tools.
 
+pub(crate) mod account_status;
 pub(crate) mod agents;
 pub(crate) mod app_grants;
 pub(crate) mod ask;
@@ -27,6 +28,7 @@ pub(crate) mod computers;
 pub(crate) mod conversations;
 pub(crate) mod database;
 pub(crate) mod devices;
+pub(crate) mod docker;
 pub(crate) mod handoff;
 pub(crate) mod highlight;
 pub(crate) mod images;
@@ -244,7 +246,7 @@ pub(crate) fn view(factory: &Factory, inner: &Inner, agent: &str, key: &str) -> 
 
 /// Every extension, sorted by id, which is also the order of their prompt
 /// sections and tools.
-pub(crate) const ALL: [&dyn Extension; 30] = [
+pub(crate) const ALL: [&dyn Extension; 31] = [
     &agents::Agents,
     &app_grants::AppGrants,
     &ask::Ask,
@@ -257,6 +259,7 @@ pub(crate) const ALL: [&dyn Extension; 30] = [
     &database::Database,
     &devices::Devices,
     &crate::user_apps::dms::Dms,
+    &docker::Docker,
     &handoff::Handoff,
     &highlight::Highlight,
     &images::Images,

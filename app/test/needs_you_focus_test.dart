@@ -4,7 +4,8 @@ import 'package:factory_app/annotations.dart' show CommentPick, Commented;
 import 'package:factory_app/attachments.dart' show FileDrop;
 import 'package:factory_app/card_files.dart' show cardFilesKey;
 import 'package:factory_app/connections.dart';
-import 'package:factory_app/controls.dart' show Button, GlyphButton;
+import 'package:factory_app/controls.dart'
+    show Button, CogGlyph, GlyphButton, WindowDrag;
 import 'package:factory_app/recovery_key.dart' show SaveRecoveryKeyForm;
 import 'package:factory_app/dictation.dart'
     show DictationHold, addingWords, transcribeRecording;
@@ -1248,6 +1249,258 @@ void main() {
       });
     }
 
+    group('a procedure still being worked on stays on the stage', () {
+      Entry procedure(
+        List<AskStepState> states, {
+        List<String> texts = const [
+          'Open the Play Console',
+          'Make the app',
+          'Upload the bundle',
+        ],
+        int revision = 0,
+      }) => _ask(7, 5, revision: revision)
+        ..askPerson.steps.addAll([
+          for (var i = 0; i < texts.length; i++)
+            AskStep(text: texts[i], state: states[i]),
+        ]);
+      const done = AskStepState.ASK_STEP_STATE_DONE;
+      const pending = AskStepState.ASK_STEP_STATE_PENDING;
+      Workspace workspace({
+        bool mista = true,
+        bool listed = false,
+        int v = 0,
+      }) => _waiting(june: [1, 2], mista: [if (mista) 7])
+        ..projects.add(Project(id: 'p1', name: 'Factory'))
+        ..agents.first.projectId = 'p1'
+        ..agents.last.waitingVersions.addAll({if (v > 0) Int64(7): Int64(v)})
+        ..heldAnswers.addAll([
+          if (listed)
+            HeldAnswer(
+              id: 'h1',
+              request: 'AnswerAsk',
+              agentId: 'mista',
+              seq: Int64(7),
+            ),
+        ]);
+      final dock = find.byKey(const ValueKey('focus-dock'));
+      Finder inDock(String text) =>
+          find.descendant(of: dock, matching: find.text(text));
+
+      /// Answers to step answers are held for Undo, as Claktory does by
+      /// default: the card hides with its hold listed until it goes.
+      void holding(RecordingBackend backend) {
+        backend.heldAs = (message) => message.hasAnswerAsk()
+            ? AnswerHeld(
+                id: 'h1',
+                deliverAtMs: Int64(
+                  DateTime.now()
+                      .add(const Duration(seconds: 6))
+                      .millisecondsSinceEpoch,
+                ),
+              )
+            : null;
+        backend.onSend = (message) {
+          if (message.hasAnswerAsk() && !message.answerAsk.reply) {
+            backend.workspace.apply(workspace(mista: false, listed: true));
+          }
+        };
+      }
+
+      /// The held answer goes: the card waits again as [entry].
+      Future<void> delivered(
+        WidgetTester tester,
+        RecordingBackend backend,
+        FocusSession session,
+        Entry entry, {
+        int v = 0,
+      }) async {
+        backend.entriesById['mista/7'] = entry;
+        backend.workspace.apply(workspace(v: v));
+        NeedsYouEntries.of(backend).fetch(session.itemOf('agent:mista/7')!);
+        await settle(tester);
+      }
+
+      testWidgets("a step's Done with a comment shows the next step", (
+        tester,
+      ) async {
+        final harness = await show(tester);
+        final backend = harness.backend;
+        backend.entriesById['mista/7'] = procedure([pending, pending, pending]);
+        await focusKey(tester);
+        final session = focusSessionOf(backend)!;
+        holding(backend);
+        await tester.enterText(
+          find.descendant(of: dock, matching: find.byType(EditableText)),
+          'Signed in as the release account',
+        );
+        await tester.pump(focusChangeGuard);
+        await tester.tap(inDock('Done'));
+        await settle(tester);
+        final sent = backend.sent.lastWhere((m) => m.hasAnswerAsk()).answerAsk;
+        expect((sent.step, sent.text), (0, 'Signed in as the release account'));
+        expect(session.current?.key, 'agent:mista/7');
+        await delivered(
+          tester,
+          backend,
+          session,
+          procedure([done, pending, pending]),
+        );
+        expect(session.current?.key, 'agent:mista/7');
+        expect(onStage('Make the app'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 7));
+      });
+
+      testWidgets("Reply on a step stays for its agent's answer, then Done "
+          'on that step shows the next', (tester) async {
+        final harness = await show(tester);
+        final backend = harness.backend;
+        backend.entriesById['mista/7'] = procedure([done, pending, pending]);
+        await focusKey(tester);
+        final session = focusSessionOf(backend)!;
+        await tester.enterText(
+          find.descendant(of: dock, matching: find.byType(EditableText)),
+          'Which bundle?',
+        );
+        await tester.pump(focusChangeGuard);
+        await tester.tap(inDock('Reply'));
+        await settle(tester);
+        expect(
+          backend.sent.lastWhere((m) => m.hasAnswerAsk()).answerAsk.reply,
+          isTrue,
+        );
+        // Its agent's turn: out of what waits for the person.
+        backend.entriesById['mista/7'] = procedure([done, pending, pending])
+          ..askPerson.state = AskPersonState.ASK_PERSON_STATE_ANSWERED
+          ..askPerson.replied = true;
+        backend.workspace.apply(workspace(mista: false));
+        await settle(tester);
+        expect(session.current?.key, 'agent:mista/7');
+        // It answers: the step waits again, where the person is.
+        await delivered(
+          tester,
+          backend,
+          session,
+          procedure([done, pending, pending], revision: 1)
+            ..askPerson.thread.add(
+              AskThreadMessage(text: 'The release one.', fromAgent: true),
+            ),
+          v: 2,
+        );
+        expect(session.current?.key, 'agent:mista/7');
+        expect(onStage('Make the app'), findsOneWidget);
+        holding(backend);
+        await tester.pump(focusChangeGuard);
+        await tester.tap(inDock('Done'));
+        await settle(tester);
+        expect(session.current?.key, 'agent:mista/7');
+        await delivered(
+          tester,
+          backend,
+          session,
+          procedure([done, done, pending], revision: 1),
+          v: 2,
+        );
+        expect(session.current?.key, 'agent:mista/7');
+        expect(onStage('Upload the bundle'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 7));
+      });
+
+      testWidgets("Can't do this that asks what's in the way first, then "
+          'Done on the step instead, shows the next step', (tester) async {
+        final harness = await show(tester);
+        final backend = harness.backend;
+        backend.entriesById['mista/7'] = procedure([pending, pending, pending]);
+        await focusKey(tester);
+        final session = focusSessionOf(backend)!;
+        holding(backend);
+        await tester.pump(focusChangeGuard);
+        await tester.tap(inDock("Can't do this"));
+        await settle(tester);
+        expect(find.textContaining("Say what's in the way"), findsOneWidget);
+        expect(backend.sent.where((m) => m.hasAnswerAsk()), isEmpty);
+        await tester.tap(inDock('Done'));
+        await settle(tester);
+        final sent = backend.sent.lastWhere((m) => m.hasAnswerAsk()).answerAsk;
+        expect((sent.step, sent.dismiss), (0, false));
+        expect(session.current?.key, 'agent:mista/7');
+        await delivered(
+          tester,
+          backend,
+          session,
+          procedure([done, pending, pending]),
+        );
+        expect(session.current?.key, 'agent:mista/7');
+        expect(onStage('Make the app'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 7));
+      });
+
+      testWidgets("Can't do this, then its agent rewrites the step: it opens "
+          'again on the stage, and Done on it shows the next', (tester) async {
+        final harness = await show(tester);
+        final backend = harness.backend;
+        backend.entriesById['mista/7'] = procedure([done, pending, pending]);
+        await focusKey(tester);
+        final session = focusSessionOf(backend)!;
+        holding(backend);
+        await tester.enterText(
+          find.descendant(of: dock, matching: find.byType(EditableText)),
+          'No Create app button',
+        );
+        await tester.pump(focusChangeGuard);
+        await tester.tap(inDock("Can't do this"));
+        await settle(tester);
+        expect(
+          backend.sent.lastWhere((m) => m.hasAnswerAsk()).answerAsk.dismiss,
+          isTrue,
+        );
+        // Delivered: stopped at step 2, for Mista.
+        backend.onSend = null;
+        backend.heldAs = null;
+        backend.entriesById['mista/7'] = procedure([
+          done,
+          AskStepState.ASK_STEP_STATE_CANT,
+          pending,
+        ])..askPerson.state = AskPersonState.ASK_PERSON_STATE_DISMISSED;
+        backend.workspace.apply(workspace(mista: false));
+        NeedsYouEntries.of(backend).fetch(session.itemOf('agent:mista/7')!);
+        await settle(tester);
+        expect(session.current?.key, 'agent:mista/7');
+        // Mista rewrites step 2 (ask_reply with steps): it opens there.
+        await delivered(
+          tester,
+          backend,
+          session,
+          procedure(
+            [done, pending, pending],
+            texts: const [
+              'Open the Play Console',
+              'Choose Create app at the top right',
+              'Upload the bundle',
+            ],
+            revision: 1,
+          ),
+          v: 2,
+        );
+        expect(session.current?.key, 'agent:mista/7');
+        expect(onStage('Choose Create app at the top right'), findsOneWidget);
+        holding(backend);
+        await tester.pump(focusChangeGuard);
+        await tester.tap(inDock('Done'));
+        await settle(tester);
+        expect(session.current?.key, 'agent:mista/7');
+        await delivered(
+          tester,
+          backend,
+          session,
+          procedure([done, done, pending], revision: 1),
+          v: 2,
+        );
+        expect(session.current?.key, 'agent:mista/7');
+        expect(onStage('Upload the bundle'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 7));
+      });
+    });
+
     testWidgets('⌘⇧N: the queue and the oldest card, and back', (tester) async {
       await show(tester);
       expect(find.byType(NeedsYouFocus), findsNothing);
@@ -1396,6 +1649,75 @@ void main() {
         ),
         findsOneWidget,
       );
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets("Claktory's own alert on the stage has no conversation: no "
+        'Conversation toggle, no column, C and ⇧⌘C leave the setting, and '
+        'its row in the queue has the cog; the next request has them back', (
+      tester,
+    ) async {
+      final harness = await show(tester);
+      await harness.apply(
+        tester,
+        harness.backend.workspace.workspace.deepCopy()
+          ..alerts.add(
+            Alert(
+              id: 'a1',
+              title: 'This computer is running out of space',
+              urgent: true,
+              sentMs: Int64(DateTime.now().millisecondsSinceEpoch),
+            ),
+          ),
+      );
+      await focusKey(tester);
+      final stage = find.byType(FocusStage);
+      expect(
+        find.descendant(
+          of: stage,
+          matching: find.text('This computer is running out of space'),
+        ),
+        findsWidgets,
+      );
+      expect(
+        find.descendant(
+          of: stage,
+          matching: find.bySemanticsLabel('Conversation'),
+        ),
+        findsNothing,
+      );
+      expect(find.byType(FocusContext), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(FocusQueue),
+          matching: find.byType(CogGlyph),
+        ),
+        findsOneWidget,
+      );
+      final layouts = harness.backend.sent
+          .where((m) => m.hasSetFocusLayout())
+          .length;
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await settle(tester);
+      expect(
+        harness.backend.sent.where((m) => m.hasSetFocusLayout()),
+        hasLength(layouts),
+      );
+      expect(find.byType(FocusContext), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyJ);
+      await settle(tester);
+      expect(
+        find.descendant(
+          of: stage,
+          matching: find.bySemanticsLabel('Conversation'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.byType(FocusContext), findsOneWidget);
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
     testWidgets("an alert about this device on the stage: no Mark as read, "
@@ -2809,6 +3131,29 @@ void main() {
       expect(watched().last, WatchTranscript());
     });
 
+    testWidgets("Context beside the stage has a header as tall as the "
+        "stage's, its divider running on from the stage's", (tester) async {
+      await show(tester);
+      await focusKey(tester);
+      final header = find.byType(FocusContextHeader);
+      expect(
+        find.descendant(of: header, matching: find.text('Conversation')),
+        findsOneWidget,
+      );
+      final stageHeader = find
+          .descendant(
+            of: find.byType(FocusStage),
+            matching: find.byType(WindowDrag),
+          )
+          .first;
+      expect(tester.getRect(header).top, tester.getRect(stageHeader).top);
+      expect(tester.getRect(header).bottom, tester.getRect(stageHeader).bottom);
+      expect(
+        tester.getRect(find.byType(FocusContext)).top,
+        tester.getRect(header).bottom,
+      );
+    });
+
     testWidgets('in a window too narrow for Context beside the stage, it '
         "starts closed, so the stage's answers stay in reach; its button "
         'opens it over the stage; widened, it is back beside (row 1608)', (
@@ -3596,10 +3941,13 @@ void main() {
     });
 
     testWidgets("a comment on the file under review goes to the agent who "
-        "asked, not to the one selected behind the stage", (tester) async {
+        "asked, not to the one selected behind the stage, and the stage "
+        'stays on the review', (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      final harness = Harness(_waiting(mista: [7])..selectedAgentId = 'june');
+      final harness = Harness(
+        _waiting(june: [1], mista: [7])..selectedAgentId = 'june',
+      );
       tester.view.physicalSize = const Size(1440, 900);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
@@ -3614,6 +3962,7 @@ void main() {
           data: data,
           sha256: 'v1',
         )
+        ..entriesById['june/1'] = _ask(1, 30)
         ..entriesById['mista/7'] = (_ask(7, 5)..askPerson.reviewPath = path);
       await harness.show(tester);
       await settle(tester);
@@ -3622,6 +3971,8 @@ void main() {
         () => Future<void>.delayed(const Duration(milliseconds: 300)),
       );
       await settle(tester);
+      final session = focusSessionOf(harness.backend)!;
+      expect(session.current?.key, 'agent:mista/7');
       final stage = find.byType(FocusStage);
       final image = find.descendant(of: stage, matching: find.byType(RawImage));
       final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
@@ -3650,6 +4001,8 @@ void main() {
       final made = harness.backend.sent.lastWhere((m) => m.hasCreateThread());
       expect(made.createThread.agentId, 'mista');
       expect(made.createThread.path, path);
+      expect(session.current?.key, 'agent:mista/7');
+      expect(image, findsOneWidget);
     });
 
     testWidgets('a picture it asks to have reviewed fills the stage, across '

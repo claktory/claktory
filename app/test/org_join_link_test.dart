@@ -75,6 +75,42 @@ void main() {
     }
   });
 
+  test('claktory.com/join with no organization in it, exactly, opens the '
+      "Join form; it's neither a join link nor sent back", () {
+    expect(isBareJoinLink(Uri.parse('https://claktory.com/join')), isTrue);
+    expect(isBareJoinLink(Uri.parse('https://CLAKTORY.COM/join')), isTrue);
+    for (final link in [
+      'https://claktory.com/join/',
+      'https://claktory.com/JOIN',
+      'https://claktory.com/join?x',
+      'https://claktory.com/join#x',
+      'https://claktory.com:8443/join',
+      'https://user@claktory.com/join',
+      'https://www.claktory.com/join',
+      'http://claktory.com/join',
+      'https://acme.claktory.com/join',
+    ]) {
+      expect(isBareJoinLink(Uri.parse(link)), isFalse, reason: link);
+    }
+    final bare = Uri.parse('https://claktory.com/join');
+    expect(join(bare.toString()), isNull);
+    expect(belongsInBrowser(bare), isFalse);
+    // More on it than that: back to the browser, as the platforms let it
+    // through by its shape alone. The pairing page is never sent back.
+    for (final link in [
+      'https://claktory.com/join?x',
+      'https://claktory.com/join#y',
+      'https://user@claktory.com/join',
+      'https://claktory.com:8443/join',
+    ]) {
+      expect(belongsInBrowser(Uri.parse(link)), isTrue, reason: link);
+    }
+    expect(
+      belongsInBrowser(Uri.parse('https://claktory.com/pair#t=abc')),
+      isFalse,
+    );
+  });
+
   test("Claktory's own schemes carry a join link in link, held to the same "
       'check', () {
     final carried = Uri.encodeQueryComponent('https://acme.claktory.com/join');
@@ -85,6 +121,18 @@ void main() {
         reason: scheme,
       );
     }
+    // As Windows hands it over, a slash after join, the inner link
+    // encoded or not.
+    for (final link in [
+      'claktory://join/?link=$carried',
+      'claktory://join/?link=https://acme.claktory.com/join',
+    ]) {
+      expect(
+        join(link),
+        Uri.parse('https://acme.claktory.com/join'),
+        reason: link,
+      );
+    }
     for (final link in [
       'claktory://join?link=${Uri.encodeQueryComponent('https://www.claktory.com/join')}',
       'claktory://join?link=${Uri.encodeQueryComponent('https://acme.claktory.com/')}',
@@ -93,6 +141,8 @@ void main() {
       'claktory://join?link=$carried&link=$carried',
       'claktory://join?link=$carried&then=open',
       'claktory://join/x?link=$carried',
+      'claktory://join//?link=$carried',
+      'claktory://join/?link=${Uri.encodeQueryComponent('https://www.claktory.com/join')}',
       'claktory://join?link=$carried#x',
       'claktory://join',
       'claktory://join?link=%E0%A4',

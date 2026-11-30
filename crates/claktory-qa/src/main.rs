@@ -29,7 +29,7 @@ Exit 0 done, 1 failed, 2 usage, 3 refused (by the sandbox, or as unsafe), 4 the 
 
 Sandboxes
   up [NAME] [--no-account] [--port PORT] [--model] [--script FILE] [--machine-name NAME] [--speech MODEL] [--claude]
-     [--claude-accounts 2] [--claim-email EMAIL] [--claim-claktory-id ID] [--browser]
+     [--claude-accounts 2] [--claim-email EMAIL] [--claim-claktory-id ID] [--browser] [--web-approval]
                                            start one: a fresh Claktory on a free port (7500 up), with its
                                            own account service whose emails land in its mail folder; with
                                            --model (or --script), its agents run on qa-model, a scripted model;
@@ -41,7 +41,9 @@ Sandboxes
                                            with --browser, Claktory's browser is on for its agents (off unless
                                            asked; it runs where this computer's browser setup lets it);
                                            with --claim-email or --claim-claktory-id, its factoryd lies that it's
-                                           that account's (its Workspace email) or that Claktory (its leaf offer)
+                                           that account's (its Workspace email) or that Claktory (its leaf offer);
+                                           with --web-approval, its account service runs with --web-approval: the
+                                           account page's Delete account and Remove wait for a device's approval
   down NAME… | --all | --all-agents [--keep]
                                            end them and delete their folders (--keep keeps the folders); --all
                                            ends only yours (the root is every agent's: each sandbox records who
@@ -237,8 +239,11 @@ async fn run(args: &[String]) -> Outcome {
             let args = Args::parse(
                 args,
                 &["--port", "--script", "--machine-name", "--speech", "--claim-email", "--claim-claktory-id", "--claude-accounts"],
-                &["--no-account", "--model", "--claude", "--browser"],
+                &["--no-account", "--model", "--claude", "--browser", "--web-approval"],
             )?;
+            if args.flag("--web-approval") && args.flag("--no-account") {
+                return Err(Failure::usage("--web-approval is the account service's: leave out --no-account"));
+            }
             let claude_second = match args.value("--claude-accounts") {
                 None | Some("1") => false,
                 Some("2") if args.flag("--claude") => true,
@@ -257,6 +262,7 @@ async fn run(args: &[String]) -> Outcome {
                 name: args.rest.first().cloned(),
                 port,
                 account: !args.flag("--no-account"),
+                web_approval: args.flag("--web-approval"),
                 model,
                 machine_name: args.value("--machine-name").map(str::to_owned),
                 speech: args.value("--speech").map(std::path::PathBuf::from),

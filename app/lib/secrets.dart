@@ -1411,6 +1411,140 @@ class _AgentPicker extends StatelessWidget {
 
 /// A variable being typed into a form: its name, its value, and whether
 /// it's kept as a file.
+/// What a pasted value's shape says may be wrong with it, read from its
+/// shape alone: the value never shows.
+enum PastedShape {
+  /// A whole `NAME=value` line, where most tools want only the value.
+  wholeLine,
+
+  /// Quotes round it, which most tools take as part of it.
+  quoted,
+}
+
+final _wholeLine = RegExp(r'^([A-Z][A-Z0-9_]*)=(.+)$', dotAll: true);
+
+/// [value]'s [PastedShape], if it has one.
+PastedShape? pastedShape(String value) {
+  if (_wholeLine.hasMatch(value)) return PastedShape.wholeLine;
+  if (value.length >= 2 &&
+      (value[0] == '"' || value[0] == "'") &&
+      value[value.length - 1] == value[0]) {
+    return PastedShape.quoted;
+  }
+  return null;
+}
+
+/// Whether [name] reads as an API key's, a token's, a secret's or a
+/// password's: most tools want those themselves, not a file.
+bool keyLikeName(String name) {
+  final upper = name.trim().toUpperCase();
+  return const ['_KEY', '_TOKEN', '_SECRET', '_PASSWORD'].any(upper.endsWith);
+}
+
+/// The notes under a value's field, checked as it changes: a whole
+/// `NAME=value` line pasted (Keep only the value, which also fills an
+/// empty [name] when it [namesItself]), quotes round it (Remove the
+/// quotes), and, on [file], an API key's name saved as a file. None
+/// stops it being added.
+class ValueNotes extends StatelessWidget {
+  const ValueNotes({
+    super.key,
+    required this.name,
+    required this.value,
+    required this.file,
+    this.namesItself = false,
+  });
+
+  final TextEditingController name;
+  final TextEditingController value;
+  final bool file;
+  final bool namesItself;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: Listenable.merge([name, value]),
+    builder: (context, _) {
+      final shape = file ? null : pastedShape(value.text);
+      final asFile = file && keyLikeName(name.text);
+      if (shape == null && !asFile) return const SizedBox.shrink();
+      final palette = Palette.of(context);
+      final type = TypeScale.of(context);
+      final style = type.caption.copyWith(color: palette.textMuted);
+      Widget note(List<InlineSpan> words, {Key? key, Button? fix}) => Container(
+        key: key,
+        margin: const EdgeInsets.only(top: Space.xs),
+        padding: const EdgeInsets.all(Space.m),
+        decoration: BoxDecoration(
+          color: palette.hover,
+          borderRadius: BorderRadius.circular(Radii.control),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text.rich(TextSpan(children: words), style: style),
+            if (fix != null) ...[const SizedBox(height: Space.s), fix],
+          ],
+        ),
+      );
+      final line = _wholeLine.firstMatch(value.text);
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (shape == PastedShape.wholeLine && line != null)
+            note(
+              [
+                const TextSpan(text: 'This looks like a whole line, '),
+                TextSpan(
+                  text: '${line.group(1)}=…',
+                  style: style.copyWith(fontFamily: TextStyles.mono),
+                ),
+                const TextSpan(
+                  text: '. Most tools want only what comes after the =.',
+                ),
+              ],
+              key: const ValueKey('value-note-line'),
+              fix: Button(
+                label: 'Keep only the value',
+                filled: true,
+                onPressed: () {
+                  if (namesItself && name.text.trim().isEmpty) {
+                    name.text = line.group(1)!;
+                  }
+                  value.text = line.group(2)!;
+                },
+              ),
+            ),
+          if (shape == PastedShape.quoted)
+            note(
+              const [
+                TextSpan(
+                  text:
+                      'The value is in quotes. Most tools want it without '
+                      'them.',
+                ),
+              ],
+              key: const ValueKey('value-note-quotes'),
+              fix: Button(
+                label: 'Remove the quotes',
+                filled: true,
+                onPressed: () =>
+                    value.text = value.text.substring(1, value.text.length - 1),
+              ),
+            ),
+          if (asFile)
+            note(const [
+              TextSpan(
+                text:
+                    'Most tools want an API key itself, not a file. Turn '
+                    'this off unless the tool asks for a file.',
+              ),
+            ], key: const ValueKey('value-note-file')),
+        ],
+      );
+    },
+  );
+}
+
 class _VariableEdit {
   _VariableEdit({String name = '', this.file = false})
     : name = TextEditingController(text: name);
@@ -1696,6 +1830,13 @@ class _VariableFields extends StatelessWidget {
                   placeholder: 'Paste the value',
                   kind: InputKind.secret,
                 ),
+          if (!variable.file)
+            ValueNotes(
+              name: variable.name,
+              value: variable.value,
+              file: false,
+              namesItself: true,
+            ),
           const SizedBox(height: Space.xs),
           _ToggleRow(
             label: 'Save as a file',
@@ -1708,6 +1849,8 @@ class _VariableFields extends StatelessWidget {
               onChanged();
             },
           ),
+          if (variable.file)
+            ValueNotes(name: variable.name, value: variable.value, file: true),
           Container(
             margin: const EdgeInsets.only(top: Space.s),
             height: 1,
@@ -2493,14 +2636,21 @@ String secretOutcome(
       ? request.secretName
       : request.newSecret.name;
   final imports = request.imports.isNotEmpty;
+  final held = request.fittingSecretName.isNotEmpty
+      ? request.fittingSecretName
+      : given;
   return switch (request.state) {
     SecretRequestState.SECRET_REQUEST_STATE_WITHDRAWN => 'Withdrawn',
     SecretRequestState.SECRET_REQUEST_STATE_EXPIRED => 'Expired',
     // Answered with words alone (#370), on older cards.
     SecretRequestState.SECRET_REQUEST_STATE_DISMISSED when request.replied =>
       'Replied',
+    SecretRequestState.SECRET_REQUEST_STATE_DISMISSED
+        when request.askedWhatFailed =>
+      'Asked $agent what failed with $held',
     SecretRequestState.SECRET_REQUEST_STATE_DISMISSED => 'Dismissed',
     _ when request.login => _loginOutcome(request, given),
+    _ when request.replaced => 'Replaced $given and gave it to $agent',
     // Made, to no one as it asked.
     SecretRequestState.SECRET_REQUEST_STATE_GENERATED =>
       imports
@@ -2917,7 +3067,10 @@ class _SecretRequestCardState extends State<SecretRequestCard>
   void dispose() {
     _name.dispose();
     _description.dispose();
-    for (final value in _values) {
+    for (final value in _replacingValues) {
+      value.value.removeListener(_pasted);
+    }
+    for (final value in [..._values, ..._replacingValues]) {
       value.dispose();
     }
     _comment.dispose();
@@ -2931,6 +3084,84 @@ class _SecretRequestCardState extends State<SecretRequestCard>
   }
 
   SecretRequest get request => widget.request;
+
+  /// Whether the asking agent already has [secret] (given, not only for its
+  /// browser to fill in).
+  bool _holds(SecretInfo secret) => secret.grants.any(
+    (grant) => grant.agentId == request.agentId && !grant.fillOnly,
+  );
+
+  /// Whether the person can give [secret] new values: a connection's, or
+  /// one made from it, are Claktory's to keep.
+  bool _replaceable(SecretInfo secret) =>
+      !secret.hasConnection() && !secret.hasExport();
+
+  /// A new value to paste for each of [secret]'s variables, to replace
+  /// what it holds.
+  List<_VariableEdit> _replacing(SecretInfo secret) {
+    if (_replacingId != secret.id) {
+      for (final value in _replacingValues) {
+        value
+          ..value.removeListener(_pasted)
+          ..dispose();
+      }
+      _replacingId = secret.id;
+      _replacingValues
+        ..clear()
+        ..addAll([
+          for (final variable in secret.variables)
+            _VariableEdit(name: variable.name, file: variable.file)
+              ..value.addListener(_pasted),
+        ]);
+    }
+    return _replacingValues;
+  }
+
+  var _replacingId = '';
+  final _replacingValues = <_VariableEdit>[];
+
+  void _pasted() {
+    if (mounted) setState(() {});
+  }
+
+  /// Replace and give: [secret] gets the values pasted, for everyone who
+  /// has it, and the agent is told.
+  Future<void> _replace(SecretInfo secret) async {
+    if (_deciding) return;
+    await _decide(
+      () => AppScope.of(context).decideSecretRequest(
+        request.agentId,
+        request.id,
+        approve: true,
+        revision: request.revision,
+        secretId: secret.id,
+        comment: _comment.text.trim(),
+        entries: [
+          for (final value in _replacingValues)
+            SecretEntry(
+              variable: value.name.text,
+              value: value.value.text,
+              file: value.file,
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Sends the agent back to the error: it has the secret already.
+  Future<void> _askWhatFailed() async {
+    if (_deciding) return;
+    await _decide(
+      () => AppScope.of(context).decideSecretRequest(
+        request.agentId,
+        request.id,
+        approve: false,
+        askWhatFailed: true,
+        revision: request.revision,
+        comment: _comment.text.trim(),
+      ),
+    );
+  }
 
   String? get _replaces =>
       request.loginOutcome == SecretLoginOutcome.SECRET_LOGIN_OUTCOME_REFUSED &&
@@ -3512,6 +3743,27 @@ class _SecretRequestCardState extends State<SecretRequestCard>
                   _error = null;
                 }),
         );
+      } else if (_shape(secrets).chosen case final chosen?
+          when !_shape(secrets).derives && _holds(chosen)) {
+        // One it already has: replaced, or the agent asked what failed.
+        final replaceable = _replaceable(chosen);
+        final replacing = replaceable
+            ? _replacing(chosen)
+            : const <_VariableEdit>[];
+        yes = replaceable
+            ? 'Replace and give to $_agentName'
+            : 'Ask $_agentName what failed';
+        onYes = !replaceable
+            ? _askWhatFailed
+            : replacing.any((value) => value.value.text.isEmpty)
+            ? null
+            : () => _replace(chosen);
+        if (replaceable && !isPhoneLayout(context)) {
+          second = CardAction(
+            'Ask $_agentName what failed',
+            _deciding ? () {} : () => unawaited(_askWhatFailed()),
+          );
+        }
       } else {
         final shape = _shape(secrets);
         final chosen = shape.chosen;
@@ -4194,15 +4446,19 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     BuildContext context,
     Palette palette, {
     String paste = 'Paste the value',
+    List<_VariableEdit>? values,
+    String Function(String name)? label,
   }) => [
-    for (final value in _values)
+    for (final value in values ?? _values)
       Padding(
         padding: const EdgeInsets.only(bottom: Space.s),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text(
-              value.file ? '${value.name.text} (file)' : value.name.text,
+              (label ?? (name) => name)(
+                value.file ? '${value.name.text} (file)' : value.name.text,
+              ),
               style: TypeScale.of(context).caption.copyWith(
                 fontFamily: TextStyles.mono,
                 color: palette.textMuted,
@@ -4226,6 +4482,8 @@ class _SecretRequestCardState extends State<SecretRequestCard>
                     kind: InputKind.secret,
                     semanticsLabel: value.name.text,
                   ),
+            if (!value.file)
+              ValueNotes(name: value.name, value: value.value, file: false),
           ],
         ),
       ),
@@ -4467,7 +4725,34 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     // Rivet leads, else Ask Rivet, or where it can't choose, the person's
     // own secrets.
     final ({String label, VoidCallback run})? other;
-    if (derives) {
+    // One it already has: the same value again changes nothing, so a new
+    // one replaces it for everyone, or the agent is asked what failed.
+    final held = chosen != null && !derives && _holds(chosen);
+    final replaceable = held && _replaceable(chosen);
+    final replacing = replaceable
+        ? _replacing(chosen)
+        : const <_VariableEdit>[];
+    if (held) {
+      primary = replaceable
+          ? Button(
+              label: 'Replace and give to $agent',
+              primary: true,
+              onPressed:
+                  !idle || replacing.any((value) => value.value.text.isEmpty)
+                  ? null
+                  : () => _replace(chosen),
+            )
+          : Button(
+              label: 'Ask $agent what failed',
+              primary: true,
+              onPressed: idle ? _askWhatFailed : null,
+            );
+      base = '$agent never sees the value.';
+      neverSees = true;
+      other = replaceable
+          ? (label: 'Ask $agent what failed', run: _askWhatFailed)
+          : null;
+    } else if (derives) {
       primary = Button(
         label: 'Ask $adminName to make it',
         primary: true,
@@ -4513,6 +4798,88 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     // the body; the thumb row keeps Dismiss and the primary.
     final inPage = bareInDock && isPhoneLayout(context);
     final closest = shape.closest;
+    if (held) {
+      return [
+        _fitTile(context, palette, chosen, variables, held: true),
+        const SizedBox(height: Space.m),
+        Container(
+          key: const ValueKey('secret-already-has'),
+          padding: const EdgeInsets.all(Space.m),
+          decoration: BoxDecoration(
+            color: palette.hover,
+            borderRadius: BorderRadius.circular(Radii.control),
+          ),
+          child: Text(
+            proseCodes(
+              replaceable
+                  ? '$agent already has ${chosen.name}, so giving it again '
+                        'hands over the same value. If it may be expired or '
+                        'missing a permission, paste a new one. If not, ask '
+                        '$agent what failed.'
+                  : '$agent already has ${chosen.name}, so giving it again '
+                        'hands over the same value. Ask $agent what failed.',
+            ),
+            style: type.body.copyWith(color: palette.textMuted),
+          ),
+        ),
+        const SizedBox(height: Space.m),
+        if (replaceable) ...[
+          if (opensLink(request)) ...[
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: LinkDrag(
+                url: Uri.parse(link),
+                label: 'Get a new one on ${request.linkHost}',
+                child: Button(
+                  label: 'Get a new one on ${request.linkHost}',
+                  filled: true,
+                  onPressed: () =>
+                      unawaited(openLink(context, Uri.parse(link))),
+                ),
+              ),
+            ),
+            const SizedBox(height: Space.m),
+          ],
+          ..._valueFields(
+            context,
+            palette,
+            values: replacing,
+            label: (name) => 'New value for $name',
+            paste: 'Paste it here',
+          ),
+        ],
+        if (inPage && other != null) ...[
+          SizedBox(
+            height: 50,
+            child: Button(
+              label: other.label,
+              filled: true,
+              onPressed: idle ? other.run : null,
+            ),
+          ),
+          const SizedBox(height: Space.m),
+        ],
+        CardAnswerBlock(
+          focus: _commentFocus,
+          field: (_) => _commentField(agent),
+          row: _row(
+            agent,
+            base: base,
+            neverSees: neverSees,
+            values: replaceable,
+            pasting: replacing,
+            second: other == null || inPage
+                ? null
+                : Button(
+                    label: other.label,
+                    filled: true,
+                    onPressed: idle ? other.run : null,
+                  ),
+            primary: primary,
+          ),
+        ),
+      ];
+    }
     return [
       if (showsLink) ...[
         Align(
@@ -4628,18 +4995,38 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     BuildContext context,
     Palette palette,
     SecretInfo secret,
-    List<String> variables,
-  ) {
+    List<String> variables, {
+    bool held = false,
+  }) {
     final type = TypeScale.of(context);
     final sets = [for (final variable in secret.variables) variable.name];
     // At large text, Add a new one goes under the name, which takes the
     // tile's width rather than breaking a letter to a line beside it.
     final stacked = largeText(context);
-    final addNew = Button(
-      label: 'Add a new one',
-      filled: true,
-      onPressed: _deciding ? null : _addNew,
-    );
+    final Widget addNew = held
+        ? Container(
+            key: const ValueKey('secret-has-it'),
+            padding: const EdgeInsets.symmetric(
+              horizontal: Space.s,
+              vertical: 2,
+            ),
+            decoration: BoxDecoration(
+              color: palette.hover,
+              borderRadius: BorderRadius.circular(Radii.control),
+            ),
+            child: Text(
+              '$_agentName has it',
+              style: type.caption.copyWith(
+                color: palette.text,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          )
+        : Button(
+            label: 'Add a new one',
+            filled: true,
+            onPressed: _deciding ? null : _addNew,
+          );
     return Container(
       key: const ValueKey('secret-fit-tile'),
       padding: const EdgeInsets.symmetric(
@@ -4850,19 +5237,26 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     Color? baseColor,
     bool neverSees = false,
     bool values = false,
+    List<_VariableEdit>? pasting,
     Widget? second,
     Widget? primary,
   }) => ListenableBuilder(
     listenable: Listenable.merge([
       _comment,
-      for (final value in _values) value.value,
+      for (final value in pasting ?? _values) value.value,
     ]),
     builder: (context, _) {
       final palette = Palette.of(context);
       final typed = commentTyped(_comment);
+      final edits = pasting ?? _values;
       final pasted =
-          values && _values.any((value) => value.value.text.isNotEmpty);
-      final missing = values ? _missingValues : const <String>[];
+          values && edits.any((value) => value.value.text.isNotEmpty);
+      final missing = values
+          ? [
+              for (final value in edits)
+                if (value.value.text.isEmpty) value.name.text,
+            ]
+          : const <String>[];
       final either = '$agent gets your words either way.';
       final String line;
       var color = baseColor ?? palette.textFaint;

@@ -1,22 +1,32 @@
 // An agent's checklist: its goals and items, as the Checklist extension's
 // panel shows them.
+import 'dart:async' show Timer, scheduleMicrotask;
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/rendering.dart' show CustomSemanticsAction;
-import 'package:flutter/services.dart' show KeyDownEvent, LogicalKeyboardKey;
+import 'package:flutter/services.dart'
+    show HardwareKeyboard, KeyDownEvent, KeyRepeatEvent, LogicalKeyboardKey;
+import 'package:fixnum/fixnum.dart' show Int64;
 import 'package:flutter/widgets.dart';
 
 import 'agent_menu.dart' show showFloating;
 import 'characters/character.dart';
+import 'checklist_chain.dart' show ChecklistChain, chainStepWords;
 import 'checklist_reply.dart' show ChecklistReply;
 import 'open_place.dart' show OpenItem, openTarget;
+import 'pinned_agents.dart' show PointerMenuItem, showPointerMenu;
 import 'backend.dart';
 import 'controls.dart';
+import 'copy_button.dart' show copiedFor, copyCode;
 import 'find.dart';
 import 'forms.dart' show FormFrame;
 import 'highlights.dart';
 import 'identity.dart';
 import 'mobile/metrics.dart';
+import 'mobile/back.dart' show BackHandle, CallbackBackToken, PhoneBack;
+import 'mobile/device.dart' show hardwareKeyboard;
 import 'mobile/input.dart' show InputKind;
 import 'mobile/popover.dart' show popoverHere, presentPopover;
 import 'mobile/presentation.dart' show SheetAction, showActions, showPanel;
@@ -25,7 +35,12 @@ import 'scope.dart';
 import 'state.dart';
 import 'selection.dart';
 import 'extensions.dart';
+import 'panes.dart' show ExpandedPane;
+import 'shortcuts.dart' show keysLabel;
 import 'usage.dart' show formatAge;
+
+part 'checklist_team.dart';
+part 'checklist_wide.dart';
 
 /// The groups a checklist's items are listed in, in this order: what waits
 /// for the person, what's moving, what's stuck on something else, what's
@@ -151,10 +166,6 @@ class _ChecklistViewState extends State<ChecklistView> {
   /// Each item's place, to scroll to it when it's pointed at.
   final _itemKeys = <int, GlobalKey>{};
 
-  /// The item last pointed at, and when: it opens, to its history and a
-  /// reply, when the view gets to it.
-  ({int id, DateTime at})? _opened;
-
   /// What points at items (Needs you's Show in checklist, an agent's
   /// highlight), and the last pointing this view went to.
   ValueNotifier<({List<String> keys, DateTime at})?>? _pointedAt;
@@ -167,18 +178,142 @@ class _ChecklistViewState extends State<ChecklistView> {
   /// The folded groups unfolded.
   final _unfolded = <ChecklistGroup>{};
 
+  /// The item opened, if any: its page beside the list or in its place.
+  int? _page;
+
+  /// The item the keys' highlight is on (J and K, or Down and Up).
+  int? _highlight;
+
+  /// Whether the item opened, if any, is in the list's place, as last
+  /// laid out.
+  var _pageInPlace = false;
+
+  /// Whether, expanded, it has taken the keys yet: once each time.
+  var _tookKeys = false;
+
+  /// Expanded, the board in place of the list.
+  var _board = false;
+
+  /// The items as listed, folded groups left out: where the keys move.
+  var _visible = const <ChecklistItem>[];
+
+  void _open(int id) {
+    setState(() {
+      _page = id;
+      _highlight = id;
+    });
+    _focus.requestFocus();
+  }
+
+  void _closePage() {
+    setState(() => _page = null);
+    _focus.requestFocus();
+  }
+
+  /// Moves the highlight [by] items, into view.
+  void _step(int by) {
+    if (_visible.isEmpty) return;
+    final at = _visible.indexWhere((item) => item.id == _highlight);
+    final next = at < 0
+        ? (by > 0 ? 0 : _visible.length - 1)
+        : (at + by).clamp(0, _visible.length - 1);
+    final id = _visible[next].id;
+    setState(() => _highlight = id);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final place = _itemKeys[id]?.currentContext;
+      if (mounted && place != null) {
+        Scrollable.ensureVisible(
+          place,
+          alignmentPolicy: by > 0
+              ? ScrollPositionAlignmentPolicy.keepVisibleAtEnd
+              : ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+        );
+      }
+    });
+  }
+
+  /// The list's own keys, while it has the focus itself (not a field in
+  /// an opened item): J and K or Down and Up move, Enter opens, Esc goes
+  /// back (from an opened item, then from a goal shown alone), and, while
+  /// expanded, ⌘B switches between the list and the board.
+  KeyEventResult _key(
+    FocusNode node,
+    KeyEvent event, {
+    required bool expanded,
+  }) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    // A reply being typed keeps its keys, Esc too.
+    if (typingInField()) return KeyEventResult.ignored;
+    if (key == LogicalKeyboardKey.escape && event is KeyDownEvent) {
+      if (_page != null) {
+        _closePage();
+        return KeyEventResult.handled;
+      }
+      if (_goal != null) {
+        _filter(null);
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    final keys = HardwareKeyboard.instance;
+    final primary =
+        defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.iOS
+        ? keys.isMetaPressed
+        : keys.isControlPressed;
+    if (primary) {
+      if (key == LogicalKeyboardKey.keyB && expanded) {
+        setState(() => _board = !_board);
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (!_focus.hasPrimaryFocus) return KeyEventResult.ignored;
+    if (keys.isAltPressed || keys.isShiftPressed) {
+      return KeyEventResult.ignored;
+    }
+    if (key == LogicalKeyboardKey.keyJ || key == LogicalKeyboardKey.arrowDown) {
+      _step(1);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.keyK || key == LogicalKeyboardKey.arrowUp) {
+      _step(-1);
+      return KeyEventResult.handled;
+    }
+    if ((key == LogicalKeyboardKey.enter ||
+            key == LogicalKeyboardKey.numpadEnter) &&
+        _highlight != null &&
+        _visible.any((item) => item.id == _highlight)) {
+      _open(_highlight!);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
   /// The item at the top of the view as the checklist changed, and how far
   /// down the view it was: put back there once laid out, so what the
   /// person reads doesn't move as a group above it grows.
   ({int id, double top})? _anchor;
 
+  /// This device's record, which says whether a lead's checklist shows
+  /// its team's.
+  ValueNotifier<Presentation>? _presentation;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final pointedAt = AppScope.of(context).highlights.pointedAt;
+    final backend = AppScope.of(context);
+    final pointedAt = backend.highlights.pointedAt;
     if (pointedAt != _pointedAt) {
       _pointedAt?.removeListener(_pointed);
       _pointedAt = pointedAt..addListener(_pointed);
+    }
+    if (backend.presentation != _presentation) {
+      _presentation?.removeListener(_pointed);
+      _presentation = backend.presentation..addListener(_pointed);
     }
   }
 
@@ -202,9 +337,11 @@ class _ChecklistViewState extends State<ChecklistView> {
       final item = _order.where((item) => item.id == id).firstOrNull;
       if (item == null) return;
       final group = groupOf(item);
-      if (group.folds && !_unfolded.contains(group)) {
-        setState(() => _unfolded.add(group));
-      }
+      setState(() {
+        _unfolded.add(group);
+        // An item opened in the list's place gives way to the list.
+        if (_pageInPlace) _page = null;
+      });
       final index = _order.indexOf(item);
       _goTo(
         id,
@@ -226,6 +363,7 @@ class _ChecklistViewState extends State<ChecklistView> {
   @override
   void dispose() {
     _pointedAt?.removeListener(_pointed);
+    _presentation?.removeListener(_pointed);
     _find.dispose();
     _scroll.dispose();
     _focus.dispose();
@@ -246,7 +384,6 @@ class _ChecklistViewState extends State<ChecklistView> {
       final id = int.tryParse(key.substring(prefix.length));
       if (id != null && ids.contains(id)) {
         _wentTo = pointed.at;
-        _opened = (id: id, at: pointed.at);
         return id;
       }
     }
@@ -257,21 +394,29 @@ class _ChecklistViewState extends State<ChecklistView> {
   /// built yet (far down a long list) is near [fraction] of the way: the
   /// view goes there first and looks again.
   void _goTo(int id, double fraction, {int tries = 4, bool glow = true}) {
+    // Glowing as it comes into view: what pointed at it glowed it before
+    // the checklist was there (a phone's page still sliding in), when no
+    // one could see it.
+    void glowIt() {
+      final agent = AppScope.of(context).workspace.agent(widget.agentId);
+      AppScope.of(context).highlights.glow(
+        'checklist_item:${widget.agentId}#$id',
+        [agentColor(agent?.color ?? 'slate')],
+      );
+    }
+
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scroll.hasClients) return;
+      if (!mounted) return;
+      // Opened in the list's place: its page glows.
+      if (!_scroll.hasClients) {
+        if (glow && _page == id) glowIt();
+        return;
+      }
       final place = _itemKeys[id]?.currentContext;
       if (place != null) {
         Scrollable.ensureVisible(place, alignment: 0.2);
         // Found (⌘F): it's marked, not glowed.
-        if (!glow) return;
-        // Glowing as it comes into view: what pointed at it glowed it
-        // before the checklist was there (a phone's page still sliding
-        // in), when no one could see it.
-        final agent = AppScope.of(context).workspace.agent(widget.agentId);
-        AppScope.of(context).highlights.glow(
-          'checklist_item:${widget.agentId}#$id',
-          [agentColor(agent?.color ?? 'slate')],
-        );
+        if (glow) glowIt();
         return;
       }
       if (tries == 0) return;
@@ -330,8 +475,28 @@ class _ChecklistViewState extends State<ChecklistView> {
     final palette = Palette.of(context);
     final checklist = widget.checklist;
     final now = widget.now ?? DateTime.now();
-    final store = AppScope.of(context).workspace;
+    final backend = AppScope.of(context);
+    final store = backend.workspace;
     final agent = store.agent(widget.agentId);
+    // A lead's checklist: its own items, or its whole team's.
+    final leads = leadsOthers(store.workspace, widget.agentId);
+    final team = leads && showsTeam(backend, widget.agentId);
+    final scope = leads ? _ScopeSwitch(lead: widget.agentId, team: team) : null;
+    if (team) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _SwitchBar(scope: scope),
+          Expanded(
+            child: _TeamChecklistView(
+              key: ValueKey(widget.agentId),
+              lead: widget.agentId,
+              now: widget.now,
+            ),
+          ),
+        ],
+      );
+    }
     final goals = checklist.goals;
     if (_goal != null && !goals.any((goal) => goal.id == _goal)) _goal = null;
     // An item pointed at (Show in checklist) shows, its group unfolded and
@@ -342,6 +507,9 @@ class _ChecklistViewState extends State<ChecklistView> {
       if (_goal != null && item.goal != _goal) _goal = null;
       final group = groupOf(item);
       if (group.folds) _unfolded.add(group);
+      // Opened, to its history and a reply.
+      _page = pointed;
+      _highlight = pointed;
     }
     final goal = goals.where((goal) => goal.id == _goal).firstOrNull;
     final goalById = {for (final goal in goals) goal.id: goal};
@@ -372,6 +540,11 @@ class _ChecklistViewState extends State<ChecklistView> {
         child: ListView(
           padding: const EdgeInsets.fromLTRB(Space.s, 0, Space.s, Space.l),
           children: [
+            if (scope != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: Space.s),
+                child: Align(alignment: Alignment.centerLeft, child: scope),
+              ),
             if (goalsView != null) ScrolledSelection(child: goalsView),
             Padding(
               padding: const EdgeInsets.fromLTRB(Space.s, Space.m, Space.s, 0),
@@ -448,18 +621,57 @@ class _ChecklistViewState extends State<ChecklistView> {
       _goTo(pointed, order.length < 2 ? 0 : index / (order.length - 1));
     }
     final highlights = AppScope.of(context).highlights;
+    final expanded =
+        context.findAncestorWidgetOfExactType<ExpandedPane>() != null;
+    // Expanded, its keys work at once (⌘B, J and K), with nothing clicked.
+    if (expanded && !_tookKeys) {
+      _tookKeys = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_focus.hasFocus) _focus.requestFocus();
+      });
+    } else if (!expanded) {
+      _tookKeys = false;
+    }
+    final waiting = grouped[ChecklistGroup.waiting]!;
+    final parked = grouped[ChecklistGroup.parked]!;
+    final done = grouped[ChecklistGroup.done]!;
+    _visible = [
+      for (final item in order)
+        if (!groupOf(item).folds || _unfolded.contains(groupOf(item))) item,
+    ];
+    final page = _page == null
+        ? null
+        : checklist.items.where((item) => item.id == _page).firstOrNull;
+    if (page == null) _page = null;
+    int foundIn(ChecklistGroup group) {
+      final query = _find.marks.value.query.toLowerCase();
+      if (_unfolded.contains(group) || query.isEmpty) return 0;
+      return grouped[group]!
+          .where((item) => _findText(item).toLowerCase().contains(query))
+          .length;
+    }
+
+    void toggle(ChecklistGroup group) => setState(
+      () => _unfolded.contains(group)
+          ? _unfolded.remove(group)
+          : _unfolded.add(group),
+    );
     // Selected where the pointer is at any zoom, however far it's
     // scrolled (ScrolledSelection), each item and heading on its own.
     // Copied, each item's lines on lines of their own, and the next item
-    // on a line after it. Keyed by item and group: an item that changes
-    // group starts fresh in its new place, easing in.
-    Widget item(ChecklistItem item, ChecklistGroup group) => ScrolledSelection(
+    // on a line after it.
+    Widget item(
+      ChecklistItem item,
+      ChecklistGroup group, {
+      required bool wide,
+    }) => ScrolledSelection(
       key: ValueKey(item.id),
       child: CopyShape(
         lines: true,
         trail: '\n',
-        // Kept as the item changes group, so a glow for the change plays
-        // on at once; what's under it starts fresh in the new group.
+        // Kept as the item changes group, so a glow for the change
+        // plays on at once; what's under it starts fresh in the new
+        // group, easing in.
         child: Glow(
           store: highlights,
           matches: (key) =>
@@ -472,15 +684,26 @@ class _ChecklistViewState extends State<ChecklistView> {
               key: _itemKeys.putIfAbsent(item.id, GlobalKey.new),
               find: _find,
               itemKey: item.id,
-              child: _Item(
-                item: item,
-                group: group,
-                store: store,
-                agentId: widget.agentId,
-                now: now,
-                goal: goalById[item.goal],
-                openedAt: _opened?.id == item.id ? _opened?.at : null,
-              ),
+              child: wide
+                  ? _WideRow(
+                      item: item,
+                      group: group,
+                      store: store,
+                      agentId: widget.agentId,
+                      now: now,
+                      goal: goalById[item.goal],
+                      highlighted: _highlight == item.id || _page == item.id,
+                      onOpen: () => _open(item.id),
+                    )
+                  : _Item(
+                      item: item,
+                      group: group,
+                      store: store,
+                      agentId: widget.agentId,
+                      now: now,
+                      highlighted: _highlight == item.id,
+                      onOpen: () => _open(item.id),
+                    ),
             ),
           ),
         ),
@@ -527,7 +750,6 @@ class _ChecklistViewState extends State<ChecklistView> {
       ),
     );
     Widget folded(ChecklistGroup group, String summary) {
-      final items = grouped[group]!;
       final open = _unfolded.contains(group);
       return Container(
         margin: const EdgeInsets.only(top: Space.s),
@@ -539,12 +761,10 @@ class _ChecklistViewState extends State<ChecklistView> {
           button: true,
           expanded: open,
           child: Pressable(
-            onTap: () => setState(
-              () => open ? _unfolded.remove(group) : _unfolded.add(group),
-            ),
+            onTap: () => toggle(group),
             builder: (context, hovered) => Container(
               constraints: BoxConstraints(
-                minHeight: isPhoneLayout(context) ? Touch.target : 32,
+                minHeight: touchFirst(context) ? Touch.target : 32,
               ),
               padding: const EdgeInsets.symmetric(
                 horizontal: Space.s,
@@ -570,18 +790,8 @@ class _ChecklistViewState extends State<ChecklistView> {
                     // Folded while a find has matches in it: how many.
                     child: ValueListenableBuilder(
                       valueListenable: _find.marks,
-                      builder: (context, marks, _) {
-                        final query = marks.query.toLowerCase();
-                        final found = open || query.isEmpty
-                            ? 0
-                            : items
-                                  .where(
-                                    (item) =>
-                                        _findText(item)
-                                            .toLowerCase()
-                                            .contains(query),
-                                  )
-                                  .length;
+                      builder: (context, _, _) {
+                        final found = foundIn(group);
                         return Text(
                           found == 0 ? summary : '$summary · $found found',
                           maxLines: 1,
@@ -601,120 +811,291 @@ class _ChecklistViewState extends State<ChecklistView> {
       );
     }
 
-    final waiting = grouped[ChecklistGroup.waiting]!;
-    final parked = grouped[ChecklistGroup.parked]!;
-    final done = grouped[ChecklistGroup.done]!;
+    Widget dayHeading(DateTime day, {required bool wide}) => ScrolledSelection(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          wide ? Space.l + Space.xl + Space.s : Space.s,
+          Space.s,
+          Space.s,
+          Space.xs,
+        ),
+        child: Text(
+          dayLabel(day, now),
+          style: caption.copyWith(
+            color: palette.textFaint,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+      ),
+    );
+    final top = <Widget>[
+      if (goalsView != null) ScrolledSelection(child: goalsView),
+      if (goal != null)
+        _GoalFilter(
+          goal: goal,
+          items: shown.length,
+          store: store,
+          onShowAll: () => _filter(null),
+        ),
+      if (shown.isEmpty)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(Space.s, Space.m, Space.s, 0),
+          child: Text(
+            'No items for this goal yet.',
+            style: TypeScale.of(context).body
+                .copyWith(color: palette.textFaint),
+          ),
+        ),
+    ];
+    // What holds up the team's items, after what waits on the person.
+    final holdingUp = checklist.holdingUp.isEmpty
+        ? null
+        : ScrolledSelection(
+            child: _HoldingUp(
+              holdingUp: checklist.holdingUp,
+              agentId: widget.agentId,
+              store: store,
+            ),
+          );
+    // Narrow: two-line rows under plain headings, what waits for the
+    // person in a tinted box.
+    Widget narrowList() => ListView(
+      key: _list,
+      controller: _scroll,
+      padding: const EdgeInsets.fromLTRB(Space.s, 0, Space.s, Space.l),
+      children: [
+        ...top,
+        if (waiting.isNotEmpty) ...[
+          heading(ChecklistGroup.waiting, waiting.length),
+          // One tinted box: what waits on the person, apart.
+          Container(
+            padding: const EdgeInsets.all(Space.xs),
+            decoration: BoxDecoration(
+              color: palette.signal.withValues(alpha: 0.06),
+              border: Border.all(color: palette.signal.withValues(alpha: 0.4)),
+              borderRadius: BorderRadius.circular(Radii.panel),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final waits in waiting)
+                  item(waits, ChecklistGroup.waiting, wide: false),
+              ],
+            ),
+          ),
+        ],
+        ?holdingUp,
+        for (final group in [
+          ChecklistGroup.inProgress,
+          ChecklistGroup.blocked,
+          ChecklistGroup.open,
+        ])
+          if (grouped[group]!.isNotEmpty) ...[
+            heading(group, grouped[group]!.length),
+            for (final each in grouped[group]!) item(each, group, wide: false),
+          ],
+        if (parked.isNotEmpty) ...[
+          folded(ChecklistGroup.parked, parkedSummary(parked, now)),
+          if (_unfolded.contains(ChecklistGroup.parked))
+            for (final each in parked)
+              item(each, ChecklistGroup.parked, wide: false),
+        ],
+        if (done.isNotEmpty) ...[
+          folded(ChecklistGroup.done, doneSummary(done, now)),
+          if (_unfolded.contains(ChecklistGroup.done))
+            for (final day in days) ...[
+              dayHeading(day, wide: false),
+              for (final each in doneDays[day]!)
+                item(each, ChecklistGroup.done, wide: false),
+            ],
+        ],
+        if (goals.isEmpty) addGoalButton(),
+      ],
+    );
+    // Wide: one-line rows under bands that hold at the top while their
+    // rows scroll under them.
+    Widget wideList() {
+      Widget section(ChecklistGroup group, List<Widget> rows, Widget band) =>
+          SliverMainAxisGroup(
+            slivers: [
+              PinnedHeaderSliver(child: ScrolledSelection(child: band)),
+              SliverList.list(children: rows),
+            ],
+          );
+      return CustomScrollView(
+        key: _list,
+        controller: _scroll,
+        slivers: [
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: Space.s),
+            sliver: SliverList.list(children: top),
+          ),
+          const SliverToBoxAdapter(child: SizedBox(height: Space.s)),
+          for (final group in [
+            ChecklistGroup.waiting,
+            ChecklistGroup.inProgress,
+            ChecklistGroup.blocked,
+            ChecklistGroup.open,
+          ]) ...[
+            if (grouped[group]!.isNotEmpty)
+              section(group, [
+                for (final each in grouped[group]!)
+                  item(each, group, wide: true),
+              ], _Band(group: group, count: grouped[group]!.length)),
+            if (group == ChecklistGroup.waiting && holdingUp != null)
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(
+                  Space.s,
+                  0,
+                  Space.s,
+                  Space.s,
+                ),
+                sliver: SliverToBoxAdapter(child: holdingUp),
+              ),
+          ],
+          if (parked.isNotEmpty)
+            section(
+              ChecklistGroup.parked,
+              [
+                if (_unfolded.contains(ChecklistGroup.parked))
+                  for (final each in parked)
+                    item(each, ChecklistGroup.parked, wide: true),
+              ],
+              ValueListenableBuilder(
+                valueListenable: _find.marks,
+                builder: (context, _, _) => _Band(
+                  group: ChecklistGroup.parked,
+                  count: parked.length,
+                  summary: parkedSummary(parked, now),
+                  open: _unfolded.contains(ChecklistGroup.parked),
+                  onToggle: () => toggle(ChecklistGroup.parked),
+                  found: foundIn(ChecklistGroup.parked),
+                ),
+              ),
+            ),
+          if (done.isNotEmpty)
+            section(
+              ChecklistGroup.done,
+              [
+                if (_unfolded.contains(ChecklistGroup.done))
+                  for (final day in days) ...[
+                    dayHeading(day, wide: true),
+                    for (final each in doneDays[day]!)
+                      item(each, ChecklistGroup.done, wide: true),
+                  ],
+              ],
+              ValueListenableBuilder(
+                valueListenable: _find.marks,
+                builder: (context, _, _) => _Band(
+                  group: ChecklistGroup.done,
+                  count: done.length,
+                  summary: doneSummary(done, now),
+                  open: _unfolded.contains(ChecklistGroup.done),
+                  onToggle: () => toggle(ChecklistGroup.done),
+                  found: foundIn(ChecklistGroup.done),
+                ),
+              ),
+            ),
+          if (goals.isEmpty)
+            SliverPadding(
+              padding: const EdgeInsets.symmetric(horizontal: Space.s),
+              sliver: SliverToBoxAdapter(child: addGoalButton()),
+            ),
+          const SliverToBoxAdapter(child: SizedBox(height: Space.l)),
+        ],
+      );
+    }
+
     return FindScope(
       target: _find,
       child: Focus(
         focusNode: _focus,
-        // Esc shows every item again while a goal's alone show.
-        onKeyEvent: (_, event) {
-          if (_goal != null &&
-              event is KeyDownEvent &&
-              event.logicalKey == LogicalKeyboardKey.escape) {
-            _filter(null);
-            return KeyEventResult.handled;
-          }
-          return KeyEventResult.ignored;
-        },
-        child: ListView(
-          key: _list,
-          controller: _scroll,
-          padding: const EdgeInsets.fromLTRB(Space.s, 0, Space.s, Space.l),
-          children: [
-            if (goalsView != null) ScrolledSelection(child: goalsView),
-            if (goal != null)
-              _GoalFilter(
-                goal: goal,
-                items: shown.length,
-                store: store,
-                onShowAll: () => _filter(null),
-              ),
-            if (shown.isEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(
-                  Space.s,
-                  Space.m,
-                  Space.s,
-                  0,
-                ),
-                child: Text(
-                  'No items for this goal yet.',
-                  style: TypeScale.of(context).body
-                      .copyWith(color: palette.textFaint),
-                ),
-              ),
-            if (checklist.holdingUp.isNotEmpty)
-              ScrolledSelection(
-                child: _HoldingUp(
-                  holdingUp: checklist.holdingUp,
-                  agentId: widget.agentId,
-                  store: store,
-                ),
-              ),
-            if (waiting.isNotEmpty) ...[
-              heading(ChecklistGroup.waiting, waiting.length),
-              // One tinted box: what waits on the person, apart.
-              Container(
-                padding: const EdgeInsets.all(Space.xs),
-                decoration: BoxDecoration(
-                  color: palette.signal.withValues(alpha: 0.06),
-                  border: Border.all(
-                    color: palette.signal.withValues(alpha: 0.4),
-                  ),
-                  borderRadius: BorderRadius.circular(Radii.panel),
-                ),
-                child: Column(
+        onKeyEvent: (node, event) => _key(node, event, expanded: expanded),
+        // A click in it gives it the keys, unless a field in it has them.
+        child: Listener(
+          behavior: HitTestBehavior.translucent,
+          onPointerDown: (_) {
+            if (!_focus.hasFocus) _focus.requestFocus();
+          },
+          // A drag across it starts a selection in the pane's area, which
+          // takes the keys: they come back once it's let go.
+          onPointerUp: (_) => scheduleMicrotask(() {
+            if (mounted && !_focus.hasFocus) _focus.requestFocus();
+          }),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final width = constraints.maxWidth;
+              final board = expanded && _board;
+              Widget list = board
+                  // Cards are things to open, not words to select: a drag
+                  // across them selects nothing.
+                  ? SelectionContainer.disabled(
+                      child: _Board(
+                        grouped: grouped,
+                        goals: goalById,
+                        agentId: widget.agentId,
+                        store: store,
+                        now: now,
+                        onOpen: _open,
+                      ),
+                    )
+                  // At accessibility text sizes the words need the room:
+                  // two-line rows, whatever the width.
+                  : _listWidth(context, width, opened: page != null) >=
+                            checklistWideRows &&
+                        MediaQuery.textScalerOf(context).scale(1) <= 1.3
+                  ? wideList()
+                  : narrowList();
+              if (expanded || scope != null) {
+                list = Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    for (final waits in waiting)
-                      item(waits, ChecklistGroup.waiting),
-                  ],
-                ),
-              ),
-            ],
-            for (final group in [
-              ChecklistGroup.inProgress,
-              ChecklistGroup.blocked,
-              ChecklistGroup.open,
-            ])
-              if (grouped[group]!.isNotEmpty) ...[
-                heading(group, grouped[group]!.length),
-                for (final each in grouped[group]!) item(each, group),
-              ],
-            if (parked.isNotEmpty) ...[
-              folded(ChecklistGroup.parked, parkedSummary(parked, now)),
-              if (_unfolded.contains(ChecklistGroup.parked))
-                for (final each in parked) item(each, ChecklistGroup.parked),
-            ],
-            if (done.isNotEmpty) ...[
-              folded(ChecklistGroup.done, doneSummary(done, now)),
-              if (_unfolded.contains(ChecklistGroup.done))
-                for (final day in days) ...[
-                  ScrolledSelection(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(
-                        Space.s,
-                        Space.s,
-                        Space.s,
-                        Space.xs,
-                      ),
-                      child: Text(
-                        dayLabel(day, now),
-                        style: caption.copyWith(
-                          color: palette.textFaint,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
+                    _SwitchBar(
+                      scope: scope,
+                      layout: expanded
+                          ? _LayoutSwitch(
+                              board: _board,
+                              onChanged: (value) =>
+                                  setState(() => _board = value),
+                            )
+                          : null,
                     ),
-                  ),
-                  for (final each in doneDays[day]!)
-                    item(each, ChecklistGroup.done),
+                    Expanded(child: list),
+                  ],
+                );
+              }
+              if (page == null) return list;
+              final beside = _besideList(context, width);
+              _pageInPlace = !beside;
+              final pageView = _ItemPage(
+                key: ValueKey(page.id),
+                item: page,
+                group: groupOf(page),
+                goal: goalById[page.goal],
+                agentId: widget.agentId,
+                store: store,
+                now: now,
+                onBack: _closePage,
+                inPlace: !beside,
+              );
+              if (!beside) {
+                return _InPlaceBack(
+                  agentId: widget.agentId,
+                  itemId: page.id,
+                  onBack: _closePage,
+                  child: pageView,
+                );
+              }
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(flex: 5, child: list),
+                  Container(width: 1, color: palette.hairline),
+                  Expanded(flex: 6, child: pageView),
                 ],
-            ],
-            if (goals.isEmpty) addGoalButton(),
-          ],
+              );
+            },
+          ),
         ),
       ),
     );
@@ -761,7 +1142,6 @@ class _HoldingUp extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final caption = TypeScale.of(context).caption;
-    final phone = isPhoneLayout(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -809,7 +1189,7 @@ class _HoldingUp extends StatelessWidget {
               ),
               builder: (context, hovered) => Container(
                 constraints: BoxConstraints(
-                  minHeight: phone ? Touch.target : 0,
+                  minHeight: touchFirst(context) ? Touch.target : 0,
                 ),
                 padding: const EdgeInsets.symmetric(
                   horizontal: Space.s,
@@ -994,7 +1374,6 @@ class _GoalsState extends State<_Goals> {
     // The goal shown alone stays in sight, folded or not.
     final all = _all || rest.any((goal) => goal.id == widget.filter);
     final caption = TypeScale.of(context).caption;
-    final phone = isPhoneLayout(context);
     Widget row(Goal goal) => _GoalRow(
       key: ValueKey(goal.id),
       goal: goal,
@@ -1042,7 +1421,7 @@ class _GoalsState extends State<_Goals> {
                         onTap: () => addGoal(context, widget.agentId),
                         builder: (context, hovered) => Container(
                           constraints: BoxConstraints(
-                            minHeight: phone ? Touch.target : 24,
+                            minHeight: touchFirst(context) ? Touch.target : 24,
                           ),
                           padding: const EdgeInsets.symmetric(
                             horizontal: Space.xs,
@@ -1075,7 +1454,7 @@ class _GoalsState extends State<_Goals> {
                 onTap: () => setState(() => _all = !all),
                 builder: (context, hovered) => Container(
                   constraints: BoxConstraints(
-                    minHeight: phone ? Touch.target : 0,
+                    minHeight: touchFirst(context) ? Touch.target : 0,
                   ),
                   padding: const EdgeInsets.symmetric(
                     horizontal: Space.s,
@@ -1135,23 +1514,39 @@ class _GoalRow extends StatefulWidget {
 }
 
 class _GoalRowState extends State<_GoalRow> {
-  Future<void> _actions() async {
+  /// Where a mouse last went down on it: a right click's menu opens there.
+  Offset? _pointer;
+
+  /// Its menu: with a pointer, at [at] (global), as the sidebar's are; by
+  /// touch or the keyboard, the actions sheet.
+  Future<void> _actions({Offset? at}) async {
     final goal = widget.goal;
     final finished = _finishedGoal(goal);
-    final action = await showActions<String>(
-      context,
-      title: goal.text,
-      actions: [
-        const SheetAction('Edit…', 'edit'),
-        if (finished)
-          const SheetAction('Reopen', 'reopen')
-        else ...[
-          const SheetAction('Mark done', 'done'),
-          const SheetAction('Drop', 'drop'),
-        ],
-        const SheetAction('Remove…', 'remove', destructive: true),
+    final actions = [
+      const SheetAction('Edit…', 'edit'),
+      if (finished)
+        const SheetAction('Reopen', 'reopen')
+      else ...[
+        const SheetAction('Mark done', 'done'),
+        const SheetAction('Drop', 'drop'),
       ],
-    );
+      const SheetAction('Remove…', 'remove', destructive: true),
+    ];
+    final action = at != null && !touchFirst(context)
+        ? await showPointerMenu<String>(
+            context,
+            at: at,
+            label: goal.text,
+            items: [
+              for (final action in actions)
+                PointerMenuItem(action.label, action.value),
+            ],
+          )
+        : await showActions<String>(
+            context,
+            title: goal.text,
+            actions: actions,
+          );
     if (!mounted || action == null) return;
     final backend = AppScope.of(context);
     final agentId = widget.agentId;
@@ -1210,7 +1605,15 @@ class _GoalRowState extends State<_GoalRow> {
       color: palette.textFaint,
       fontFeatures: const [FontFeature.tabularFigures()],
     );
-    final number = Text('G${goal.id}', style: caption);
+    // Its colour, as on its items' chips.
+    final number = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Dot(color: goalColor(goal.id), size: 6),
+        const SizedBox(width: Space.xs),
+        Text('G${goal.id}', softWrap: false, style: caption),
+      ],
+    );
     final words = Text(
       goal.text,
       style: TypeScale.of(context).body.copyWith(
@@ -1247,44 +1650,68 @@ class _GoalRowState extends State<_GoalRow> {
       },
       child: GestureDetector(
         onLongPress: _actions,
-        child: Pressable(
-          onTap: widget.onTap,
-          onSecondaryTap: _actions,
-          builder: (context, hovered) => Container(
-            constraints: BoxConstraints(minHeight: phone ? Touch.target : 32),
-            padding: const EdgeInsets.symmetric(
-              horizontal: Space.s,
-              vertical: Space.xs,
-            ),
-            decoration: BoxDecoration(
-              color: widget.selected
-                  ? palette.selected
-                  : hovered
-                  ? palette.hover
-                  : null,
-              borderRadius: BorderRadius.circular(Radii.control),
-            ),
-            child: stacked
-                ? Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      SizedBox(width: Space.l + 4, child: number),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [words, progress],
+        child: Listener(
+          onPointerDown: (event) => _pointer =
+              event.kind == PointerDeviceKind.mouse ? event.position : null,
+          child: Pressable(
+            onTap: widget.onTap,
+            onSecondaryTap: () => _actions(at: _pointer),
+            builder: (context, hovered) => Container(
+              constraints: BoxConstraints(
+                minHeight: touchFirst(context) ? Touch.target : 32,
+              ),
+              padding: const EdgeInsets.symmetric(
+                horizontal: Space.s,
+                vertical: Space.xs,
+              ),
+              decoration: BoxDecoration(
+                color: widget.selected
+                    ? palette.selected
+                    : hovered
+                    ? palette.hover
+                    : null,
+                borderRadius: BorderRadius.circular(Radii.control),
+              ),
+              child: stacked
+                  ? Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // At least its column; wider with large text, never broken.
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: Space.l + 14,
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.only(right: Space.s),
+                            child: number,
+                          ),
                         ),
-                      ),
-                    ],
-                  )
-                : Row(
-                    children: [
-                      SizedBox(width: Space.l + 4, child: number),
-                      Expanded(child: words),
-                      const SizedBox(width: Space.s),
-                      progress,
-                    ],
-                  ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [words, progress],
+                          ),
+                        ),
+                      ],
+                    )
+                  : Row(
+                      children: [
+                        // At least its column; wider with large text, never broken.
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: Space.l + 14,
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.only(right: Space.s),
+                            child: number,
+                          ),
+                        ),
+                        Expanded(child: words),
+                        const SizedBox(width: Space.s),
+                        progress,
+                      ],
+                    ),
+            ),
           ),
         ),
       ),
@@ -1538,6 +1965,7 @@ String waitingForYouWords(
   required String checklistAgentId,
   required Workspace workspace,
   required DateTime now,
+  bool onItsPage = false,
 }) {
   String nameOf(String id) =>
       workspace.agents.where((agent) => agent.id == id).firstOrNull?.name ?? id;
@@ -1547,9 +1975,13 @@ String waitingForYouWords(
     final askedMs = item.askedMs != 0
         ? item.askedMs.toInt()
         : item.requests.firstOrNull?.askedMs.toInt() ?? 0;
-    return askedMs == 0
+    final asked = askedMs == 0
         ? '${nameOf(asker)} asked you'
         : '${nameOf(asker)} asked you ${formatAge(askedMs, now)}';
+    final request = item.requests.firstOrNull;
+    return request == null || request.stepsTotal == 0
+        ? asked
+        : '$asked · ${stepsDoneWords(request)}';
   }
   if (item.dismissedMs != 0) {
     return waitingWords(
@@ -1567,14 +1999,15 @@ String waitingForYouWords(
       now: now,
     ).text;
   }
-  return "${nameOf(owner)} hasn't asked you yet. Open it to reply.";
+  return onItsPage
+      ? "${nameOf(owner)} hasn't asked you yet."
+      : "${nameOf(owner)} hasn't asked you yet. Open it to reply.";
 }
 
-/// When and by whom [item] was added, and the goal it serves, for its
-/// opened row: "Added by June today at 10:14 · For G1: Ship 1.4 by Friday".
-String addedLine(
+/// When and by whom [item] was added, under its page's properties:
+/// "Added by June today at 10:14", "Added by you on 3 Dec at 09:02".
+String addedWords(
   ChecklistItem item, {
-  required Goal? goal,
   required WorkspaceStore store,
   required DateTime now,
 }) {
@@ -1584,43 +2017,45 @@ String addedLine(
       : first.author.isEmpty
       ? 'you'
       : store.agent(first.author)?.name ?? first.author;
-  final ms = item.created.toInt();
+  final when = whenWords(item.created.toInt(), now);
+  return by == null ? 'Added $when' : 'Added by $by $when';
+}
+
+/// When [ms] was, to follow a verb: "today at 10:14", "yesterday at
+/// 09:02", "on 26 Nov at 10:14".
+String whenWords(int ms, DateTime now) {
   final time = DateTime.fromMillisecondsSinceEpoch(ms);
   final today = DateTime(now.year, now.month, now.day);
   final day = DateTime(time.year, time.month, time.day);
-  final when = day == today
+  return day == today
       ? 'today ${atTime(ms, now)}'
       : day == DateTime(today.year, today.month, today.day - 1)
       ? 'yesterday at ${logTime(time, now: time)}'
-      : atTime(ms, now);
-  return [
-    by == null ? 'Added $when' : 'Added by $by $when',
-    if (goal != null) 'For G${goal.id}: ${goal.text}',
-  ].join(' · ');
+      : 'on ${atTime(ms, now)}';
 }
 
-class _Item extends StatefulWidget {
+class _Item extends StatelessWidget {
   const _Item({
     required this.item,
     required this.group,
     required this.store,
     required this.now,
+    required this.onOpen,
     this.agentId = '',
-    this.goal,
-    this.openedAt,
+    this.highlighted = false,
+    this.reference,
   });
 
   final ChecklistItem item;
 
+  /// On a team's checklist, whose list it's on ("Pericolo's #287"), first
+  /// on the line under its words in place of its number; its owner's
+  /// face shows whoever that is.
+  final String? reference;
+
   /// The group it's listed in.
   final ChecklistGroup group;
   final WorkspaceStore store;
-
-  /// When it was last pointed at (Show in checklist): it opens then.
-  final DateTime? openedAt;
-
-  /// The goal it serves, if any.
-  final Goal? goal;
 
   /// Whose checklist it is: an item's owning agent when it has no owner.
   final String agentId;
@@ -1628,54 +2063,41 @@ class _Item extends StatefulWidget {
   /// What "now" is, for how long ago it was asked about.
   final DateTime now;
 
-  @override
-  State<_Item> createState() => _ItemState();
-}
+  /// Where the keys' highlight is (J and K), or the item opened.
+  final bool highlighted;
 
-class _ItemState extends State<_Item> {
-  late var _open = widget.openedAt != null;
-
-  @override
-  void didUpdateWidget(_Item old) {
-    super.didUpdateWidget(old);
-    final at = widget.openedAt;
-    if (at != null && at != old.openedAt) _open = true;
-  }
-
-  void _answer(({String agentId, int seq}) question) {
-    final backend = AppScope.of(context);
-    fireAndLog(() async {
-      await backend.selectAgent(question.agentId);
-      backend.reveal.reachSeq(question.agentId, question.seq);
-    }());
-  }
+  /// Opens its page: its history, its properties and a reply.
+  final VoidCallback onOpen;
 
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
-    final item = widget.item;
-    final store = widget.store;
     final finished =
         item.status == ChecklistStatus.CHECKLIST_STATUS_DONE ||
         item.status == ChecklistStatus.CHECKLIST_STATUS_DROPPED;
-    final otherOwner = item.owner.isNotEmpty && item.owner != widget.agentId;
-    final owner = otherOwner ? store.agent(item.owner) : null;
+    final reference = this.reference;
+    final otherOwner =
+        reference != null || (item.owner.isNotEmpty && item.owner != agentId);
+    final ownerId = item.owner.isEmpty ? agentId : item.owner;
+    final owner = otherOwner ? store.agent(ownerId) : null;
     final phone = isPhoneLayout(context);
+    // The owner's face grows with the text, as the mark does.
+    final face = 20 * glyphGrowth(context, size: 20);
     final large = MediaQuery.textScalerOf(context).scale(1) > 1.3;
     final caption = TypeScale.of(context).caption;
-    final waiting = widget.group == ChecklistGroup.waiting;
+    final waiting = group == ChecklistGroup.waiting;
     final question = waiting && _asked(item)
-        ? _questionOf(store, item, widget.agentId)
+        ? _questionOf(store, item, agentId)
         : null;
     final workspace = store.workspace;
     // At most one line under its words: what it waits on, what's being
     // done, or when it comes back.
-    final detail = switch (widget.group) {
+    final detail = switch (group) {
       ChecklistGroup.waiting => waitingForYouWords(
         item,
-        checklistAgentId: widget.agentId,
+        checklistAgentId: agentId,
         workspace: workspace,
-        now: widget.now,
+        now: now,
       ),
       ChecklistGroup.blocked =>
         item.blockedOn.isEmpty &&
@@ -1690,14 +2112,14 @@ class _ItemState extends State<_Item> {
                 reaskAtMs: item.reaskAtMs.toInt(),
                 dismissedMs: item.dismissedMs.toInt(),
                 hasPendingAsk: item.hasPendingAsk,
-                agentId: item.owner.isEmpty ? widget.agentId : item.owner,
-                checklistAgentId: widget.agentId,
+                agentId: item.owner.isEmpty ? agentId : item.owner,
+                checklistAgentId: agentId,
                 workspace: workspace,
-                now: widget.now,
+                now: now,
               ).text,
       ChecklistGroup.parked =>
-        resumesWords(item, widget.now).isNotEmpty
-            ? resumesWords(item, widget.now)
+        resumesWords(item, now).isNotEmpty
+            ? resumesWords(item, now)
             : item.note,
       ChecklistGroup.inProgress => item.note,
       _ => '',
@@ -1709,32 +2131,41 @@ class _ItemState extends State<_Item> {
         fontFeatures: const [FontFeature.tabularFigures()],
       ),
     );
-    // At the largest text on a phone the number leads the detail line.
+    // At the largest text on a phone the number leads the detail line;
+    // where a handoff chain stands comes before the rest.
     final numberUnder = phone && large;
-    final detailText = numberUnder
-        ? ['#${item.id}', if (detail.isNotEmpty) detail].join(' · ')
-        : detail;
+    final step = chainStepWords(item);
+    final detailText = [
+      if (reference != null) reference else if (numberUnder) '#${item.id}',
+      if (step.isNotEmpty) step,
+      if (detail.isNotEmpty) detail,
+    ].join(' · ');
     final answer = question == null
         ? null
         : Button(
             label: 'Answer',
             filled: true,
-            onPressed: () => _answer(question),
+            onPressed: () => _answerQuestion(context, question),
           );
     final row = Semantics(
       container: true,
-      expanded: _open,
-      // Open, its history and a field to reply on it.
+      button: true,
       child: Pressable(
-        onTap: () => setState(() => _open = !_open),
+        onTap: onOpen,
         builder: (context, hovered) => Container(
-          constraints: BoxConstraints(minHeight: phone ? Touch.target : 0),
+          constraints: BoxConstraints(
+            minHeight: touchFirst(context) ? Touch.target : 0,
+          ),
           padding: EdgeInsets.symmetric(
             horizontal: waiting && phone && large ? Space.xs : Space.s,
             vertical: Space.s - 2,
           ),
           decoration: BoxDecoration(
-            color: hovered ? palette.hover : null,
+            color: highlighted
+                ? palette.selected
+                : hovered
+                ? palette.hover
+                : null,
             borderRadius: BorderRadius.circular(Radii.control),
           ),
           child: Row(
@@ -1780,14 +2211,14 @@ class _ItemState extends State<_Item> {
                           const SizedBox(width: Space.s),
                           Unselectable(
                             child: Semantics(
-                              label: owner?.name ?? item.owner,
+                              label: owner?.name ?? ownerId,
                               child: owner == null
-                                  ? const UnknownCharacter(size: 20)
-                                  : AgentCharacter(agent: owner, size: 20),
+                                  ? UnknownCharacter(size: face)
+                                  : AgentCharacter(agent: owner, size: face),
                             ),
                           ),
                         ],
-                        if (!numberUnder) ...[
+                        if (!numberUnder && reference == null) ...[
                           const SizedBox(width: Space.s),
                           Padding(
                             padding: const EdgeInsets.only(top: 2),
@@ -1819,23 +2250,6 @@ class _ItemState extends State<_Item> {
                                 ),
                         ),
                       ),
-                    if (_open) ...[
-                      const SizedBox(height: Space.s),
-                      Unselectable(
-                        child: Text(
-                          addedLine(
-                            item,
-                            goal: widget.goal,
-                            store: store,
-                            now: widget.now,
-                          ),
-                          style: caption.copyWith(color: palette.textFaint),
-                        ),
-                      ),
-                      const SizedBox(height: Space.xs),
-                      for (final update in item.log)
-                        _LogLine(update: update, store: store),
-                    ],
                   ],
                 ),
               ),
@@ -1844,29 +2258,7 @@ class _ItemState extends State<_Item> {
         ),
       ),
     );
-    if (!_open) return row;
-    // Outside the row's press, so a click beside the field doesn't fold it;
-    // under the item's words.
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        row,
-        Padding(
-          padding: const EdgeInsets.fromLTRB(
-            Space.s + 14 + Space.s,
-            Space.xs,
-            Space.s,
-            Space.s,
-          ),
-          child: ChecklistReply(
-            key: ValueKey('reply:${widget.agentId}#${item.id}'),
-            checklistAgentId: widget.agentId,
-            itemId: item.id,
-            owner: item.owner,
-          ),
-        ),
-      ],
-    );
+    return row;
   }
 }
 
@@ -1927,18 +2319,23 @@ class StatusMark extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
+    // Grown with the text at accessibility sizes, as the words beside it.
     return Semantics(
       label: statusLabel(status),
-      child: CustomPaint(
-        size: const Size.square(14),
-        painter: _StatusPainter(
-          status: status,
-          color: switch (status) {
-            ChecklistStatus.CHECKLIST_STATUS_IN_PROGRESS => palette.signal,
-            ChecklistStatus.CHECKLIST_STATUS_DROPPED ||
-            ChecklistStatus.CHECKLIST_STATUS_PARKED => palette.textFaint,
-            _ => palette.textMuted,
-          },
+      child: glyphWithText(
+        context,
+        size: 14,
+        CustomPaint(
+          size: const Size.square(14),
+          painter: _StatusPainter(
+            status: status,
+            color: switch (status) {
+              ChecklistStatus.CHECKLIST_STATUS_IN_PROGRESS => palette.signal,
+              ChecklistStatus.CHECKLIST_STATUS_DROPPED ||
+              ChecklistStatus.CHECKLIST_STATUS_PARKED => palette.textFaint,
+              _ => palette.textMuted,
+            },
+          ),
         ),
       ),
     );
@@ -2051,7 +2448,10 @@ Future<void> showChecklistHelp(BuildContext context, String agentId) {
           _ChecklistHelp(agentId: agentId, close: close, title: false),
     );
   }
-  if (popoverHere(context)) {
+  // A wide Android window's popover answers Back before the pane does.
+  if (popoverHere(context) ||
+      (defaultTargetPlatform == TargetPlatform.android &&
+          touchFirst(context))) {
     return presentPopover<void>(
       context,
       builder: (inner, close) =>
@@ -2062,9 +2462,43 @@ Future<void> showChecklistHelp(BuildContext context, String agentId) {
     context,
     width: 340,
     end: true,
-    builder: (inner, close) =>
-        _ChecklistHelp(agentId: agentId, close: () => close()),
+    builder: (inner, close) => _TakesKeys(
+      child: _ChecklistHelp(agentId: agentId, close: () => close()),
+    ),
   );
+}
+
+/// Takes the keys once shown, from a message box say, so Esc reaches the
+/// floating layer it's in.
+class _TakesKeys extends StatefulWidget {
+  const _TakesKeys({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_TakesKeys> createState() => _TakesKeysState();
+}
+
+class _TakesKeysState extends State<_TakesKeys> {
+  final _node = FocusNode(debugLabel: 'Checklist help');
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _node.requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    _node.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      Focus(focusNode: _node, child: widget.child);
 }
 
 class _ChecklistHelp extends StatelessWidget {
@@ -2110,7 +2544,9 @@ class _ChecklistHelp extends StatelessWidget {
               child: Align(alignment: Alignment.centerLeft, child: lead),
             ),
           ),
-          Expanded(child: Text(words, style: type.body)),
+          Expanded(
+            child: Text(words, style: type.body.copyWith(color: palette.text)),
+          ),
         ],
       ),
     );

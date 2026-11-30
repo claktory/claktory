@@ -137,6 +137,40 @@ fn a_sandbox_comes_up_is_driven_and_goes() {
 
 /// Claktory's browser is on only in a sandbox started with `--browser`,
 /// and stays on across a restart.
+/// `up --web-approval` starts the sandbox's account service with
+/// `--web-approval`, recorded; without it, or with no account service,
+/// it doesn't.
+#[test]
+#[cfg(unix)]
+fn a_sandbox_asked_for_it_runs_its_account_service_with_web_approval() {
+    if !built() {
+        return;
+    }
+    let root = Root(std::env::temp_dir().join(format!("claktory-qa-approval-{}", std::process::id())));
+    let root = root.0.as_path();
+    let (code, json) = qa(root, &["up", "none", "--no-account", "--web-approval"]);
+    assert_eq!(code, 2, "the account service's, which --no-account leaves out: {json}");
+    // The account service's command line, as the process runs.
+    let command_line = |up: &Value| {
+        let folder = Path::new(up["folder"].as_str().expect("folder"));
+        let record: Value = serde_json::from_str(&std::fs::read_to_string(folder.join("sandbox.json")).expect("record")).expect("json");
+        let pid = record["account_pid"].as_i64().expect("an account service").to_string();
+        let ps = Command::new("ps").args(["-ww", "-o", "args=", "-p", &pid]).output().expect("ps");
+        String::from_utf8_lossy(&ps.stdout).into_owned()
+    };
+    let asks = ok(root, &["up", "asks", "--web-approval"]);
+    let plain = ok(root, &["up", "plain"]);
+    assert_eq!((&asks["web_approval"], &plain["web_approval"]), (&Value::Bool(true), &Value::Bool(false)));
+    let serving = command_line(&asks);
+    assert!(serving.contains("claktory-account serve") && serving.contains(" --web-approval"), "{serving}");
+    let serving = command_line(&plain);
+    assert!(serving.contains("claktory-account serve") && !serving.contains("--web-approval"), "{serving}");
+    // Kept across a restart of its factoryd, which leaves the service be.
+    assert_eq!(ok(root, &["restart", "asks"])["web_approval"], true);
+    assert!(command_line(&asks).contains(" --web-approval"));
+    ok(root, &["down", "asks", "plain"]);
+}
+
 #[test]
 fn only_a_sandbox_asked_for_it_has_the_browser() {
     if !built() {

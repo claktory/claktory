@@ -18,9 +18,13 @@
 //! or is affected (`Relevance`), and to tell the person only then. Other
 //! agents with it on can look, but aren't told. When no agent can take an
 //! alert that matters to Claktory, Claktory notifies the person itself.
+//! Each computer agents are placed on is checked against the same lines as
+//! it answers (`computers_sampled`), and every computer's numbers are kept
+//! over time for charts (`series`).
 
 mod disk;
 pub(crate) mod sample;
+pub(crate) mod series;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -72,7 +76,7 @@ static MANIFEST: Manifest = Manifest {
 
 const PROMPT: &str = "## Resources
 
-The resources tool shows how this machine and Claktory use its processors, memory and disk: the whole machine, Claktory's own processes (its backend and app, agents' background tasks and monitors' watches), the other programs using the most memory, and what Claktory's data and projects take on disk. Claktory samples it every minute and tells you when memory or disk runs low, or when a process no agent's task owns has used a full processor core for over an hour. Each alert says whether Claktory causes it or is affected by it. Only then look into it with the tool and tell the person what you found and what they could do, unless they told you they don't want to hear about it (check your preferences first); otherwise just note it. Never stop, kill or delete anything yourself unless the person asks you to, and never change the system, its disks or virtual machines to make room or keep it running: tell the person what they could do.
+The resources tool shows how this machine and Claktory use its processors, memory and disk: the whole machine, Claktory's own processes (its backend and app, agents' background tasks and monitors' watches), the other programs using the most memory, and what Claktory's data and projects take on disk. Claktory samples it every minute and tells you when memory or disk runs low, or when a process no agent's task owns has used a full processor core for over an hour; it does the same for each computer agents are placed on (memory, processors and disk), which the tool also shows. Each alert says whether Claktory causes it or is affected by it. Only then look into it with the tool and tell the person what you found and what they could do, unless they told you they don't want to hear about it (check your preferences first); otherwise just note it. Never stop, kill or delete anything yourself unless the person asks you to, and never change the system, its disks or virtual machines to make room or keep it running: tell the person what they could do.
 ";
 
 /// Its prompt for an agent that isn't an admin agent: it isn't told.
@@ -81,7 +85,7 @@ const PROMPT_LOOK: &str = "## Resources
 The resources tool shows how this machine and Claktory use its processors, memory and disk: the whole machine, Claktory's own processes (its backend and app, agents' background tasks and monitors' watches), the other programs using the most memory, and what Claktory's data and projects take on disk. Use it when the machine matters to your task. Rivet watches the machine's health and tells the person when memory or disk runs short, so you aren't told; raise it only when it blocks your own work or you caused it. Never stop, kill or delete anything yourself unless the person asks you to.
 ";
 
-const ABOUT: &str = "How this machine and Claktory use its resources, in a few lines: processors, memory, swap and free disk; Claktory's processes; the other programs using the most memory; alerts in effect. `detail`: \"processes\" (every process group of Claktory's and the top others), \"disk\" (each volume, and what Claktory's data, agents and projects take) or \"history\" (the last hour, every 5 minutes). `clear_cache`: the path of a build cache (shown under detail \"disk\") to clear now, only when the person asks: it's moved aside and deleted, and the next build there is cold. `computer`: the id or name of a computer agents are placed on, for its numbers as it last reported them (about once a minute while it's connected) instead of this machine's.";
+const ABOUT: &str = "How this machine and Claktory use its resources, in a few lines: processors, memory, swap and free disk; Claktory's processes; the other programs using the most memory; alerts in effect. `detail`: \"processes\" (every process group of Claktory's and the top others), \"disk\" (each volume, and what Claktory's data, agents and projects take) or \"history\" (the last hour, every 5 minutes). `clear_cache`: the path of a build cache (shown under detail \"disk\") to clear now, only when the person asks: it's moved aside and deleted, and the next build there is cold. `computer`: the id or name of a computer agents are placed on, for its numbers as it last reported them (about once a minute while it's connected) instead of this machine's; with detail \"history\", its last hour. `heavy_slots` with `computer`: how many of its agents' heavy jobs (builds, test suites) that computer runs at once, 1 to 64, or 0 for automatic (one for every 6 of its cores), only when the person asks; this machine's is resources.heavy_slots in the settings file.";
 
 /// Check for updates now, as Settings' button does.
 pub(crate) const UPDATES_TOOL: &str = "updates_check";
@@ -191,6 +195,21 @@ struct Now {
     /// The last save of `alerts` to factory.db failed: the next sample
     /// saves them again.
     unkept: bool,
+    /// Each connected computer agents are placed on, by its id.
+    computers: HashMap<String, Watch>,
+}
+
+/// A computer agents are placed on, checked against the same lines as this
+/// one as it answers: its crossings, what it was told that still holds, and
+/// when it was last told anything (`COMPUTER_ALERTS`).
+#[derive(Default)]
+struct Watch {
+    ram: Crossing,
+    cpu: Crossing,
+    /// By volume, as Claktory names it.
+    disks: HashMap<String, Crossing>,
+    alerts: Vec<(String, String)>,
+    told: VecDeque<i64>,
 }
 
 pub(crate) struct State {
@@ -202,6 +221,7 @@ pub(crate) struct State {
     now: Mutex<Now>,
     /// The last sample of each computer agents are placed on.
     pub(crate) computers: crate::computers::resources::Samples,
+    rolled: series::Rolled,
 }
 
 impl Default for State {
@@ -213,6 +233,7 @@ impl Default for State {
             full_core: std::sync::atomic::AtomicU32::new(sample::FULL_CORE.to_bits()),
             now: Mutex::default(),
             computers: Default::default(),
+            rolled: Default::default(),
         }
     }
 }
@@ -440,6 +461,10 @@ const CPU_WORSE: f64 = 10.0;
 /// A program that keeps a core busy is told once in this long, however
 /// many times it runs.
 const PROGRAM_QUIET: i64 = 7 * 24 * 3_600_000;
+/// The most alerts about one computer agents are placed on within `QUIET`:
+/// what it says of itself is its own word, so one that lies can't keep
+/// the agents busy.
+const COMPUTER_ALERTS: usize = 3;
 /// Claktory causes memory or processor pressure when its own processes use
 /// at least this percent of what's in use.
 const CAUSE_SHARE: f64 = 25.0;
@@ -457,8 +482,10 @@ fn tell_again(last: &HashMap<String, (i64, f64)>, key: &str, at: i64, level: f64
     if key.starts_with("program:") {
         return at.saturating_sub(then) >= PROGRAM_QUIET;
     }
+    // Another computer's, "computer:<id>:<what>", as this one's.
+    let what = key.strip_prefix("computer:").and_then(|rest| rest.split_once(':')).map_or(key, |(_, what)| what);
     at.saturating_sub(then) >= QUIET
-        || match key {
+        || match what {
             "ram" => level >= was + RAM_WORSE,
             "cpu" => level >= was + CPU_WORSE,
             _ => level <= was / 2.0,
@@ -744,10 +771,22 @@ fn record(factory: &Arc<Factory>, sampled: sample::Sample) {
         let inner = factory.lock();
         (inner.config.resources.clone(), inner.config.clone(), inner.agents.values().filter(|runtime| runtime.running).count())
     };
-    let (said, kept) = {
+    let (said, kept, here) = {
         let mut now = factory.resources.now();
         let before: Vec<String> = now.alerts.iter().map(|(about, _)| about.clone()).collect();
         let factory_memory = sampled.factory.iter().map(|process| process.memory).sum();
+        let machine = &sampled.machine;
+        let here = series::Row {
+            computer_id: series::HOME.to_owned(),
+            computer: crate::remote::machine_name().to_owned(),
+            cpu_percent: machine.cpu_percent,
+            memory_used: machine.memory_used,
+            memory_total: machine.memory_total,
+            swap_used: machine.swap_used,
+            swap_total: machine.swap_total,
+            claktory_memory: Some(factory_memory),
+            volumes: machine.volumes.iter().map(|volume| (volume.mount.clone(), volume.total, volume.available)).collect(),
+        };
         now.history.push_back(v1::ResourceSample {
             time,
             cpu_percent: sampled.machine.cpu_percent,
@@ -767,22 +806,31 @@ fn record(factory: &Arc<Factory>, sampled: sample::Sample) {
         let said = check(&factory.redaction_for("").current(), &mut now, &lines, &config, &sampled.busy, &sampled.alive, stray, working);
         let changed = now.alerts.len() != before.len() || now.alerts.iter().zip(&before).any(|((about, _), was)| about != was);
         let keep = changed || std::mem::take(&mut now.unkept);
-        (said, keep.then(|| now.alerts.clone()))
+        (said, keep.then(|| now.alerts.clone()), here)
     };
     if let Some(alerts) = kept
         && !keep(factory, &alerts, time)
     {
         factory.resources.now().unkept = true;
     }
+    keep_series(factory, time, &[here]);
     if said.is_empty() {
         return refresh_panel(factory);
     }
+    tell(factory, &config, said, time);
+    refresh_panel(factory);
+}
+
+/// Tells the agents that look after the machines (`keepers`) what `said`
+/// says, and remembers when; with none, Claktory tells the person itself
+/// what matters to it.
+fn tell(factory: &Arc<Factory>, config: &Config, said: Vec<Said>, time: i64) {
     remember(factory, &said, time);
     let told = keepers(factory);
     for said in said {
         if told.is_empty() {
             if said.relevant {
-                tell_person(factory, &config, said.person);
+                tell_person(factory, config, said.person);
             }
             continue;
         }
@@ -791,7 +839,208 @@ fn record(factory: &Arc<Factory>, sampled: sample::Sample) {
             factory.deliver_event(agent, said.text.clone(), event);
         }
     }
-    refresh_panel(factory);
+}
+
+/// Keeps `rows`, sampled at `time` (ms), for charts.
+fn keep_series(factory: &Factory, time: i64, rows: &[series::Row]) {
+    if let Err(error) = series::keep(&mut factory.store.db(), &factory.resources.rolled, time / 1000, rows) {
+        tracing::warn!(%error, "could not keep the computers' resources for charts");
+    }
+}
+
+/// A computer agents are placed on, as Claktory names it, for alerts.
+struct There<'a> {
+    id: &'a str,
+    name: &'a str,
+    /// The names of the agents placed on it.
+    agents: Vec<String>,
+}
+
+/// Checks what a computer agents are placed on said of itself (held to
+/// what it can be: `computers::resources::Sampled::sane`) against this
+/// computer's lines: memory, the processors if their line is on, and each
+/// volume's free space, each told once per crossing as here (`tell_again`),
+/// and at most `COMPUTER_ALERTS` about it within `QUIET`. Only numbers and
+/// Claktory's own names go into what it says.
+fn check_computer(
+    watch: &mut Watch,
+    last: &mut HashMap<String, (i64, f64)>,
+    lines: &ResourcesConfig,
+    person: &str,
+    there: &There<'_>,
+    sampled: &crate::computers::resources::Sampled,
+    at: i64,
+) -> Vec<Said> {
+    let mut said = Vec::new();
+    let name = there.name;
+    let key = |what: &str| format!("computer:{}:{what}", there.id);
+    let placed = if there.agents.is_empty() { None } else { Some(there.agents.join(", ")) };
+    let busy = |crossing: &mut Crossing, over: bool, back: bool, samples: u32| {
+        if back {
+            *crossing = Crossing::default();
+            return false;
+        }
+        if !over {
+            crossing.over = 0;
+            return false;
+        }
+        crossing.over += 1;
+        let tell = crossing.over >= samples && !crossing.told;
+        crossing.told |= tell;
+        tell
+    };
+    let memory = percent(sampled.memory_used, sampled.memory_total);
+    let line = f64::from(lines.ram_percent);
+    if busy(&mut watch.ram, memory > line, memory < line - RAM_BACK, RAM_SAMPLES) && tell_again(last, &key("ram"), at, memory) {
+        let swap = if sampled.swap_used > 0 { format!(", and {} of swap", gb(sampled.swap_used)) } else { String::new() };
+        let relevance = Relevance {
+            causes: Err(String::new()),
+            touches: match &placed {
+                Some(agents) => Ok(format!("It affects Claktory: {agents} run their commands there, which may slow down or run out of memory.")),
+                None => Err("It doesn't affect Claktory now: no agent is placed there.".to_owned()),
+            },
+        };
+        said.push(Said {
+            about: key("ram"),
+            text: format!(
+                "The computer {name} is running low on memory: {} of {} used ({memory:.0}%, above {}%) for the last {RAM_SAMPLES} minutes{swap}. {}",
+                gb(sampled.memory_used),
+                gb(sampled.memory_total),
+                lines.ram_percent,
+                relevance.advice(person)
+            ),
+            person: format!("{name} is running low on memory: {} of {} used ({memory:.0}%).", gb(sampled.memory_used), gb(sampled.memory_total)),
+            relevant: relevance.holds(),
+            last: (key("ram"), memory),
+        });
+    }
+    if lines.cpu_percent == 0 {
+        watch.cpu = Crossing::default();
+    }
+    let line = f64::from(lines.cpu_percent);
+    if lines.cpu_percent > 0
+        && busy(&mut watch.cpu, sampled.cpu_percent > line, sampled.cpu_percent < line - CPU_BACK, CPU_SAMPLES)
+        && tell_again(last, &key("cpu"), at, sampled.cpu_percent)
+    {
+        let relevance = Relevance {
+            causes: Err(String::new()),
+            touches: match &placed {
+                Some(agents) if sampled.cpu_percent >= SATURATED => {
+                    Ok(format!("It affects Claktory: {agents} run their commands there, and they wait for the processors."))
+                }
+                Some(_) => Err(format!("It doesn't affect Claktory now: the processors still have room ({:.0}% busy).", sampled.cpu_percent)),
+                None => Err("It doesn't affect Claktory now: no agent is placed there.".to_owned()),
+            },
+        };
+        said.push(Said {
+            about: key("cpu"),
+            text: format!(
+                "The computer {name}'s processors have been busy: {:.0}% of {} cores (above {}%) for the last {CPU_SAMPLES} minutes. {}",
+                sampled.cpu_percent,
+                sampled.cores,
+                lines.cpu_percent,
+                relevance.advice(person)
+            ),
+            person: format!("{name}'s processors have been busy for {CPU_SAMPLES} minutes: {:.0}% of {} cores.", sampled.cpu_percent, sampled.cores),
+            relevant: relevance.holds(),
+            last: (key("cpu"), sampled.cpu_percent),
+        });
+    }
+    for volume in &sampled.volumes {
+        let limit = (volume.total / 100 * u64::from(lines.disk_free_percent)).min(u64::from(lines.disk_free_gb) * 1_000_000_000);
+        let about = key(&format!("disk:{}", volume.mount));
+        #[allow(clippy::cast_precision_loss)] // compared by halves
+        let level = volume.available as f64;
+        let crossing = watch.disks.entry(volume.mount.clone()).or_default();
+        if !busy(crossing, volume.available < limit, volume.available >= limit + limit / 5, 1) || !tell_again(last, &about, at, level) {
+            continue;
+        }
+        let relevance = Relevance {
+            causes: Err(String::new()),
+            touches: Ok(match &placed {
+                Some(agents) => format!("It affects Claktory: it holds the folders of {agents}, who write their work there."),
+                None => "It affects Claktory: it holds Claktory's folders there, where agents placed on it write their work.".to_owned(),
+            }),
+        };
+        said.push(Said {
+            about: about.clone(),
+            text: format!(
+                "The computer {name}'s volume {} is running out of space: {} free of {} ({:.1}%). {}",
+                volume.mount,
+                gb(volume.available),
+                gb(volume.total),
+                percent(volume.available, volume.total),
+                relevance.advice(person)
+            ),
+            person: format!("{name} is running out of space on {}: {} free of {}.", volume.mount, gb(volume.available), gb(volume.total)),
+            relevant: relevance.holds(),
+            last: (about, level),
+        });
+    }
+    watch.told.retain(|then| at.saturating_sub(*then) < QUIET);
+    said.truncate(COMPUTER_ALERTS.saturating_sub(watch.told.len()));
+    for told in &said {
+        watch.told.push_back(at);
+        last.insert(told.last.0.clone(), (at, told.last.1));
+    }
+    let ram = format!("computer:{}:ram", there.id);
+    let cpu = format!("computer:{}:cpu", there.id);
+    let disks = format!("computer:{}:disk:", there.id);
+    let holding = |about: &str| match about {
+        _ if about == ram => watch.ram.told,
+        _ if about == cpu => watch.cpu.told,
+        disk => disk.strip_prefix(&disks).is_some_and(|mount| watch.disks.get(mount).is_some_and(|crossing| crossing.told)),
+    };
+    let mut alerts: Vec<(String, String)> = watch.alerts.drain(..).filter(|(about, _)| holding(about)).collect();
+    alerts.extend(said.iter().map(|said| (said.about.clone(), said.text.clone())));
+    watch.alerts = alerts;
+    said
+}
+
+/// Takes in what the connected computers agents are placed on said of
+/// themselves just now (`computers::resources::sample_all`, at `time`):
+/// kept for charts, and checked against the lines, alerts going where this
+/// computer's go. A computer not among them is forgotten until it answers
+/// again, what it was last told kept (`Now::last`).
+pub(crate) fn computers_sampled(factory: &Arc<Factory>, answered: &[(v1::Computer, crate::computers::resources::Sampled)], time: i64) {
+    let rows: Vec<series::Row> = answered
+        .iter()
+        .map(|(computer, sampled)| series::Row {
+            computer_id: computer.id.clone(),
+            computer: computer.name.clone(),
+            cpu_percent: sampled.cpu_percent,
+            memory_used: sampled.memory_used,
+            memory_total: sampled.memory_total,
+            swap_used: sampled.swap_used,
+            swap_total: sampled.swap_total,
+            claktory_memory: sampled.claktory_memory,
+            volumes: sampled.volumes.iter().map(|volume| (volume.mount.clone(), volume.total, volume.available)).collect(),
+        })
+        .collect();
+    keep_series(factory, time, &rows);
+    let placements = factory.computers.placements(factory);
+    let config = factory.lock().config.clone();
+    let said: Vec<Said> = {
+        let mut now = factory.resources.now();
+        let now = &mut *now;
+        now.computers.retain(|id, _| answered.iter().any(|(computer, _)| &computer.id == id));
+        let mut said = Vec::new();
+        for (computer, sampled) in answered {
+            let mut agents: Vec<String> = placements
+                .iter()
+                .filter(|(_, on)| **on == computer.id)
+                .filter_map(|(agent, _)| config.agent(agent).map(|agent| agent.name.clone()))
+                .collect();
+            agents.sort();
+            let there = There { id: &computer.id, name: &computer.name, agents };
+            let watch = now.computers.entry(computer.id.clone()).or_default();
+            said.extend(check_computer(watch, &mut now.last, &config.resources, config.person(), &there, sampled, time));
+        }
+        said
+    };
+    if !said.is_empty() {
+        tell(factory, &config, said, time);
+    }
 }
 
 /// Keeps the alerts that hold now in factory.db, in place of the last;
@@ -1045,6 +1294,8 @@ struct Args {
     clear_cache: Option<String>,
     #[serde(default)]
     computer: Option<String>,
+    #[serde(default)]
+    heavy_slots: Option<u32>,
 }
 
 fn machine_line(machine: &v1::Machine) -> String {
@@ -1086,8 +1337,20 @@ fn run(factory: &Factory, _agent: &str, args: Value) -> Result<String, String> {
     if let Some(path) = args.clear_cache.as_deref().filter(|path| !path.trim().is_empty()) {
         return super::tree::caches::clear_on_request(factory, path);
     }
+    if let Some(slots) = args.heavy_slots {
+        let Some(asked) = args.computer.as_deref().map(str::trim).filter(|computer| !computer.is_empty()) else {
+            return Err("heavy_slots goes with computer, another computer's id or name; this one's is resources.heavy_slots in the settings file.".to_owned());
+        };
+        let computer = find_computer(factory, asked)?;
+        crate::computers::set_heavy_slots(factory, &computer.id, slots).map_err(|error| error.to_string())?;
+        return Ok(match slots {
+            0 => format!("{} runs agents' heavy jobs automatically now: one at once for every 6 of its processor cores.", computer.name),
+            1 => format!("{} runs 1 heavy job of its agents' at a time now; the others wait their turn.", computer.name),
+            slots => format!("{} runs {slots} heavy jobs of its agents' at once now; the others wait their turn.", computer.name),
+        });
+    }
     if let Some(computer) = args.computer.as_deref().map(str::trim).filter(|computer| !computer.is_empty()) {
-        return computer_lines(factory, computer);
+        return computer_lines(factory, computer, args.detail.as_deref().map(str::trim).unwrap_or_default());
     }
     let config = factory.lock().config.clone();
     let now = factory.resources.now();
@@ -1115,6 +1378,9 @@ fn run(factory: &Factory, _agent: &str, args: Value) -> Result<String, String> {
             for computer in factory.computers.view(factory) {
                 if let Some((sampled, _)) = crate::computers::resources::sampled(factory, &computer.id) {
                     let _ = writeln!(out, "On {} ({}): {}", computer.name, computer.id, machine_line(&sampled.machine()).trim_start_matches("Machine: "));
+                }
+                for (_, text) in now.computers.get(&computer.id).map(|watch| watch.alerts.as_slice()).unwrap_or_default() {
+                    let _ = writeln!(out, "Alert: {}.", text.split(". ").next().unwrap_or(text).trim_end_matches('.'));
                 }
             }
             let _ = write!(out, "Sampled {}. More: detail \"processes\", \"disk\" or \"history\", or a computer's.", ago(now.sampled));
@@ -1189,17 +1455,29 @@ fn run(factory: &Factory, _agent: &str, args: Value) -> Result<String, String> {
     Ok(out.trim_end().to_owned())
 }
 
-/// What a computer agents are placed on last said of itself.
-fn computer_lines(factory: &Factory, asked: &str) -> Result<String, String> {
+/// The computer agents are placed on that `asked` names, by id or name.
+fn find_computer(factory: &Factory, asked: &str) -> Result<v1::Computer, String> {
     let computers = factory.computers.view(factory);
-    let Some(computer) = computers.iter().find(|computer| computer.id == asked).or_else(|| computers.iter().find(|computer| computer.name.eq_ignore_ascii_case(asked)))
-    else {
-        let known: Vec<String> = computers.iter().map(|computer| format!("{} ({})", computer.name, computer.id)).collect();
-        return Err(match known.is_empty() {
-            true => format!("There's no computer \"{asked}\": no agent can be placed on another computer yet."),
-            false => format!("There's no computer \"{asked}\". The computers are {}.", known.join(", ")),
-        });
-    };
+    let found = computers.iter().find(|computer| computer.id == asked).or_else(|| computers.iter().find(|computer| computer.name.eq_ignore_ascii_case(asked)));
+    if let Some(computer) = found {
+        return Ok(computer.clone());
+    }
+    let known: Vec<String> = computers.iter().map(|computer| format!("{} ({})", computer.name, computer.id)).collect();
+    Err(match known.is_empty() {
+        true => format!("There's no computer \"{asked}\": no agent can be placed on another computer yet."),
+        false => format!("There's no computer \"{asked}\". The computers are {}.", known.join(", ")),
+    })
+}
+
+/// What a computer agents are placed on last said of itself, or with
+/// `detail` "history", over the last hour.
+fn computer_lines(factory: &Factory, asked: &str, detail: &str) -> Result<String, String> {
+    let computer = &find_computer(factory, asked)?;
+    match detail {
+        "" => {}
+        "history" => return computer_history(factory, computer),
+        other => return Err(format!("With a computer, detail is \"history\" or left out; got \"{other}\".")),
+    }
     let Some((sampled, at)) = crate::computers::resources::sampled(factory, &computer.id) else {
         return Err(match computer.state == v1::ComputerState::Connected as i32 {
             true => format!("{} hasn't said how it's doing yet; ask again in a minute.", computer.name),
@@ -1208,13 +1486,40 @@ fn computer_lines(factory: &Factory, asked: &str) -> Result<String, String> {
     };
     let mut out = String::new();
     let _ = writeln!(out, "{} ({}), as it reported itself: {}", computer.name, computer.id, machine_line(&sampled.machine()).trim_start_matches("Machine: "));
-    let _ = writeln!(out, "Programs using the most memory there (CPU: 100% is one core):");
+    // The programs' names are the computer's own words.
+    let mut programs = String::new();
     for program in &sampled.programs {
         let count = if program.processes > 1 { format!(", {} processes", program.processes) } else { String::new() };
-        let _ = writeln!(out, "- {}: {}, CPU {:.0}%{count}", program.label, size(program.memory), program.cpu_percent);
+        let _ = writeln!(programs, "- {}: {}, CPU {:.0}%{count}", program.label, size(program.memory), program.cpu_percent);
     }
+    let person = factory.lock().config.person().to_owned();
+    let from = format!("the computer {}", computer.name);
+    let _ = writeln!(out, "Programs using the most memory there, as {} named them (CPU: 100% is one core):", computer.name);
+    let _ = writeln!(out, "{}", crate::extensions::web::fence::fenced_service(&from, &person, programs.trim_end()));
     let _ = write!(out, "Sampled {}.", ago(at));
     Ok(out)
+}
+
+/// A computer's last hour, every 5 minutes, as kept for charts.
+fn computer_history(factory: &Factory, computer: &v1::Computer) -> Result<String, String> {
+    let since = now_ms() / 1000 - 3600;
+    let rows = series::since(&factory.store.db(), &computer.id, since).map_err(|error| format!("Its history can't be read: {error}"))?;
+    if rows.is_empty() {
+        return Err(format!("There's nothing from {} in the last hour: it hasn't answered while connected.", computer.name));
+    }
+    let mut out = format!("{} ({}), the last hour, every 5 minutes (memory used, swap used, Claktory's memory, CPU):\n", computer.name, computer.id);
+    for point in rows.iter().rev().step_by(5).collect::<Vec<_>>().into_iter().rev() {
+        let claktory = point.claktory_memory.map_or_else(|| "not said".to_owned(), size);
+        let _ = writeln!(
+            out,
+            "- {}: memory {}, swap {}, Claktory {claktory}, CPU {:.0}%",
+            clock(point.time * 1000),
+            gb(point.memory_used),
+            gb(point.swap_used),
+            point.cpu_percent
+        );
+    }
+    Ok(out.trim_end().to_owned())
 }
 
 impl Extension for Resources {
@@ -1238,6 +1543,7 @@ impl Extension for Resources {
                 "detail": {"type": "string", "enum": ["processes", "disk", "history"]},
                 "clear_cache": {"type": "string"},
                 "computer": {"type": "string"},
+                "heavy_slots": {"type": "integer", "minimum": 0, "maximum": crate::heavy::MOST_SLOTS},
             },
             "additionalProperties": false,
         });

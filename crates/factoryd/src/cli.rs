@@ -431,13 +431,18 @@ impl Client {
     /// Sends a request and waits for its answer, keeping the Workspace
     /// current meanwhile; an Error answer becomes the command's.
     async fn request(&mut self, body: client_message::Body) -> Result<Body, Answer> {
+        self.request_within(body, ANSWER_WAIT).await
+    }
+
+    /// `request`, waiting up to `wait` for the answer.
+    async fn request_within(&mut self, body: client_message::Body, wait: Duration) -> Result<Body, Answer> {
         let id = self.next;
         self.next += 1;
         let message = ClientMessage { id, body: Some(body) };
         if let Err(error) = self.socket.send(Frame::Binary(message.encode_to_vec().into())).await {
             return Err(Answer::fail(Exit::Unreachable, "unreachable", format!("Lost Claktory: {error}")));
         }
-        let deadline = tokio::time::Instant::now() + ANSWER_WAIT;
+        let deadline = tokio::time::Instant::now() + wait;
         loop {
             let Some(message) = self.receive(deadline).await? else {
                 return Err(Answer::fail(Exit::Unreachable, "unreachable", "Claktory didn't answer in time."));
@@ -486,6 +491,20 @@ impl Client {
             }
         }
     }
+}
+
+/// `factoryd brew`'s request (`crate::capabilities::homebrew`): `run` on
+/// the backend of `home`, on this computer's `port`, waiting up to `wait`
+/// for its answer; or why it couldn't be asked.
+pub(crate) fn broker_run(home: &Home, port: u16, run: v1::BrokerRun, wait: Duration) -> Result<v1::BrokerResult, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let mut client = Client::connect(home, SocketAddr::from(([127, 0, 0, 1], port))).await.map_err(|answer| answer.text)?;
+        match client.request_within(client_message::Body::BrokerRun(run), wait).await.map_err(|answer| answer.text)? {
+            Body::BrokerResult(result) => Ok(result),
+            _ => Err("Claktory answered something else.".to_owned()),
+        }
+    })
 }
 
 /// The tool token (`<home>/tool-token`): what lets these commands in on

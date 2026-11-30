@@ -32,9 +32,14 @@ start; nobody installs it from the Marketplace.
   (`on-document`).
 - **Tools,** by scope: `read` gives `org_status`, `org_get` and
   `org_waiting_devices`; `write` also `org_put`, `org_decide_device`,
-  `org_admission`, `org_people`, `org_admin`, `org_claktory` and
-  `org_agent_access`. What an agent may read or change is its
-  `org.<piece>.<access>` grants, which only a person gives.
+  `org_admission`, `org_people`, `org_admin`, `org_claktory`,
+  `org_agent_access` and `org_chat_visitors`. What an agent may read or
+  change is its `org.<piece>.<access>` grants, which only a person gives.
+- **The chat Claktory** (the directory's `chat` place): every grants
+  document the app builds keeps its `visitor` records exactly the
+  admins (`chat.rs`), so an admin change carries them with it;
+  `org_chat_visitors` builds its document again, for factoryd's deploy
+  step when it lists the chat Claktory itself.
 
 ## Building
 

@@ -27,14 +27,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use iroh::endpoint::Connection;
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use super::{Offline, There, repos, wire};
 use crate::config::{AgentConfig, Config};
 use crate::factory::Factory;
-use crate::trees::{self, git, queue};
+use crate::programs::Program;
+use crate::trees::{self, queue};
 
 pub(crate) const SCHEMA: &str = "
 -- Agents on another computer with their own checkout there: the computer,
@@ -211,7 +211,7 @@ impl From<String> for Failed {
 /// (`failure`); an offline computer only waits for the next run.
 pub(crate) async fn ensure(factory: &Arc<Factory>, plan: &Plan) -> Result<(), Failed> {
     let connection = factory.computers.link(factory, &plan.there.computer).map_err(|_| Failed::Offline)?;
-    let main = main_branch(plan).await?;
+    let main = main_branch(factory, plan).await?;
     sync_main(factory, &connection, plan, &main).await?;
     if made(factory, plan) {
         sync_branches_or_say(factory, &connection, plan, &main).await;
@@ -225,10 +225,7 @@ pub(crate) async fn ensure(factory: &Arc<Factory>, plan: &Plan) -> Result<(), Fa
         main: main.clone(),
     };
     let made = async {
-        let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
-        wire::write(&mut send, &request).await?;
-        let _ = send.finish();
-        wire::read::<wire::Answer>(&mut receive, wire::SMALL).await?.into_result()
+        connection.ask::<wire::Answer>(&request, wire::SMALL).await?.into_result()
     }
     .await;
     if let Err(why) = made {
@@ -250,7 +247,7 @@ pub(crate) async fn ensure(factory: &Arc<Factory>, plan: &Plan) -> Result<(), Fa
 
 /// `sync_branches` before a run: what fails is logged, and the run goes on
 /// with home's branches there as they were.
-async fn sync_branches_or_say(factory: &Factory, connection: &Connection, plan: &Plan, main: &str) {
+async fn sync_branches_or_say(factory: &Factory, connection: &wire::Link, plan: &Plan, main: &str) {
     if let Err(error) = sync_branches(factory, connection, plan, main).await {
         tracing::warn!(agent = plan.agent, computer = plan.there.computer, error, "could not bring home's branches to another computer");
     }
@@ -301,7 +298,7 @@ fn there_listed(factory: &Factory, plan: &Plan, sql: &str) -> Vec<String> {
 /// `refs/remotes/home/*`, and no others: a bundle of what the repository
 /// there lacks, when it lacks anything. Nothing for a worker that keeps
 /// only main.
-pub(super) async fn sync_branches(factory: &Factory, connection: &Connection, plan: &Plan, main: &str) -> Result<(), String> {
+pub(super) async fn sync_branches(factory: &Factory, connection: &wire::Link, plan: &Plan, main: &str) -> Result<(), String> {
     if factory.computers.git_there(factory, &plan.there.computer) < repos::BRANCHES {
         return Ok(());
     }
@@ -310,16 +307,16 @@ pub(super) async fn sync_branches(factory: &Factory, connection: &Connection, pl
         ask(connection, &wire::Request::RepoState { repo: plan.key.clone(), main: main.to_owned(), branch: plan.checkout.branch.clone() })
             .await?;
     let repo = plan.checkout.repo.clone();
+    let run = shared_git(factory).map_err(said)?;
     let file = repos::temporary(&factory.home.root().join("computers"), "branches")?;
     let packed = {
         let (repo, file) = (repo.clone(), file.clone());
-        tokio::task::spawn_blocking(move || pack_branches(&repo, &wanted, &state, &file)).await.map_err(|error| error.to_string())?
+        tokio::task::spawn_blocking(move || pack_branches(&repo, &wanted, &state, &file, &run)).await.map_err(|error| error.to_string())?
     };
     let sent = match packed {
         Ok(None) => Ok(()),
         Ok(Some((heads, bundle))) => async {
-            let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
-            wire::write(&mut send, &wire::Request::RepoHeads { repo: plan.key.clone(), heads, bundle }).await?;
+            let (mut send, mut receive) = connection.open(&wire::Request::RepoHeads { repo: plan.key.clone(), heads, bundle }).await?;
             if bundle {
                 wire::send_file(&mut send, &file).await?;
             } else {
@@ -338,8 +335,14 @@ pub(super) async fn sync_branches(factory: &Factory, connection: &Connection, pl
 /// The branches `wanted` here and, when the repository there (`state`)
 /// lacks any of their commits, a bundle of what it lacks in `file`; None
 /// when it has them as they are here already.
-fn pack_branches(repo: &Path, wanted: &[String], state: &wire::RepoState, file: &Path) -> Result<Option<(Vec<wire::Head>, bool)>, String> {
-    let heads: Vec<wire::Head> = repos::listed(repo, "refs/heads/").into_iter().filter(|head| wanted.contains(&head.name)).collect();
+fn pack_branches(
+    repo: &Path,
+    wanted: &[String],
+    state: &wire::RepoState,
+    file: &Path,
+    run: &Program,
+) -> Result<Option<(Vec<wire::Head>, bool)>, String> {
+    let heads: Vec<wire::Head> = repos::listed(repo, "refs/heads/", run).into_iter().filter(|head| wanted.contains(&head.name)).collect();
     if heads == state.home {
         return Ok(None);
     }
@@ -351,12 +354,12 @@ fn pack_branches(repo: &Path, wanted: &[String], state: &wire::RepoState, file: 
         .chain(state.main.clone())
         .filter(|id| repos::commit_id(id))
         .collect();
-    let known = repos::held(repo, &theirs)?;
+    let known = repos::held(repo, &theirs, run)?;
     let not: Vec<String> = known.iter().map(|id| format!("^{id}")).collect();
     let mut lacking = vec!["rev-list", "-n", "1"];
     lacking.extend(heads.iter().map(|head| head.id.as_str()));
     lacking.extend(not.iter().map(String::as_str));
-    if heads.is_empty() || git(repo, &lacking)?.is_empty() {
+    if heads.is_empty() || git(repo, &lacking, run)?.is_empty() {
         return Ok(Some((heads, false)));
     }
     let path = file.to_str().ok_or("Claktory's folder isn't a path git takes.")?;
@@ -364,14 +367,15 @@ fn pack_branches(repo: &Path, wanted: &[String], state: &wire::RepoState, file: 
     let mut args = vec!["bundle", "create", "-q", path];
     args.extend(refs.iter().map(String::as_str));
     args.extend(not.iter().map(String::as_str));
-    git(repo, &args)?;
+    git(repo, &args, run)?;
     Ok(Some((heads, true)))
 }
 
 /// The main checkout's branch here.
-pub(super) async fn main_branch(plan: &Plan) -> Result<String, Failed> {
+pub(super) async fn main_branch(factory: &Factory, plan: &Plan) -> Result<String, Failed> {
     let repo = plan.checkout.repo.clone();
-    let main = tokio::task::spawn_blocking(move || trees::main_branch(&repo)).await.map_err(|error| error.to_string())?;
+    let run = shared_git(factory)?;
+    let main = tokio::task::spawn_blocking(move || trees::main_branch(&repo, &run)).await.map_err(|error| error.to_string())?;
     match main {
         Some(main) if repos::plain_branch(&main) => Ok(main),
         Some(main) => Err(Failed::Said(format!("the main checkout's branch, {main}, isn't a name Claktory sends to another computer"))),
@@ -380,8 +384,8 @@ pub(super) async fn main_branch(plan: &Plan) -> Result<String, Failed> {
 }
 
 /// One request, answered with one small frame.
-pub(super) async fn ask<T: serde::de::DeserializeOwned>(connection: &Connection, request: &wire::Request) -> Result<T, String> {
-    wire::ask(connection, request, wire::SMALL).await
+pub(super) async fn ask<T: serde::de::DeserializeOwned>(connection: &wire::Link, request: &wire::Request) -> Result<T, String> {
+    connection.ask(request, wire::SMALL).await
 }
 
 /// One sync of main at a time for each computer and repository there.
@@ -398,13 +402,14 @@ fn sync_turn(factory: &Factory, plan: &Plan) -> Arc<tokio::sync::Mutex<()>> {
 /// One at a time for each repository there, each reading main here once
 /// it has its turn, so main there only follows main here; an agent whose
 /// checkout there had main checked out hears that it was detached for it.
-pub(super) async fn sync_main(factory: &Arc<Factory>, connection: &Connection, plan: &Plan, main: &str) -> Result<String, Failed> {
+pub(super) async fn sync_main(factory: &Arc<Factory>, connection: &wire::Link, plan: &Plan, main: &str) -> Result<String, Failed> {
     let turn = sync_turn(factory, plan);
     let _turn = turn.lock().await;
     let repo = plan.checkout.repo.clone();
+    let run = shared_git(factory)?;
     let tip = {
-        let (repo, main) = (repo.clone(), main.to_owned());
-        tokio::task::spawn_blocking(move || git(&repo, &["rev-parse", "-q", "--verify", &format!("refs/heads/{main}^{{commit}}")]))
+        let (repo, main, run) = (repo.clone(), main.to_owned(), run.clone());
+        tokio::task::spawn_blocking(move || git(&repo, &["rev-parse", "-q", "--verify", &format!("refs/heads/{main}^{{commit}}")], &run))
             .await
             .map_err(|error| error.to_string())??
     };
@@ -417,12 +422,11 @@ pub(super) async fn sync_main(factory: &Arc<Factory>, connection: &Connection, p
     let file = repos::temporary(&factory.home.root().join("computers"), "bundle")?;
     let made = {
         let (repo, main, file, there) = (repo.clone(), main.to_owned(), file.clone(), state.main.clone());
-        tokio::task::spawn_blocking(move || bundle_main(&repo, &main, &file, there.as_deref())).await.map_err(|error| error.to_string())?
+        tokio::task::spawn_blocking(move || bundle_main(&repo, &main, &file, there.as_deref(), &run)).await.map_err(|error| error.to_string())?
     };
     let sent = match made {
         Ok(()) => async {
-            let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
-            wire::write(&mut send, &wire::Request::RepoSync { repo: plan.key.clone(), main: main.to_owned() }).await?;
+            let (mut send, mut receive) = connection.open(&wire::Request::RepoSync { repo: plan.key.clone(), main: main.to_owned() }).await?;
             wire::send_file(&mut send, &file).await?;
             let synced = wire::read::<wire::Synced>(&mut receive, wire::SMALL).await?;
             synced.error.map_or(Ok(synced.detached), Err)
@@ -453,18 +457,18 @@ pub(super) async fn sync_main(factory: &Arc<Factory>, connection: &Connection, p
 
 /// A bundle of main, without what `there` (main's commit there) holds when
 /// it's a commit here too.
-fn bundle_main(repo: &Path, main: &str, file: &Path, there: Option<&str>) -> Result<(), String> {
+fn bundle_main(repo: &Path, main: &str, file: &Path, there: Option<&str>, run: &Program) -> Result<(), String> {
     let file = file.to_str().ok_or("Claktory's folder isn't a path git takes.")?;
     let head = format!("refs/heads/{main}");
-    let known = there.filter(|id| repos::commit_id(id) && git(repo, &["cat-file", "-e", &format!("{id}^{{commit}}")]).is_ok());
+    let known = there.filter(|id| repos::commit_id(id) && git(repo, &["cat-file", "-e", &format!("{id}^{{commit}}")], run).is_ok());
     if let Some(known) = known {
         // Main here behind its commit there makes an empty bundle: send it whole.
-        if git(repo, &["bundle", "create", "-q", file, &head, &format!("^{known}")]).is_ok() {
+        if git(repo, &["bundle", "create", "-q", file, &head, &format!("^{known}")], run).is_ok() {
             return Ok(());
         }
         let _ = std::fs::remove_file(file);
     }
-    git(repo, &["bundle", "create", "-q", file, &head]).map(drop)
+    git(repo, &["bundle", "create", "-q", file, &head], run).map(drop)
 }
 
 /// tree_land for a placed agent: brings main there up to date, rebases the
@@ -494,8 +498,9 @@ pub(crate) async fn land(
         }
         Offline::OtherVersion => format!("{name} runs a newer version of Claktory than this one. Update Claktory, then land again."),
         Offline::Removed => format!("{name} was removed from Claktory."),
+        Offline::NoContainment(why) => super::calls::no_containment(name, &why),
     })?;
-    let main = main_branch(&plan).await.map_err(said)?;
+    let main = main_branch(factory, &plan).await.map_err(said)?;
     let onto = onto.filter(|onto| *onto != main.as_str());
     if let Some(onto) = onto {
         if !repos::plain_branch(onto) {
@@ -512,11 +517,14 @@ pub(crate) async fn land(
         ));
     }
     let repo = plan.checkout.repo.clone();
+    let run = shared_git(factory).map_err(said)?;
+    // Landing runs as the agent's commands do, as a checkout here lands.
+    let as_agent = crate::sandbox::git_for(factory, agent).map_err(|why| format!("Not landed: {}: {why}", factory_agent::sandbox::REFUSED))?;
     let branch = &plan.checkout.branch;
     for attempt in 1..=queue::TRIES {
         let main_tip = sync_main(factory, &connection, &plan, &main).await.map_err(said)?;
         sync_branches(factory, &connection, &plan, &main).await?;
-        let before = queue::target_tip(&repo, target).await?;
+        let before = queue::target_tip(&repo, target, &run).await?;
         let prepared = if rebases {
             let step = if prepare.check.is_some() { queue::Step::Checking } else { queue::Step::Rebasing };
             queue::set_step(factory, prepare.entry, step);
@@ -550,16 +558,16 @@ pub(crate) async fn land(
             return Err(format!("Your branch, {branch}, isn't in the repository on {name}."));
         };
         let tip = prepared.unwrap_or(head);
-        if !held(&repo, &tip).await? {
+        if !held(&repo, &tip, &run).await? {
             fetch_branch(factory, &connection, &plan, &main_tip).await?;
-            if !held(&repo, &tip).await? {
+            if !held(&repo, &tip, &run).await? {
                 return Err(format!("Not landed: the commit {name} checked didn't come with your branch. Land again."));
             }
         }
-        if queue::target_tip(&repo, target).await? != before && attempt < queue::TRIES {
+        if queue::target_tip(&repo, target, &run).await? != before && attempt < queue::TRIES {
             continue;
         }
-        let landed = queue::finish(factory, agent, &repo, target, &tip, allow_rewinds, &there, &prepare.item).await?;
+        let landed = queue::finish(factory, agent, &repo, target, &tip, allow_rewinds, &there, &prepare.item, &as_agent).await?;
         let others = match bring_others(factory, &connection, &plan, &main, &state).await {
             Ok(others) if others.is_empty() => String::new(),
             Ok(others) => format!(
@@ -575,9 +583,9 @@ pub(crate) async fn land(
 }
 
 /// Whether the repository here holds the commit `tip`.
-async fn held(repo: &Path, tip: &str) -> Result<bool, String> {
-    let (repo, tip) = (repo.to_path_buf(), tip.to_owned());
-    tokio::task::spawn_blocking(move || git(&repo, &["cat-file", "-e", &format!("{tip}^{{commit}}")]).is_ok())
+async fn held(repo: &Path, tip: &str, run: &Program) -> Result<bool, String> {
+    let (repo, tip, run) = (repo.to_path_buf(), tip.to_owned(), run.clone());
+    tokio::task::spawn_blocking(move || git(&repo, &["cat-file", "-e", &format!("{tip}^{{commit}}")], &run).is_ok())
         .await
         .map_err(|error| error.to_string())
 }
@@ -610,10 +618,11 @@ pub(crate) async fn fetch(factory: &Arc<Factory>, agent: &str, names: &[String])
     if let Some(odd) = names.iter().find(|branch| !repos::plain_branch(branch)) {
         return Err(format!("{odd} isn't a branch name Claktory sends to another computer."));
     }
+    let run = shared_git(factory).map_err(said)?;
     let missing: Vec<String> = {
         let (repo, names) = (plan.checkout.repo.clone(), names.to_vec());
         tokio::task::spawn_blocking(move || {
-            let heads = repos::listed(&repo, "refs/heads/");
+            let heads = repos::listed(&repo, "refs/heads/", &run);
             names.into_iter().filter(|branch| !heads.iter().any(|head| head.name == *branch)).collect()
         })
         .await
@@ -628,7 +637,7 @@ pub(crate) async fn fetch(factory: &Arc<Factory>, agent: &str, names: &[String])
     let connection =
         factory.computers.link(factory, &plan.there.computer).map_err(|_| format!("{name} is offline, so no branch can go there now."))?;
     name_branches(factory, agent, names)?;
-    let main = main_branch(&plan).await.map_err(said)?;
+    let main = main_branch(factory, &plan).await.map_err(said)?;
     sync_main(factory, &connection, &plan, &main).await.map_err(said)?;
     sync_branches(factory, &connection, &plan, &main).await?;
     let state: wire::RepoState =
@@ -644,7 +653,7 @@ pub(crate) async fn fetch(factory: &Arc<Factory>, agent: &str, names: &[String])
 /// branch of the same name, at most `OTHERS_MOST`. Their names.
 pub(super) async fn bring_others(
     factory: &Factory,
-    connection: &Connection,
+    connection: &wire::Link,
     plan: &Plan,
     main: &str,
     state: &wire::RepoState,
@@ -662,15 +671,16 @@ pub(super) async fn bring_others(
         .cloned()
         .collect();
     let repo = plan.checkout.repo.clone();
+    let run = shared_git(factory).map_err(said)?;
     let (others, lacking) = {
-        let repo = repo.clone();
+        let (repo, run) = (repo.clone(), run.clone());
         tokio::task::spawn_blocking(move || -> Result<_, String> {
             let others: Vec<wire::Head> = candidates
                 .into_iter()
-                .filter(|head| git(&repo, &["merge-base", "--is-ancestor", &head.id, &format!("refs/heads/{}", head.name)]).is_err())
+                .filter(|head| git(&repo, &["merge-base", "--is-ancestor", &head.id, &format!("refs/heads/{}", head.name)], &run).is_err())
                 .collect();
             let ids: Vec<String> = others.iter().map(|head| head.id.clone()).collect();
-            let held = repos::held(&repo, &ids)?;
+            let held = repos::held(&repo, &ids, &run)?;
             let lacking: Vec<String> = others.iter().filter(|head| !held.contains(&head.id)).map(|head| head.name.clone()).collect();
             Ok((others, lacking))
         })
@@ -681,9 +691,8 @@ pub(super) async fn bring_others(
         let not: Vec<String> = state.main.iter().cloned().collect();
         let file = repos::temporary(&factory.home.root().join("computers"), "branches")?;
         let received = async {
-            let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
             let request = wire::Request::Bundle { repo: plan.key.clone(), branch: first.clone(), not, also: also.to_vec() };
-            wire::write(&mut send, &request).await?;
+            let (mut send, mut receive) = connection.open(&request).await?;
             let _ = send.finish();
             wire::read::<wire::Answer>(&mut receive, wire::SMALL).await?.into_result()?;
             wire::receive_file(&mut receive, &file, LAND_MOST).await
@@ -691,8 +700,8 @@ pub(super) async fn bring_others(
         .await;
         let taken = match received {
             Ok(()) => {
-                let (repo, file) = (repo.clone(), file.clone());
-                tokio::task::spawn_blocking(move || repos::take_objects(&repo, &file)).await.map_err(|error| error.to_string())?
+                let (repo, file, run) = (repo.clone(), file.clone(), run.clone());
+                tokio::task::spawn_blocking(move || repos::take_objects(&repo, &file, &run)).await.map_err(|error| error.to_string())?
             }
             Err(why) => Err(why),
         };
@@ -701,7 +710,7 @@ pub(super) async fn bring_others(
     }
     let names: Vec<String> = others.iter().map(|head| head.name.clone()).collect();
     let prefix = fetched_refs(&plan.agent);
-    tokio::task::spawn_blocking(move || repos::set_refs(&repo, &prefix, &others)).await.map_err(|error| error.to_string())??;
+    tokio::task::spawn_blocking(move || repos::set_refs(&repo, &prefix, &others, &run)).await.map_err(|error| error.to_string())??;
     Ok(names)
 }
 
@@ -714,18 +723,17 @@ pub(super) fn said(failed: Failed) -> String {
 
 /// Brings the agent's branch from there into the main checkout's
 /// repository, as git checks every object it takes; its commit.
-async fn fetch_branch(factory: &Factory, connection: &Connection, plan: &Plan, main_tip: &str) -> Result<String, String> {
+async fn fetch_branch(factory: &Factory, connection: &wire::Link, plan: &Plan, main_tip: &str) -> Result<String, String> {
     let name = &plan.there.name;
     let file = repos::temporary(&factory.home.root().join("computers"), "branch")?;
     let received = async {
-        let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
         let request = wire::Request::Bundle {
             repo: plan.key.clone(),
             branch: plan.checkout.branch.clone(),
             not: vec![main_tip.to_owned()],
             also: Vec::new(),
         };
-        wire::write(&mut send, &request).await?;
+        let (mut send, mut receive) = connection.open(&request).await?;
         let _ = send.finish();
         wire::read::<wire::Answer>(&mut receive, wire::SMALL).await?.into_result()?;
         wire::receive_file(&mut receive, &file, LAND_MOST).await
@@ -734,8 +742,9 @@ async fn fetch_branch(factory: &Factory, connection: &Connection, plan: &Plan, m
     .map_err(|why| format!("Your branch didn't come from {name}: {why}"));
     let fetched = match received {
         Ok(()) => {
+            let run = shared_git(factory).map_err(said)?;
             let (repo, branch, file) = (plan.checkout.repo.clone(), plan.checkout.branch.clone(), file.clone());
-            tokio::task::spawn_blocking(move || take_branch(&repo, &branch, &file))
+            tokio::task::spawn_blocking(move || take_branch(&repo, &branch, &file, &run))
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|taken| taken)
@@ -748,11 +757,11 @@ async fn fetch_branch(factory: &Factory, connection: &Connection, plan: &Plan, m
 
 /// Takes the branch's objects from a bundle a worker made, without any of
 /// its refs; the commit it says the branch is at.
-fn take_branch(repo: &Path, branch: &str, file: &Path) -> Result<String, String> {
+fn take_branch(repo: &Path, branch: &str, file: &Path, run: &Program) -> Result<String, String> {
     let file = file.to_str().ok_or("Claktory's folder isn't a path git takes.")?;
-    git(repo, &["bundle", "verify", "-q", file]).map_err(|why| format!("The branch that came isn't a bundle git takes: {why}"))?;
+    git(repo, &["bundle", "verify", "-q", file], run).map_err(|why| format!("The branch that came isn't a bundle git takes: {why}"))?;
     let head = format!("refs/heads/{branch}");
-    let heads = git(repo, &["bundle", "list-heads", file, &head])?;
+    let heads = git(repo, &["bundle", "list-heads", file, &head], run)?;
     let tip = heads
         .lines()
         .filter_map(|line| line.split_once(' '))
@@ -760,8 +769,8 @@ fn take_branch(repo: &Path, branch: &str, file: &Path) -> Result<String, String>
         .map(|(id, _)| id.to_owned())
         .filter(|id| repos::commit_id(id))
         .ok_or("The branch that came doesn't hold your branch.")?;
-    git(repo, &["-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-tags", "--no-write-fetch-head", file, &head])?;
-    git(repo, &["cat-file", "-e", &format!("{tip}^{{commit}}")])?;
+    git(repo, &["-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-tags", "--no-write-fetch-head", file, &head], run)?;
+    git(repo, &["cat-file", "-e", &format!("{tip}^{{commit}}")], run)?;
     Ok(tip)
 }
 
@@ -778,7 +787,10 @@ pub(crate) fn section(factory: &Factory, config: &Config, agent: &AgentConfig, p
         );
     }
     let repo = plan.checkout.repo.display();
-    let main = trees::main_branch(&plan.checkout.repo).unwrap_or_else(|| "the main branch".to_owned());
+    let main = crate::programs::git(&factory.home)
+        .ok()
+        .and_then(|run| trees::main_branch(&plan.checkout.repo, &run))
+        .unwrap_or_else(|| "the main branch".to_owned());
     format!(
         "## Own checkout
 
@@ -801,4 +813,15 @@ Other branches of the repository on Claktory's computer are here as home/<branch
         branch = plan.checkout.branch,
         fetched = fetched_refs(&plan.agent),
     )
+}
+
+/// factoryd's git for the main checkout's repository, which every agent
+/// with a checkout shares (`crate::programs::git`), as a checkout here's
+/// main branch is read.
+pub(super) fn shared_git(factory: &Factory) -> Result<Program, Failed> {
+    crate::programs::git(&factory.home).map_err(|why| Failed::Said(format!("Claktory can't run git safely here: {why}")))
+}
+
+fn git(dir: &Path, args: &[&str], run: &Program) -> Result<String, String> {
+    repos::git_as(dir, args, run)
 }

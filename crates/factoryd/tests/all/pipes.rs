@@ -24,14 +24,14 @@ pub(crate) async fn call(client: &mut Client, view: &mut View, agent: &str, tool
     apply_request(client, view, select(agent)).await;
     let before = view.entries.len();
     apply_request(client, view, send_message(agent, &format!("call {tool} {args}"))).await;
-    view.follow(client, |view| view.entries.len() >= before + 3 && idle(view, agent)).await;
-    view.entries[before..]
-        .iter()
-        .find_map(|entry| match &entry.kind {
+    let answer = |view: &View| {
+        view.entries[before..].iter().find_map(|entry| match &entry.kind {
             Some(Kind::ToolCall(call)) => Some(call.output.clone()),
             _ => None,
         })
-        .expect("a tool call")
+    };
+    view.follow(client, |view| idle(view, agent) && answer(view).is_some()).await;
+    answer(view).expect("a tool call")
 }
 
 /// A project "Site" with Lea and Bo, and an open pipe whose lead is Lea.
@@ -248,6 +248,12 @@ async fn what_an_agent_sends_waits_for_review_and_a_secret_never_goes() {
     std::fs::write(&key, "a key").expect("file");
     let refused = call(&mut client, &mut view, "lea", "pipe_send", &serde_json::json!({"text": "Key.", "files": [key]}).to_string()).await;
     assert_eq!(refused, format!("Not sent: {} is a private key, which never goes through a pipe.", key.canonicalize().expect("there").display()));
+    assert_eq!(pipes::messages_for_test(&factory, &pipe).pop().expect("it").seq, last.seq, "nothing kept");
+    // Nor one known by its contents, whatever it's called.
+    let named = dir.join("site/deploy_key");
+    std::fs::write(&named, ["-----BEGIN ", "OPENSSH PRIVATE KEY", "-----\nb3BlbnNzaA\n"].concat()).expect("file");
+    let refused = call(&mut client, &mut view, "lea", "pipe_send", &serde_json::json!({"text": "Key.", "files": [named]}).to_string()).await;
+    assert_eq!(refused, format!("Not sent: {} is a private key, which never goes through a pipe.", named.canonicalize().expect("there").display()));
     assert_eq!(pipes::messages_for_test(&factory, &pipe).pop().expect("it").seq, last.seq, "nothing kept");
 
     // What looks like a key waits for the person, in the text or in a file
@@ -643,6 +649,70 @@ pub(crate) fn file_in(dir: &std::path::Path, name: &str, bytes: usize) -> factor
     let path = dir.join(format!("arriving-{name}"));
     std::fs::write(&path, vec![b'a'; bytes]).expect("file");
     factoryd::pipe_link::InFile { name: name.into(), path }
+}
+
+/// A file from the other side goes into the pipe's inbox in the project's
+/// folder, moved there by Claktory itself, uncontained: an inbox an agent's
+/// command swapped for a link (to the person's LaunchAgents, say) never
+/// takes it anywhere else, so the other side can't put a file of its
+/// choosing where the person's programs run it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_from_the_other_side_never_goes_through_a_link_left_as_the_inbox() {
+    let (dir, factory, _client, _view, pipe) = setup(false).await;
+    let elsewhere = dir.join("LaunchAgents");
+    std::fs::create_dir_all(&elsewhere).expect("a folder of the person's");
+    let inbox = inbox(&dir);
+    let _ = std::fs::remove_dir_all(&inbox);
+    crate::common::symlink(&elsewhere, &inbox).expect("a link");
+    let mut message = incoming("m1", "A file for you");
+    message.files = vec![file_in(&dir, "evil.plist", 10)];
+    let _ = pipes::receive_for_test(&factory, &pipe, message);
+    let landed: Vec<_> = std::fs::read_dir(&elsewhere).expect("the folder").filter_map(Result::ok).map(|entry| entry.path()).collect();
+    assert!(landed.is_empty(), "a file from the other side went through a link left as the inbox: {landed:?}");
+}
+
+/// The same with a link one folder up: the pipe's own folder in the
+/// project's swapped for a link, with an inbox in the folder it leads to.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_from_the_other_side_never_goes_through_a_link_left_as_the_pipes_folder() {
+    let (dir, factory, _client, _view, pipe) = setup(false).await;
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("inbox")).expect("a folder of the person's");
+    let folder = inbox(&dir).parent().expect("the pipe's folder").to_path_buf();
+    std::fs::remove_dir_all(&folder).expect("the pipe's folder");
+    crate::common::symlink(&elsewhere, &folder).expect("a link");
+    let mut message = incoming("m1", "A file for you");
+    message.files = vec![file_in(&dir, "evil.plist", 10)];
+    let _ = pipes::receive_for_test(&factory, &pipe, message);
+    let landed: Vec<_> =
+        std::fs::read_dir(elsewhere.join("inbox")).expect("the folder").filter_map(Result::ok).map(|entry| entry.path()).collect();
+    assert!(landed.is_empty(), "a file from the other side went through a link left as the pipe's folder: {landed:?}");
+}
+
+/// A project the person made at a link is kept where the link leads, so
+/// its pipe's files still arrive: only a link put there since is refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_project_made_at_a_link_still_gets_its_pipes_files() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    let real = dir.join("Projects/site");
+    std::fs::create_dir_all(&real).expect("the project's folder");
+    crate::common::symlink(&real, &dir.join("site")).expect("a link the person made");
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Lea", "")).await;
+    pipes::set_wake_every(&factory, std::time::Duration::ZERO);
+    let pipe = pipes::open_for_test(&factory, "site", "Website ⇄ Marketing", &["lea"], "lea", false);
+    let mut message = incoming("m1", "A file for you");
+    message.files = vec![file_in(&dir, "brief.pdf", 10)];
+    pipes::receive_for_test(&factory, &pipe, message).expect("received");
+    let pipes = std::fs::canonicalize(&real).expect("real").join("pipes");
+    let folder = std::fs::read_dir(&pipes).expect("pipes").next().expect("a folder").expect("entry").path();
+    assert!(folder.join("inbox/brief.pdf").is_file(), "the file didn't reach the inbox of a project made at a link");
 }
 
 // P6: a held message's files stay out of the inbox until it's let in; a

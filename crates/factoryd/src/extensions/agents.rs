@@ -370,6 +370,7 @@ impl Extension for Agents {
         };
         if needs_you {
             tools.push(crate::needs_you::rivet::tool(factory, agent));
+            tools.push(crate::find::rivet::tool(factory, agent));
         }
         // Giving up messaging an agent of another project.
         if also && !admin {

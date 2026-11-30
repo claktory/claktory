@@ -92,6 +92,7 @@ class _Tunnels implements OrgTunnels {
   final personal = <String>[];
   final org = <(String, String, List<String>)>[];
   final lookups = <String>[];
+  final orgKeys = <String>[];
 
   @override
   Future<Tunnel> open({
@@ -108,12 +109,14 @@ class _Tunnels implements OrgTunnels {
   @override
   Future<Tunnel> openOrg({
     required String deviceKey,
+    required String org,
     required String endpointId,
     required List<String> relays,
     List<String> addresses = const [],
     String lookup = '',
   }) async {
-    org.add((deviceKey, endpointId, relays));
+    this.org.add((deviceKey, endpointId, relays));
+    orgKeys.add(org);
     lookups.add(lookup);
     return tunnel;
   }
@@ -233,6 +236,11 @@ void main() {
     expect((key, endpoint), (_acmeKey, _sales));
     expect(relays, [_relay]);
     expect(tunnels.lookups.single, 'https://acme.example/pkarr');
+    expect(
+      tunnels.orgKeys.single,
+      _org,
+      reason: "each relay connection says it's the organization's",
+    );
     await backend.close();
     await server.close(force: true);
   });

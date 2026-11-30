@@ -204,6 +204,10 @@ pub struct Sandbox {
     /// a QA build of factoryd lies about whose it is (E11 row 6).
     pub claim_email: Option<String>,
     pub claim_claktory_id: Option<String>,
+    /// Its account service runs with `--web-approval` (`up --web-approval`):
+    /// the account page's Delete account and Remove wait for a device's
+    /// approval.
+    pub web_approval: bool,
     /// Who made it (`caller`), and when (ms since 1970): `down --all` ends
     /// only the caller's own. Empty and 0 for sandboxes from before.
     pub owner: String,
@@ -262,6 +266,7 @@ impl Sandbox {
             "machine_name": self.machine_name,
             "speech": self.speech,
             "browser": self.browser,
+            "web_approval": self.web_approval,
             "claims": (self.claim_email.is_some() || self.claim_claktory_id.is_some())
                 .then(|| json!({"email": self.claim_email, "claktory_id": self.claim_claktory_id})),
             "claude": self.claude.then(|| json!({
@@ -303,6 +308,7 @@ impl Sandbox {
             "claude_second": self.claude_second,
             "claim_email": self.claim_email,
             "claim_claktory_id": self.claim_claktory_id,
+            "web_approval": self.web_approval,
             "owner": self.owner,
             "created_ms": self.created_ms,
         })
@@ -340,6 +346,7 @@ impl Sandbox {
             claude_second: record.get("claude_second").and_then(Value::as_bool).unwrap_or(false),
             claim_email: record.get("claim_email").and_then(Value::as_str).map(str::to_owned),
             claim_claktory_id: record.get("claim_claktory_id").and_then(Value::as_str).map(str::to_owned),
+            web_approval: record.get("web_approval").and_then(Value::as_bool).unwrap_or(false),
             owner: record.get("owner").and_then(Value::as_str).unwrap_or_default().to_owned(),
             created_ms: number("created_ms").unwrap_or(0),
         })
@@ -400,6 +407,8 @@ pub struct Up {
     pub name: Option<String>,
     pub port: Option<u16>,
     pub account: bool,
+    /// Its account service with `--web-approval`.
+    pub web_approval: bool,
     /// qa-model for its agents, with this script (or the built-in answers).
     pub model: Option<Option<PathBuf>>,
     /// The machine name it shows; "qa-<name>" when left out.
@@ -497,6 +506,7 @@ pub fn up(request: Up) -> Result<Sandbox, Failure> {
         claude_second: request.claude && request.claude_second,
         claim_email: request.claim_email.clone(),
         claim_claktory_id: request.claim_claktory_id.clone(),
+        web_approval: request.account && request.web_approval,
         owner: caller(),
         created_ms: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -609,13 +619,7 @@ fn start(sandbox: &mut Sandbox, account: bool, model: Option<&Option<PathBuf>>, 
         let log = log_file(&dir.join("account.log"))?;
         let mut serve = command(&sandbox.bin.join(program("claktory-account")), sandbox);
         serve
-            .arg("serve")
-            .arg("--db")
-            .arg(dir.join("account/account.db"))
-            .arg("--secrets")
-            .arg(&secrets)
-            .args(["--listen", &format!("127.0.0.1:{port}"), "--email", "folder", "--mail-dir"])
-            .arg(sandbox.mail())
+            .args(account_args(sandbox, port, &secrets))
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|error| Failure::failed(error.to_string()))?)
             .stderr(log);
@@ -778,6 +782,20 @@ fn command(program: &Path, sandbox: &Sandbox) -> Command {
     command.env("HOME", sandbox.dir.join("user"));
     command.current_dir(&sandbox.dir);
     command
+}
+
+/// What a sandbox's account service is started with, on `port`, its keys
+/// in `secrets`: its own database and mail folder, and `--web-approval`
+/// when the sandbox asked for it.
+fn account_args(sandbox: &Sandbox, port: u16, secrets: &Path) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec!["serve".into(), "--db".into(), sandbox.dir.join("account/account.db").into()];
+    args.extend(["--secrets".into(), secrets.as_os_str().to_owned()]);
+    args.extend(["--listen".into(), format!("127.0.0.1:{port}").into(), "--email".into(), "folder".into()]);
+    args.extend(["--mail-dir".into(), sandbox.mail().into()]);
+    if sandbox.web_approval {
+        args.push("--web-approval".into());
+    }
+    args
 }
 
 /// The settings a sandbox starts with: Claktory's defaults, with the account
@@ -1119,6 +1137,34 @@ mod tests {
         let again = keep_logs(&root, &dir).expect("kept again");
         assert_eq!(std::fs::read_to_string(again.join("factoryd.log")).unwrap(), "the next try", "the latest failure's");
         assert!(keep_logs(&root, &dir).is_none(), "no logs left, nothing kept");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn its_account_service_runs_with_web_approval_only_when_asked() {
+        let root = std::env::temp_dir().join(format!("claktory-qa-approval-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let record = |web_approval: Option<bool>| {
+            let mut record = serde_json::json!({"name": "mv", "port": 7600, "pid": 0, "bin": "/nowhere"});
+            if let Some(web_approval) = web_approval {
+                record["web_approval"] = Value::from(web_approval);
+            }
+            std::fs::write(root.join("sandbox.json"), record.to_string()).unwrap();
+            Sandbox::load(&root).expect("a sandbox")
+        };
+        let secrets = root.join("account/secrets.json");
+        let asks = |sandbox: &Sandbox| account_args(sandbox, 7601, &secrets).iter().any(|arg| arg == "--web-approval");
+        let asked = record(Some(true));
+        assert!(asked.web_approval && asks(&asked));
+        assert!(!asks(&record(Some(false))));
+        assert!(!asks(&record(None)), "a sandbox from before: off");
+        // Kept as it's recorded.
+        asked.save().unwrap();
+        assert!(Sandbox::load(&root).expect("a sandbox").web_approval);
+        let args = account_args(&asked, 7601, &secrets);
+        assert_eq!(args[..2], ["serve".into(), std::ffi::OsString::from("--db")], "{args:?}");
+        assert!(args.windows(2).any(|pair| pair[0] == "--listen" && pair[1] == "127.0.0.1:7601"), "{args:?}");
         let _ = std::fs::remove_dir_all(root);
     }
 

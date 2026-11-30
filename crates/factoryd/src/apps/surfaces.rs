@@ -480,16 +480,12 @@ fn device_key(factory: &Factory) -> [u8; 32] {
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).expect("the system's random source");
         #[cfg(unix)]
-        let kept = (|| -> std::io::Result<()> {
-            use std::io::Write as _;
-            use std::os::unix::fs::OpenOptionsExt as _;
-            std::fs::create_dir_all(path.parent().expect("in apps"))?;
-            let temporary = path.with_extension("new");
-            let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&temporary)?;
-            file.write_all(&key)?;
-            file.sync_all()?;
-            std::fs::rename(&temporary, &path)
-        })();
+        let kept = std::fs::create_dir_all(path.parent().expect("in apps")).and_then(|()| {
+            crate::factory::replace_with(&path, Some(0o600), |file| {
+                std::io::Write::write_all(file, &key)?;
+                file.sync_all()
+            })
+        });
         // 0600 on Windows: created private, then renamed over (`windows::private`).
         #[cfg(windows)]
         let kept = std::fs::create_dir_all(path.parent().expect("in apps"))

@@ -61,6 +61,8 @@ waiting_sources! {
     MacBrowserOffer => "Mac browser setup offer",
     ProtectedPlace => "protected folder",
     Join => "computer join approval",
+    AccountPage => "account page approval",
+    OrgRequest => "organization request",
     Alert => "unread alert",
 }
 
@@ -123,6 +125,7 @@ fn card(hide: &Redactor, entry: &v1::Entry, owner: String, private: bool) -> Car
             Kind::PipeStart(_) => "pipe start",
             Kind::AppGrant(_) | Kind::AppAccess(_) => "app access approval",
             Kind::ComputerRequest(_) => "computer request",
+            Kind::OrgCreateRequest(_) => "organization creation approval",
             _ => source.label(),
         };
     }
@@ -236,6 +239,21 @@ fn claktory_rows(factory: &Factory, inner: &Inner, answered: &Answered, cards: &
         for _ in account.authorizations_waiting.iter().filter(|id| !id.is_empty()) {
             cards.push(Card::claktory(Source::Join, 0));
         }
+        for _ in account.page_approvals_waiting.iter().filter(|asked| !asked.id.is_empty()) {
+            cards.push(Card::claktory(Source::AccountPage, 0));
+        }
+    }
+    for request in crate::org::requests::view(factory) {
+        use v1::OrgRequestKind as K;
+        let mut row = Card::claktory(Source::OrgRequest, request.since_ms);
+        row.kind = match request.kind() {
+            K::Device => "organization device approval",
+            K::OtherAccount => "organization other account approval",
+            K::DoorNotice => "organization door notice",
+            K::Joined => "organization member joined",
+            _ => Source::OrgRequest.label(),
+        };
+        cards.push(row);
     }
     for place in crate::protected::view(factory, config).into_iter().filter(|place| place.needs_you) {
         cards.push(Card::claktory(Source::ProtectedPlace, place.needs_you_since_ms));

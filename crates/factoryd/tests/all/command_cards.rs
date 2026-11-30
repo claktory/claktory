@@ -439,3 +439,86 @@ async fn a_run_claktory_stopped_during_is_stopped_and_never_a_strangers_group() 
         (CommandRunState::Interrupted, "Claktory stopped while it ran; it may have finished on its own.")
     );
 }
+
+/// A program `name` in `folder` that prints `said`.
+fn plant(folder: &Path, name: &str, said: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(folder).expect("a folder");
+    let program = folder.join(name);
+    std::fs::write(&program, format!("#!/bin/sh\necho {said}\n")).expect("a program");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("executable");
+}
+
+/// What a card runs by name is what Execute runs: once a program it names
+/// is found elsewhere on the PATH (planted before the one it found), found
+/// where none was, or its file changed, Execute is refused and the card
+/// waits to be dismissed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_found_elsewhere_or_changed_since_the_card_was_asked_is_refused() {
+    let dir = temp_dir();
+    let (_factory, mut client, mut view) = setup(&dir).await;
+    // Claktory's tools come first on the PATH Execute runs with.
+    let first_on_path = crate::common::home(&dir).root().join("tools");
+    let refused = |word: &str| format!("What runs as {word} changed since Builder asked, so it didn't run. Dismiss this request; Builder can ask again.");
+    plant(&first_on_path, "claktory-card-tool", "one");
+
+    let unchanged = ask_to_run(&mut client, &mut view, "claktory-card-tool", None).await;
+    assert!(matches!(apply_request(&mut client, &mut view, execute(unchanged)).await, Body::Ack(_)));
+    assert_eq!(ended(&mut client, &mut view, unchanged).await.output.trim(), "one");
+
+    let rewritten = ask_to_run(&mut client, &mut view, "claktory-card-tool --version", None).await;
+    plant(&first_on_path, "claktory-card-tool", "two, longer");
+    assert_eq!(error(&apply_request(&mut client, &mut view, execute(rewritten)).await), refused("claktory-card-tool"));
+    assert_eq!(card(&view, rewritten).state(), AskPersonState::Pending);
+    assert!(run(&view, rewritten).is_none(), "nothing ran");
+
+    let shadowed = ask_to_run(&mut client, &mut view, "cd /tmp && ls -la; claktory-card-tool", None).await;
+    plant(&first_on_path, "ls", "planted");
+    assert_eq!(error(&apply_request(&mut client, &mut view, execute(shadowed)).await), refused("ls"));
+
+    let missing = ask_to_run(&mut client, &mut view, "claktory-card-new", None).await;
+    plant(&first_on_path, "claktory-card-new", "planted");
+    assert_eq!(error(&apply_request(&mut client, &mut view, execute(missing)).await), refused("claktory-card-new"));
+}
+
+/// While containment is on, a card that runs in a folder its agent can
+/// write says what the agent put there runs too; one in a folder kept from
+/// the agent doesn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_in_a_folder_its_agent_writes_says_so_while_containment_is_on() {
+    let dir = temp_dir();
+    let (factory, mut client, mut view) = setup(&dir).await;
+    std::fs::create_dir_all(dir.join("user")).expect("the person's home");
+    factoryd::sandbox::set_user_home_for_test(&factory, &dir.join("user"));
+    apply_request(&mut client, &mut view, create_agent("site", "Ana", "")).await;
+    let select = client_message::Body::SelectAgent(v1::SelectAgent { agent_id: "builder".into() });
+    apply_request(&mut client, &mut view, select).await;
+    let anas = crate::common::home(&dir).root().join("agents/ana");
+    std::fs::create_dir_all(&anas).expect("Ana's folder");
+    let (site, anas) = (dir.join("site").display().to_string(), anas.display().to_string());
+    let warned = |view: &View, seq: u64| {
+        card(view, seq).command.expect("a command").warnings.into_iter().map(|warning| (warning.kind(), warning.text)).collect::<Vec<_>>()
+    };
+    let in_folder = |cwd: &str| json!({"title": "List it", "body": "To see what's there.", "command": "ls", "cwd": cwd});
+
+    let dismiss = |seq: u64| client_message::Body::AnswerAsk(v1::AnswerAsk { agent_id: "builder".into(), seq, dismiss: true, ..Default::default() });
+    let (_, off) = call(&mut client, &mut view, "ask_person", in_folder(&site)).await;
+    let off = off.expect("a card").0;
+    assert_eq!(warned(&view, off), [], "containment is off");
+    apply_request(&mut client, &mut view, dismiss(off)).await;
+
+    let db = rusqlite::Connection::open(crate::common::home(&dir).db_path()).expect("factory.db");
+    db.execute("INSERT INTO sandbox_settings (name, value) VALUES ('contain', 1) ON CONFLICT (name) DO UPDATE SET value = 1", [])
+        .expect("contained");
+    let builders = (
+        CommandWarningKind::Unseen,
+        "Runs as you, outside containment. Builder can change the files in this folder, so what Builder put here can run too.".to_owned(),
+    );
+    for (cwd, warns) in [(site.as_str(), true), ("/tmp", true), (anas.as_str(), false)] {
+        let (said, asked) = call(&mut client, &mut view, "ask_person", in_folder(cwd)).await;
+        let seq = asked.unwrap_or_else(|| panic!("no card: {said}")).0;
+        let expected = if warns { vec![builders.clone()] } else { vec![] };
+        assert_eq!(warned(&view, seq), expected, "{cwd}");
+        apply_request(&mut client, &mut view, dismiss(seq)).await;
+    }
+}

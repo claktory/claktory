@@ -36,6 +36,13 @@ regexTarget = "match"
 regexes = ['''^/Users/kai$''']
 
 [[rules.allowlists]]
+description = "The organization card's tests (app/test/org_create_card_test.dart, since 9b2fa1a89): a made-up /Users/leo home in the sample server's ssh identity file, not this machine's home, nothing real behind it"
+condition = "AND"
+paths = ['''^app/test/org_create_card_test\.dart$''']
+regexTarget = "match"
+regexes = ['''^/Users/leo$''']
+
+[[rules.allowlists]]
 description = "The browser daemon's pin test (crates/factoryd/src/browser_runner/daemon/pin.rs, the_supervisors_own_pid_is_read_not_a_sub_process, since a300d6e01): sample launchctl print output with a made-up /Users/matt home in the LaunchAgent and supervisor paths, not this machine's home, nothing real behind it"
 condition = "AND"
 paths = ['''^crates/factoryd/src/browser_runner/daemon/pin\.rs$''']
@@ -141,6 +148,20 @@ condition = "AND"
 paths = ['''^app/windows/test/windows_smoke\.cpp$''']
 regexTarget = "secret"
 regexes = ['''^smoke-private-half-1234567890$''']
+
+[[rules.allowlists]]
+description = "The code-sightings test (crates/factoryd/src/code_sightings.rs, a_redactor_hiding_codes_tells_of_each_and_hides_live_ones_alone, since eeeb7dd86): a stand-in pairing token, the SHA-256 of the word test (9f86d081...0a08); no credential"
+condition = "AND"
+paths = ['''^crates/factoryd/src/code_sightings\.rs$''']
+regexTarget = "secret"
+regexes = ['''^9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08$''']
+
+[[rules.allowlists]]
+description = "The seats-hold sign-in test (crates/factoryd/tests/all/sign_in_origins.rs, since cde8245a8): a made-up OpenRouter-shaped key for a test person, sk-or-v1-ben-Hn2Qm9Xc4Lk8Wz3PdVb7, too short to be a real one; no credential"
+condition = "AND"
+paths = ['''^crates/factoryd/tests/all/sign_in_origins\.rs$''']
+regexTarget = "secret"
+regexes = ['''^sk-or-v1-ben-Hn2Qm9Xc4Lk8Wz3PdVb7$''']
 
 [[rules.allowlists]]
 description = "Cargo.lock (the workspace's and the app's Rust, app/rust) lists libcrux's crates (libcrux-secrets, then libcrux-sha3), which the generic rule reads as a key named secrets: crate names in the lock file only"

@@ -5,7 +5,7 @@
 //! restarted, then get what was waiting. Background tasks that were running
 //! are watched again, so their agents still hear when they finish.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use factory_agent::{Finished, Task};
@@ -107,7 +107,8 @@ impl Factory {
     pub(crate) fn task_started(&self, agent: &str, task: &Task) {
         let origin = crate::activity::origin::of_run(self, agent);
         let task = &Task { command: self.redaction_for(agent).redact(&task.command), ..task.clone() };
-        if let Err(error) = self.store.start_task(agent, task, origin.as_ref()) {
+        let heavy = self.heavy.lane_of(agent, &task.id);
+        if let Err(error) = self.store.start_task(agent, task, origin.as_ref(), heavy) {
             tracing::error!(agent, task = %task.id, %error, "could not record a background task");
         }
         crate::extensions::tasks::refresh_view(self);
@@ -232,11 +233,16 @@ impl Factory {
                 tokio::spawn(factory.clone().run(id));
             }
         });
+        // A heavy job running on holds its build slot again until it ends.
+        let heavy: HashMap<(String, String), factory_agent::tools::slots::Lane> =
+            self.store.heavy_tasks()?.into_iter().map(|(agent, task, lane)| ((agent, task), lane)).collect();
         for (agent, task) in watched {
             let factory = Arc::downgrade(self);
             let redaction = self.redaction_for(&agent);
+            let slot = heavy.get(&(agent.clone(), task.id.clone())).map(|lane| self.heavy.occupy(&agent, &task.id, *lane));
             tokio::spawn(async move {
                 let done = task.wait_detached(&redaction).await;
+                drop(slot);
                 if let Some(factory) = factory.upgrade() {
                     factory.task_finished(&agent, done);
                 }

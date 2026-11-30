@@ -67,14 +67,20 @@ void openAppsTab(BuildContext context) {
   AppScope.of(context).marketplaceTab.value = 'apps';
 }
 
-/// Opens [app]'s [view] (empty: its first). On a Mac or an iPad it fills
+/// Opens [app]'s [view] (empty: its first), with [params] (JSON) for it
+/// to start from. On a Mac or an iPad it fills
 /// the window, as an expanded pane does, over everything as it was: the
 /// agent's layout doesn't change, and Back, Collapse or Esc returns to it.
 /// Where Settings → Display says apps (or this one) open beside the
 /// conversation, it's a pane there instead. On a phone it opens as a page
 /// over the agent's conversation. An app with no views opens its place in
 /// the Marketplace's Apps tab.
-void openApp(BuildContext context, AppInfo app, [String view = '']) {
+void openApp(
+  BuildContext context,
+  AppInfo app, [
+  String view = '',
+  String params = '',
+]) {
   final scope = AppScope.scope(context);
   if (app.views.isEmpty) {
     openAppsTab(context);
@@ -86,7 +92,7 @@ void openApp(BuildContext context, AppInfo app, [String view = '']) {
   final phone = PhoneRoutes.of(context);
   if (phone != null) {
     if (scope.page.value != AppPage.agent) AppScope.closePage(context);
-    phone.pushApp(_appLeaf(app, view));
+    phone.pushApp(_appLeaf(app, view, params));
     return;
   }
   final backend = scope.backend;
@@ -95,10 +101,10 @@ void openApp(BuildContext context, AppInfo app, [String view = '']) {
     appKind,
     appId: app.id,
   )) {
-    _openBeside(context, backend, app, view);
+    _openBeside(context, backend, app, view, params);
     return;
   }
-  _expandIn(context, _appLeaf(app, view));
+  _expandIn(context, _appLeaf(app, view, params));
 }
 
 /// [app]'s [view] as a pane beside the selected agent's conversation, or
@@ -108,6 +114,7 @@ void _openBeside(
   Backend backend,
   AppInfo app,
   String view,
+  String params,
 ) {
   final workspace = backend.workspace;
   final agent =
@@ -125,9 +132,16 @@ void _openBeside(
     ]);
     return;
   }
-  fireAndLog(
-    backend.setLayout(agent.id, withApp(root, app, view, paneFitOf(backend))),
-  );
+  final next = withApp(root, app, view, paneFitOf(backend));
+  if (params.isNotEmpty) {
+    final before = {for (final pane in leaves(root)) pane.id};
+    for (final pane in leaves(next)) {
+      if (!before.contains(pane.id) && pane.leaf.appId == app.id) {
+        pane.leaf.params = params;
+      }
+    }
+  }
+  fireAndLog(backend.setLayout(agent.id, next));
 }
 
 /// Shows [leaf] filling the window, beside the selected agent (or the
@@ -141,7 +155,7 @@ void _expandIn(BuildContext context, ViewLeaf leaf) {
 }
 
 /// [app]'s [view] (empty: its first) as a leaf of its own.
-ViewLeaf _appLeaf(AppInfo app, String view) {
+ViewLeaf _appLeaf(AppInfo app, String view, [String params = '']) {
   final spec = view.isEmpty
       ? app.views.first
       : app.views.where((v) => v.id == view).firstOrNull;
@@ -150,6 +164,7 @@ ViewLeaf _appLeaf(AppInfo app, String view) {
     appId: app.id,
     view: spec?.id ?? view,
     title: spec?.title ?? '',
+    params: params,
   );
 }
 

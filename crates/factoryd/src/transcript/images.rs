@@ -94,8 +94,8 @@ pub(crate) fn store(message: &mut Message, dir: &Path) -> std::io::Result<()> {
         // reads back here (one shared from elsewhere is copied in).
         if let Some((path, name)) = data.file() {
             let here = dir.join(&name);
-            if path != here && !here.exists() {
-                result = std::fs::create_dir_all(dir).and_then(|()| copy_once(&path, &here));
+            if path != here && std::fs::symlink_metadata(&here).is_err() {
+                result = copy_once(&path, &here);
             }
             return;
         }
@@ -110,42 +110,28 @@ pub(crate) fn store(message: &mut Message, dir: &Path) -> std::io::Result<()> {
     result
 }
 
-/// A file beside `to`, renamed over it, so a crash never leaves half an
-/// image under its name.
-fn temporary(to: &Path) -> PathBuf {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |elapsed| elapsed.subsec_nanos());
-    let name = to.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    to.with_file_name(format!(".{name}.{}.{nanos}.tmp", std::process::id()))
-}
-
-/// Writes `bytes` to `dir/name` unless it's there.
+/// Writes `bytes` to `dir/name` unless it's there, holding them.
 fn write_once(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     let path = dir.join(name);
-    if path.exists() {
+    if factory_agent::types::read_stored(&path, name).is_ok() {
         return Ok(());
     }
-    std::fs::create_dir_all(dir)?;
-    let tmp = temporary(&path);
-    let written = (|| {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    conversation(dir).replace_with(&path, None, |file| {
         file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, &path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
+        file.sync_all()
+    })
+}
+
+/// The conversation's folder `dir` (its images' folder) is in, which its
+/// agent's commands write too.
+fn conversation(dir: &Path) -> factory_agent::own_files::OwnFolder {
+    factory_agent::own_files::OwnFolder::new(dir.parent().unwrap_or(dir))
 }
 
 /// Copies the stored image at `from` to `to`.
 fn copy_once(from: &Path, to: &Path) -> std::io::Result<()> {
-    let tmp = temporary(to);
-    let copied = std::fs::copy(from, &tmp).and_then(|_| std::fs::rename(&tmp, to));
-    if copied.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    copied
+    let into = to.parent().map_or_else(|| conversation(to), conversation);
+    into.replace_with(to, None, |file| std::io::copy(&mut crate::factory::open_no_link(from)?, file).map(drop))
 }
 
 /// Where the stored image `name` is for the segment at `segment`: in its
@@ -345,6 +331,25 @@ mod tests {
         assert_eq!(result.content[0], ToolResultPart::Text { text: IMAGE_GONE.to_owned() });
         let Message::User(UserMessage { content: UserContent::Parts(parts), .. }) = &sneaky[0] else { panic!("parts") };
         assert_eq!(parts[1], UserPart::Text { text: IMAGE_GONE.to_owned() });
+    }
+
+    /// An image's file changed since it was stored (another image in its
+    /// place) isn't sent as the conversation's image, and storing that
+    /// image again writes it back.
+    #[test]
+    fn an_image_whose_file_changed_isnt_read_and_is_written_again() {
+        let dir = Scratch::new();
+        let mut kept = vec![result(&[png(4)])];
+        store(&mut kept[0], &dir.path().join(DIR)).expect("stored");
+        let name = files(dir.path()).remove(0);
+        let json = factory_agent::types::naming_stored_images(|| serde_json::to_string(&kept)).expect("json");
+        std::fs::write(dir.path().join(DIR).join(&name), base64::engine::general_purpose::STANDARD.decode(png(5)).expect("png"))
+            .expect("replaced");
+        let mut read = round_trip(&serde_json::from_str::<Vec<Message>>(&json).expect("parsed"), &dir.path().join("segment-0001.jsonl"));
+        assert_eq!(images(&mut read), [None]);
+        let mut again = vec![result(&[png(4)])];
+        store(&mut again[0], &dir.path().join(DIR)).expect("stored");
+        assert_eq!(images(&mut again), [Some(png(4))]);
     }
 
     #[test]

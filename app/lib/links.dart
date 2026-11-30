@@ -31,6 +31,7 @@ import 'mobile/permission.dart' show permissionHost;
 import 'org/join_link.dart';
 import 'rail.dart' show PhoneClaktories;
 import 'scope.dart';
+import 'setup.dart' show SetupScope, SetupStage;
 import 'visible_codes.dart' show nameInText;
 
 /// The schemes this app's builds open links with.
@@ -349,8 +350,31 @@ class _LinkOpenerState extends State<LinkOpener> {
     );
   }
 
+  /// How this computer is used was still being found out at the last
+  /// link: links wait for the answer ([didChangeDependencies]).
+  var _waitingForSetup = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final setup = SetupScope.of(context);
+    if (_waitingForSetup && setup?.stage != SetupStage.checking) {
+      _waitingForSetup = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _next());
+    }
+  }
+
   void _next() {
     if (!mounted) return;
+    // Started by the link itself, the app is still finding out how this
+    // computer is used: the link waits for the answer, so Join opens in
+    // the first launch's card when that's what shows, as when the app was
+    // already open, rather than in a dialog over it.
+    final setup = context.getInheritedWidgetOfExactType<SetupScope>()?.notifier;
+    if (setup?.stage == SetupStage.checking) {
+      _waitingForSetup = true;
+      return;
+    }
     final link = _links.take();
     if (link == null) return;
     // An organization's join link opens Add a Claktory at its Join, and
@@ -360,6 +384,11 @@ class _LinkOpenerState extends State<LinkOpener> {
     if (orgJoinLink(link) case final join?) {
       PhoneDrawerHost.closeAll();
       showAddClaktory(context, join: join);
+      return;
+    }
+    if (isBareJoinLink(link)) {
+      PhoneDrawerHost.closeAll();
+      showAddClaktory(context, join: link);
       return;
     }
     if (belongsInBrowser(link)) {

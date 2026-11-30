@@ -62,12 +62,13 @@ title = "People"
 /// action's context `ask`) is one claktory:org function, asked in that
 /// call: "read <topic> <scope>", "publish <topic> <scope> <after> <body>",
 /// "driver", "may <permission>", "agents", "waiting", "door",
-/// "set-door <grant>". Opening a view reads
+/// "set-door <grant>", "deploy <name> <size> <host> <member|chat>",
+/// "deploys". Opening a view reads
 /// people and tries to publish it. What each answered is logged and, in a
 /// view, pushed to it; an action may push to another surface too (its
 /// context's `elsewhere`).
 #[derive(Clone, Default)]
-struct Stand {
+pub(crate) struct Stand {
     log: Arc<Mutex<Vec<String>>>,
     out: Arc<Mutex<Option<mpsc::UnboundedSender<Frame>>>>,
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<Host>>>>,
@@ -75,7 +76,7 @@ struct Stand {
 }
 
 impl Stand {
-    fn log(&self) -> Vec<String> {
+    pub(crate) fn log(&self) -> Vec<String> {
         self.log.lock().expect("log").clone()
     }
 
@@ -83,12 +84,12 @@ impl Stand {
         self.log.lock().expect("log").push(line);
     }
 
-    async fn wait_for(&self, wanted: impl Fn(&str) -> bool) -> String {
+    pub(crate) async fn wait_for(&self, wanted: impl Fn(&str) -> bool) -> String {
         self.wait_for_after(0, wanted).await
     }
 
     /// `wait_for`, among the lines logged after the first `logged`.
-    async fn wait_for_after(&self, logged: usize, wanted: impl Fn(&str) -> bool) -> String {
+    pub(crate) async fn wait_for_after(&self, logged: usize, wanted: impl Fn(&str) -> bool) -> String {
         for _ in 0..400 {
             if let Some(line) = self.log().into_iter().skip(logged).find(|line| wanted(line)) {
                 return line;
@@ -253,6 +254,16 @@ fn ask(text: &str) -> Ask {
         "agents" => Ask::Agents(wire::OrgNothing {}),
         "waiting" => Ask::Waiting(wire::OrgNothing {}),
         "door" => Ask::Door(wire::OrgNothing {}),
+        "pulled" => Ask::Pulled(wire::OrgRead { topic: word(1), scope: word(2) }),
+        "deploy" => {
+            let role = match word(4).as_str() {
+                "chat" => wire::OrgDeployRole::Chat.into(),
+                "member" => wire::OrgDeployRole::Member.into(),
+                raw => raw.parse().expect("a role, or its number"),
+            };
+            Ask::Deploy(wire::OrgDeploy { name: word(1), size: word(2), host: word(3), role })
+        }
+        "deploys" => Ask::Deploys(wire::OrgNothing {}),
         _ => Ask::Driver(wire::OrgNothing {}),
     }
 }
@@ -276,13 +287,27 @@ fn shown(answer: Answer) -> String {
         Answer::Release(release) => format!("release {release}"),
         Answer::Door(door) => format!("door {:?} {}", door.phase(), door.notices.join("|")).trim().to_owned(),
         Answer::DoorSet(_) => "door set".into(),
+        Answer::Pulled(list) => {
+            let claktories: Vec<String> = list
+                .claktories
+                .iter()
+                .map(|pulled| format!("{}:{}:{}:{}", &pulled.claktory[..4], pulled.holds, pulled.seen_at, if pulled.behind { "behind" } else { "fine" }))
+                .collect();
+            format!("pulled {} every {} {}", list.current, list.every, claktories.join(",")).trim().to_owned()
+        }
+        Answer::Deploying(id) => format!("deploying {id}"),
+        Answer::Deploys(list) => {
+            let each =
+                |deploying: &wire::OrgDeploying| format!("{} {:?} {}", deploying.name, deploying.state(), deploying.why).trim().to_owned();
+            format!("deploys {}", list.deploys.iter().map(each).collect::<Vec<_>>().join("|"))
+        }
     }
 }
 
-struct Org {
-    claktory: Claktory,
-    org: Key,
-    stand: Stand,
+pub(crate) struct Org {
+    pub(crate) claktory: Claktory,
+    pub(crate) org: Key,
+    pub(crate) stand: Stand,
 }
 
 impl Org {
@@ -293,7 +318,7 @@ impl Org {
     /// The grants on the org Claktory: its admin's, its owner's (with the
     /// org app to manage), and `more`, each {"who", and a bundle or a
     /// permission}.
-    fn grant(&self, more: &[Value]) -> u64 {
+    pub(crate) fn grant(&self, more: &[Value]) -> u64 {
         let owner = Principal::owner_of(self.claktory.here).to_string();
         let mut grants = vec![
             json!({"who": person("cto@urcompany.com", self.org), "bundle": "admin"}),
@@ -308,15 +333,15 @@ impl Org {
         feed::publish(&self.claktory.factory, "grants", scope, json!({"grants": grants})).expect("grants")
     }
 
-    fn agent(&self, id: &str) -> String {
+    pub(crate) fn agent(&self, id: &str) -> String {
         Principal::Agent { id: id.into(), claktory: self.claktory.here }.to_string()
     }
 
-    fn person(&self, name: &str) -> Principal {
+    pub(crate) fn person(&self, name: &str) -> Principal {
         Principal::org_person(&format!("{name}@urcompany.com"), self.org).expect("a person")
     }
 
-    async fn ask(&self, agent: &str, what: &str) -> String {
+    pub(crate) async fn ask(&self, agent: &str, what: &str) -> String {
         let factory = &self.claktory.factory;
         factory.call_app_tool_for_test("org", "org_ask", json!({"ask": what}), agent).await.unwrap_or_else(|why| why)
     }
@@ -332,7 +357,7 @@ impl Org {
 /// The org Claktory, with the org app installed by Claktory itself (signed
 /// with a key the test counts as Claktory's) and running, Rivet given its
 /// tool, and people published.
-async fn org() -> Org {
+pub(crate) async fn org() -> Org {
     let claktory = claktory().await;
     let key = feed::found_for_tests(&claktory.factory).expect("founded");
     let people = json!({"people": [{"email": "ana@urcompany.com", "sub": "g-ana"}, {"email": "bea@urcompany.com", "sub": "g-bea"}]});
@@ -375,18 +400,18 @@ async fn running(client: &mut Client, app: &str) {
         .await;
 }
 
-fn surface_of(body: Body) -> v1::AppSurface {
+pub(crate) fn surface_of(body: Body) -> v1::AppSurface {
     match body {
         Body::AppSurface(surface) => surface,
         other => panic!("expected AppSurface, got {other:?}"),
     }
 }
 
-fn open_people() -> v1::OpenAppView {
+pub(crate) fn open_people() -> v1::OpenAppView {
     v1::OpenAppView { app_id: "org".into(), view: "people".into(), params: "{}".into(), catalogs: vec![CATALOG.into()] }
 }
 
-fn go(surface: &str, data: Value) -> v1::AppViewAction {
+pub(crate) fn go(surface: &str, data: Value) -> v1::AppViewAction {
     let message = json!({"version": "1.0", "action": {"name": "go", "surfaceId": surface, "sourceComponentId": "go",
         "timestamp": "2026-11-29T10:00:00Z", "context": data}});
     v1::AppViewAction { surface_id: surface.into(), message: message.to_string() }
@@ -694,13 +719,16 @@ async fn only_a_person_lists_a_new_claktory_in_the_directory() {
     let start = listed(vec![place(&here, "HQ", "org", false), place(&old, "Old", "member", true)]);
     let mut version = feed::publish(factory, "directory", Scope::Everyone, serde_json::from_str(&start).unwrap()).expect("directory");
     org.grant(&[json!({"who": org.agent("ivo"), "permission": "org.deploy.write"}), json!({"who": org.agent("ivo"), "permission": "org.deploy.read"})]);
-    let refusal = "NotGranted only a person adds a Claktory to the organization, brings one back or says which is its own";
+    let refusal =
+        "NotGranted only a person adds a Claktory to the organization, brings one back, says which is its own or makes one its chat Claktory";
 
-    // Refused to an agent: a new one, one brought back, the mark moved.
+    // Refused to an agent: a new one, one brought back, the mark moved, a
+    // place made the chat Claktory, whose visitors the admins become.
     let with_build = listed(vec![place(&here, "HQ", "org", false), place(&old, "Old", "member", true), place(&build, "Build", "member", false)]);
     let brought_back = listed(vec![place(&here, "HQ", "org", false), place(&old, "Old", "member", false)]);
     let moved = listed(vec![place(&here, "HQ", "member", false), place(&old, "Old", "org", true)]);
-    for body in [&with_build, &brought_back, &moved] {
+    let made_chat = listed(vec![place(&here, "HQ", "org", false), place(&old, "Old", "chat", true)]);
+    for body in [&with_build, &brought_back, &moved, &made_chat] {
         assert_eq!(org.ask("ivo", &format!("publish directory * {version} {body}")).await, refusal, "{body}");
     }
     // Nor where the Claktories look each other up (D6-7), while their
@@ -713,19 +741,27 @@ async fn only_a_person_lists_a_new_claktory_in_the_directory() {
     // Nor the relays they all go through.
     let relayed = json!({"name": "Acme", "places": [place(&here, "HQ", "org", false), place(&old, "Old", "member", true)], "relays": ["https://relay.example.com/"]});
     assert_eq!(org.ask("ivo", &format!("publish directory * {version} {relayed}")).await, "NotGranted only a person changes the organization's relays");
-    // Its own to do: renaming, archiving, member to chat and back, addresses.
+    // Its own to do: renaming, archiving, chat back to member, addresses.
+    let chat = listed(vec![place(&here, "HQ", "org", false), place(&old, "Old", "chat", true)]);
+    version = feed::publish(factory, "directory", Scope::Everyone, serde_json::from_str(&chat).unwrap()).expect("a person's");
     for body in [
         json!({"name": "Acme", "places": [
-            {"id": here, "name": "HQ", "role": "org", "addresses": ["10.0.0.9:7600"]}, place(&old, "Old", "member", true)]})
+            {"id": here, "name": "HQ", "role": "org", "addresses": ["10.0.0.9:7600"]}, place(&old, "Old", "chat", true)]})
         .to_string(),
-        listed(vec![place(&here, "Head office", "org", false), place(&old, "Old", "member", true)]),
         listed(vec![place(&here, "Head office", "org", false), place(&old, "Old", "chat", true)]),
+        listed(vec![place(&here, "Head office", "org", false), place(&old, "Old", "member", true)]),
         listed(vec![place(&here, "Head office", "org", false)]),
     ] {
         let said = org.ask("ivo", &format!("publish directory * {version} {body}")).await;
         assert!(said.starts_with("published "), "{body}: {said}");
         version = said["published ".len()..].parse().expect("a version");
     }
+
+    // Two chat Claktories: refused, whoever publishes it.
+    let two = json!({"name": "Acme", "places": [place(&here, "HQ", "org", false), place(&old, "Old", "chat", false), place(&build, "Build", "chat", false)]});
+    assert!(feed::publish(factory, "directory", Scope::Everyone, two).is_err_and(|why| why.contains("one chat Claktory at most")));
+    let one_archived = json!({"name": "Acme", "places": [place(&here, "Head office", "org", false), place(&old, "Old", "chat", true), place(&build, "Build", "chat", false)]});
+    version = feed::publish(factory, "directory", Scope::Everyone, one_archived).expect("one of them archived");
 
     // Not an endpoint's key, or one of small order: refused, whoever publishes it.
     let not_a_point = (0..=255u8)
@@ -757,6 +793,51 @@ async fn only_a_person_lists_a_new_claktory_in_the_directory() {
         let said = line.split("said: ").nth(1).and_then(|said| said.split(';').next()).unwrap_or_default();
         version = said.strip_prefix("published ").and_then(|version| version.parse().ok()).unwrap_or_else(|| panic!("{line}"));
     }
+}
+
+/// Where each of the organization's Claktories stands with a document (15):
+/// every one the directory lists for it, but the org Claktory and the
+/// archived ones, by endpoint, for whoever reads the topic and the
+/// directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_org_app_reads_where_each_claktory_stands_with_a_document() {
+    let org = org().await;
+    let factory = &org.claktory.factory;
+    let here = org.claktory.here.hex();
+    let keys: Vec<Key> = [31u8, 32, 33].iter().map(|byte| public(&SigningKey::from_bytes(&[*byte; 32]))).collect();
+    let mut members = [keys[0], keys[1]];
+    members.sort_by_key(|key| key.hex());
+    let place = |id: &str, role: &str, archived: bool| json!({"id": id, "name": &id[..6], "role": role, "archived": archived});
+    let directory = json!({"name": "Acme", "places": [
+        place(&members[1].hex(), "member", false), place(&here, "org", false),
+        place(&members[0].hex(), "chat", false), place(&keys[2].hex(), "member", true)]});
+    feed::publish(factory, "directory", Scope::Everyone, directory).expect("directory");
+    let people = org.people_version();
+
+    assert_eq!(org.ask("ivo", "pulled people *").await, "NotGranted org.people.read");
+    org.grant(&[json!({"who": org.agent("ivo"), "permission": "org.people.read"})]);
+    assert_eq!(org.ask("ivo", "pulled people *").await, "NotGranted org.deploy.read", "it names the organization's Claktories");
+    org.grant(&[json!({"who": org.agent("ivo"), "permission": "org.people.read"}), json!({"who": org.agent("ivo"), "permission": "org.deploy.read"})]);
+    let short = |key: &Key| key.hex()[..4].to_owned();
+    // Neither has pulled; just signed, neither is behind yet.
+    assert_eq!(
+        org.ask("ivo", "pulled people *").await,
+        format!("pulled {people} every 600 {}:0:0:fine,{}:0:0:fine", short(&members[0]), short(&members[1]))
+    );
+    // One pulled it, one pulled only what came before: neither is behind
+    // within a pull interval of its pull.
+    feed::seen_for_tests(factory, members[0], &[("people/*", people)]);
+    feed::seen_for_tests(factory, members[1], &[("people/*", people - 1)]);
+    let said = org.ask("ivo", "pulled people *").await;
+    let rows: Vec<&str> = said.split(' ').nth(4).unwrap_or_default().split(',').collect();
+    assert_eq!(rows.len(), 2, "{said}");
+    assert!(rows[0].starts_with(&format!("{}:{people}:", short(&members[0]))) && rows[0].ends_with(":fine"), "{said}");
+    assert!(rows[1].starts_with(&format!("{}:{}:", short(&members[1]), people - 1)) && rows[1].ends_with(":fine"), "{said}");
+    assert!(!rows[0].contains(":0:fine"), "when it pulled: {said}");
+    // No such document, a scope that isn't one, a topic that isn't one.
+    assert_eq!(org.ask("ivo", &format!("pulled people claktory:{}", members[0].hex())).await, "none");
+    assert!(org.ask("ivo", "pulled people nowhere").await.starts_with("Invalid"));
+    assert!(org.ask("ivo", "pulled seats *").await.starts_with("Invalid"));
 }
 
 /// Each write an agent makes in the organization is kept for good, naming

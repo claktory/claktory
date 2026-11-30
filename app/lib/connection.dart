@@ -464,18 +464,25 @@ class ConnectionLine extends StatelessWidget {
   }
 }
 
-/// This Mac's own Claktory before it's set up: nothing to connect to
-/// yet, so no "Connecting…" behind the step that sets it up; while it's
-/// set up, that it is. Null once there's a Claktory to connect to.
-Widget? _beforeSetUp(BuildContext context, Connection connection) {
+/// What this computer's own Claktory is while it isn't set up (words, and
+/// whether it's being set up now), where it says that rather than how it
+/// connects; null words once there's a Claktory to connect to.
+(String?, bool) beforeSetUp(BuildContext context, Connection connection) {
   if (connection.backend.target != null || connection.link == Link.live) {
-    return null;
+    return (null, false);
   }
-  final (words, working) = switch (SetupScope.of(context)?.stage) {
+  return switch (SetupScope.of(context)?.stage) {
     SetupStage.choosing || SetupStage.missing => ('Not set up yet', false),
     SetupStage.settingUp || SetupStage.starting => ('Setting up…', true),
     _ => (null, false),
   };
+}
+
+/// This Mac's own Claktory before it's set up: nothing to connect to
+/// yet, so no "Connecting…" behind the step that sets it up; while it's
+/// set up, that it is. Null once there's a Claktory to connect to.
+Widget? _beforeSetUp(BuildContext context, Connection connection) {
+  final (words, working) = beforeSetUp(context, connection);
   if (words == null) return null;
   final palette = Palette.of(context);
   return Semantics(

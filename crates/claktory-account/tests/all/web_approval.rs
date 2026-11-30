@@ -49,14 +49,20 @@ async fn the_account_page_deletes_or_removes_only_with_a_device_s_approval() {
     assert!(page.text().contains("approve it in Claktory on your iPhone, iPad or Mac"), "{}", page.text());
     assert_eq!(page.headers.get("refresh").and_then(|value| value.to_str().ok()), Some("5"));
 
-    // The card, on the account's devices only: no Claktory rings for it, so
-    // an app that knows only computers joining never shows it.
+    // The card, on the account's devices only. A Claktory rings for it
+    // only in `web_waiting`, never in `waiting`, so a Claktory whose apps
+    // know only computers joining never rings for it.
     let cards = shown(&instance, &phone).await;
     let [card] = cards.as_slice() else { panic!("{cards:?}") };
     assert_eq!((card.id.as_str(), card.kind.as_str(), card.action), (id.as_str(), KIND_WEB, Some(WebAction::RemoveClaktory)));
     assert_eq!((card.says.name.as_str(), card.seen.ip.as_str()), ("Build box", "192.0.2.50"));
     let bell: ClaktoryAuthorizations = instance.signed(&studio, "GET", "/v1/claktories/authorizations", &json!({}), None).await.json();
     assert!(bell.waiting.is_empty(), "{:?}", bell.waiting);
+    let ringing = [WebWaiting { id: id.clone(), action: "remove_claktory".into() }];
+    assert_eq!(bell.web_waiting, ringing);
+    let check_in = CheckIn { version: "v0.2.0".into(), platform: "macos-aarch64".into(), ..Default::default() };
+    let checked: CheckedIn = instance.signed(&studio, "POST", "/v1/check-in", &check_in, None).await.json();
+    assert_eq!((checked.authorizations_waiting.len(), checked.web_waiting.as_slice()), (0, ringing.as_slice()));
 
     // A device no Claktory of the account allows can't approve it, nor can
     // the card be polled as a computer's.
@@ -71,6 +77,8 @@ async fn the_account_page_deletes_or_removes_only_with_a_device_s_approval() {
     let allowed = word(&instance, &studio, &account, &phone, &id, None);
     let approved = decide(&instance, &phone, &id, json!({"approve": true, "fingerprint": card.fingerprint, "allowed": allowed})).await;
     assert_eq!(approved.status, 200, "{}", approved.text());
+    let bell: ClaktoryAuthorizations = instance.signed(&studio, "GET", "/v1/claktories/authorizations", &json!({}), None).await.json();
+    assert!(bell.web_waiting.is_empty(), "an answered request stops ringing: {:?}", bell.web_waiting);
     instance.advance(60);
     let gone = instance.share(&server, None).await.expect_err("removed");
     assert_eq!((gone.status, gone.error().as_str()), (403, "revoked"));

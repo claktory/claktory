@@ -12,6 +12,7 @@ import 'computers.dart' show computerStateText;
 import 'controls.dart';
 import 'identity.dart';
 import 'mobile/metrics.dart' show TypeScale, glyphWithText;
+import 'org_managed.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 import 'settings_view.dart' show SettingRequests, SettingRow, versionLabel;
@@ -268,6 +269,9 @@ class _UpdateCheckRowState extends State<UpdateCheckRow> with SettingRequests {
         : workspace.updateSource == UpdateSource.UPDATE_SOURCE_THIS_COMPUTER
         ? 'built on ${claktoryComputer(scope.backend)}'
         : 'from claktory.com';
+    // An organization updates this Claktory (loading its new version
+    // where it runs): no Check for updates here.
+    final managed = orgManages(workspace, OrgManaged.updates);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -284,7 +288,9 @@ class _UpdateCheckRowState extends State<UpdateCheckRow> with SettingRequests {
                     versionLabel(workspace.version),
                   ?updateCheckedText(check, DateTime.now()),
                 ].join(' · '),
-                trailing: updatesFromHere(workspace) ? checkButton : null,
+                trailing: updatesFromHere(workspace) && !managed
+                    ? checkButton
+                    : null,
               ),
               VersionRow(
                 thing: UpdateThing.app,
@@ -326,14 +332,20 @@ class _UpdateCheckRowState extends State<UpdateCheckRow> with SettingRequests {
                   style: type.caption.copyWith(color: palette.textMuted),
                 ),
               const SizedBox(height: Space.s),
-              Text(
-                updateSourceText(
-                  workspace,
-                  claktory,
-                  claktoryComputer(scope.backend),
+              if (managed)
+                OrgManagedNote(
+                  workspace: workspace,
+                  text: '${orgSubject(workspace)} updates this Claktory.',
+                )
+              else
+                Text(
+                  updateSourceText(
+                    workspace,
+                    claktory,
+                    claktoryComputer(scope.backend),
+                  ),
+                  style: type.caption.copyWith(color: palette.textMuted),
                 ),
-                style: type.caption.copyWith(color: palette.textMuted),
-              ),
               // What the check found; an update ready, under way or just
               // done, as the sidebar's box shows it, with its buttons.
               UpdateOffer(

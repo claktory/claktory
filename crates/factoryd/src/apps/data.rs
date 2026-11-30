@@ -8,7 +8,8 @@
 //! The sources:
 //! - **Activity** (`activity`): what happened, never what was written: of
 //!   factory.db, only the tables and columns `ACTIVITY_READS` lists (ids, agents,
-//!   times, states, counts and token use), every other read refused by the
+//!   times, states, counts, token use and each computer's resources over
+//!   time), every other read refused by the
 //!   authorizer (default deny: a table or column added later stays out).
 //! - **Conversations** (`conversations`): the messages agents got, with
 //!   their text (`CONVERSATIONS_READS`), and nothing else of factory.db.
@@ -89,7 +90,17 @@ pub(crate) const ACTIVITY_READS: &[(&str, &[&str])] = &[
     ),
     ("checklist_events", &["seq", "agent", "item", "time", "actor", "kind"]),
     ("messages", &["id", "agent", "source", "sender", "sender_id", "created", "delivered", "run", "dropped", "sender_run", "intent"]),
+    ("resource_samples", RESOURCE_SAMPLES),
+    ("resource_samples_15m", RESOURCE_SAMPLES),
+    ("resource_disks", RESOURCE_DISKS),
+    ("resource_disks_15m", RESOURCE_DISKS),
 ];
+
+/// Each computer's resources over time (`extensions::resources::series`):
+/// numbers, and computers and volumes as Claktory names them.
+const RESOURCE_SAMPLES: &[&str] =
+    &["time", "computer_id", "computer", "cpu_percent", "memory_percent", "memory_used", "memory_total", "swap_used", "swap_total", "claktory_memory"];
+const RESOURCE_DISKS: &[&str] = &["time", "computer_id", "computer", "volume", "label", "total", "free", "free_percent"];
 
 /// What Conversations reads of factory.db: the messages agents got, whole.
 pub(crate) const CONVERSATIONS_READS: &[(&str, &[&str])] = &[(
@@ -942,7 +953,11 @@ mod tests {
              monitor_events.seq monitor_events.agent monitor_events.monitor monitor_events.time monitor_events.actor monitor_events.kind \
              checklist_items.agent checklist_items.id checklist_items.status checklist_items.owner checklist_items.created checklist_items.updated checklist_items.blocked_since checklist_items.goal checklist_items.blocked_kind checklist_items.retries checklist_items.dismissed_at \
              checklist_events.seq checklist_events.agent checklist_events.item checklist_events.time checklist_events.actor checklist_events.kind \
-             messages.id messages.agent messages.source messages.sender messages.sender_id messages.created messages.delivered messages.run messages.dropped messages.sender_run messages.intent"
+             messages.id messages.agent messages.source messages.sender messages.sender_id messages.created messages.delivered messages.run messages.dropped messages.sender_run messages.intent \
+             resource_samples.time resource_samples.computer_id resource_samples.computer resource_samples.cpu_percent resource_samples.memory_percent resource_samples.memory_used resource_samples.memory_total resource_samples.swap_used resource_samples.swap_total resource_samples.claktory_memory \
+             resource_samples_15m.time resource_samples_15m.computer_id resource_samples_15m.computer resource_samples_15m.cpu_percent resource_samples_15m.memory_percent resource_samples_15m.memory_used resource_samples_15m.memory_total resource_samples_15m.swap_used resource_samples_15m.swap_total resource_samples_15m.claktory_memory \
+             resource_disks.time resource_disks.computer_id resource_disks.computer resource_disks.volume resource_disks.label resource_disks.total resource_disks.free resource_disks.free_percent \
+             resource_disks_15m.time resource_disks_15m.computer_id resource_disks_15m.computer resource_disks_15m.volume resource_disks_15m.label resource_disks_15m.total resource_disks_15m.free resource_disks_15m.free_percent"
         );
         for never in [
             "text",

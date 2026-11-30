@@ -351,6 +351,10 @@ struct Data {
     /// Devices waiting to be allowed, as noted; read from factory.db at the
     /// first look (None until then).
     devices: Option<DevicesNoted>,
+    /// What the account page asked for a device's approval, as noted: each
+    /// request's id, by when it was first seen; read from factory.db at the
+    /// first look (None until then).
+    account_pages: Option<BTreeMap<String, i64>>,
     /// Needs-you items that came during quiet hours, by `waiting_keys`'
     /// names; read from factory.db at the first look (None until then).
     quiet: Option<BTreeSet<String>>,
@@ -619,6 +623,9 @@ pub(crate) struct Note {
     pub share_id: String,
     /// An alert kept in Needs you (`alerts`), which a tap opens.
     pub alert_id: String,
+    /// What the account page asks a device to approve, whose Needs you item
+    /// a tap opens.
+    pub account_approval_id: String,
 }
 
 impl Note {
@@ -640,6 +647,7 @@ impl Note {
             waits: String::new(),
             share_id: String::new(),
             alert_id: String::new(),
+            account_approval_id: String::new(),
         }
     }
 }
@@ -827,7 +835,8 @@ pub(crate) fn observe(factory: &Factory, inner: &Inner, workspace: &v1::Workspac
             + workspace.provider_waits.len()
             + usize::try_from(workspace.alerts_unread).unwrap_or(usize::MAX)
             + usize::from(lid_stuck(workspace))
-            + workspace.remote.as_ref().map_or(0, |remote| remote.pending_devices.len());
+            + workspace.remote.as_ref().map_or(0, |remote| remote.pending_devices.len())
+            + page_approvals(workspace).len();
         data.badge = u32::try_from(waiting).unwrap_or(u32::MAX);
         data.waiting = waiting_keys(workspace);
         notes
@@ -859,7 +868,13 @@ fn waiting_keys(workspace: &v1::Workspace) -> BTreeSet<String> {
     }
     let pending = workspace.remote.as_ref().map_or(&[][..], |remote| &remote.pending_devices[..]);
     keys.extend(pending.iter().map(|device| format!("device:{}", device.device_id)));
+    keys.extend(page_approvals(workspace).iter().map(|asked| format!("account_page:{}", asked.id)));
     keys
+}
+
+/// What the account page asks that waits for a device's approval.
+fn page_approvals(workspace: &v1::Workspace) -> &[v1::AccountPageApproval] {
+    workspace.account.as_ref().map_or(&[][..], |account| &account.page_approvals_waiting[..])
 }
 
 /// What changed since the last Workspace that notifies.
@@ -979,6 +994,7 @@ fn changes(data: &mut Data, factory: &Factory, inner: &Inner, settings: &Notific
 
     notes.extend(provider_waits(data, factory, inner, settings, workspace));
     notes.extend(devices(data, factory, inner, workspace));
+    notes.extend(account_pages(data, factory, inner, workspace));
     notes.extend(lid(data, inner, workspace));
     notes
 }
@@ -1044,6 +1060,47 @@ fn devices(data: &mut Data, factory: &Factory, inner: &Inner, workspace: &v1::Wo
         save_row(factory, "devices", noted);
     }
     notes
+}
+
+/// What the account page started asking a device to approve: one note
+/// each, never again, saying only what it would do, never a name, address
+/// or place. A notification can't allow it: a tap opens its Needs you item.
+fn account_pages(data: &mut Data, factory: &Factory, inner: &Inner, workspace: &v1::Workspace) -> Vec<Note> {
+    let started = data.started;
+    let noted = data.account_pages.get_or_insert_with(|| read_row(factory, "account_pages"));
+    let before = noted.clone();
+    let now = now_ms();
+    noted.retain(|_, seen| now - *seen < DAY_MS);
+    let machine = inner.config.claktory_name();
+    let mut notes = Vec::new();
+    for asked in page_approvals(workspace) {
+        if noted.contains_key(&asked.id) {
+            continue;
+        }
+        noted.insert(asked.id.clone(), now);
+        if !started {
+            continue;
+        }
+        let mut note = Note::new(Kind::NeedsYou, "account_page".to_owned(), machine.clone());
+        note.what = page_approval_text(&asked.action).to_owned();
+        note.account_approval_id = asked.id.clone();
+        note.waits = format!("account_page:{}", asked.id);
+        notes.push(note);
+    }
+    if *noted != before {
+        save_row(factory, "account_pages", noted);
+    }
+    notes
+}
+
+/// What a notification about the account page's `action` says.
+fn page_approval_text(action: &str) -> &'static str {
+    match action {
+        "delete_account" => "Delete your Claktory account?",
+        "remove_claktory" => "Remove a Claktory from your account?",
+        "remove_device" => "Remove a device from your account?",
+        _ => "Something on claktory.com/account waits for your approval.",
+    }
 }
 
 /// Providers agents and chats started waiting on, for a usage limit or
@@ -1236,27 +1293,91 @@ pub(crate) fn alert(
     factory: &Factory,
     config: &Config,
     settings: &NotificationsConfig,
-    mut note: Note,
+    note: Note,
     title: &str,
     text: &str,
 ) -> (String, Delivered) {
+    alert_as(factory, config, settings, note, v1::Alert { title: title.to_owned(), text: text.to_owned(), ..Default::default() })
+}
+
+/// `alert`, saying what `alert` does.
+fn alert_as(factory: &Factory, config: &Config, settings: &NotificationsConfig, mut note: Note, alert: v1::Alert) -> (String, Delivered) {
+    let what = if alert.text.is_empty() { alert.title.clone() } else { format!("{}\n{}", alert.title, alert.text) };
     let id = alerts::keep(
         factory,
         v1::Alert {
             agent_id: note.agent_id.clone(),
             from_name: note.who.clone(),
-            title: title.to_owned(),
-            text: text.to_owned(),
             urgent: note.urgent,
             withheld: note.tainted,
             seq: note.seq,
-            ..Default::default()
+            ..alert
         },
     );
     note.alert_id = id.clone();
     note.waits = format!("alert:{id}");
-    note.what = if text.is_empty() { title.to_owned() } else { format!("{title}\n{text}") };
+    note.what = what;
     (id.clone(), deliver(factory, config, settings, note))
+}
+
+/// Claktory's own alert that agents' commands stop, saying `why`
+/// (`v1::Alert::containment`): its id.
+pub(crate) fn containment_alert(factory: &Factory, config: &Config, why: &str) -> String {
+    let settings = settings(factory);
+    let name = config.claktory_name();
+    let alert = v1::Alert {
+        title: format!("Agents can't run commands on {name}"),
+        text: format!("{why} Fix it in Settings → Security, or turn off containment to let commands run uncontained."),
+        containment: true,
+        ..Default::default()
+    };
+    alert_as(factory, config, &settings, Note::new(Kind::Alert, "host".to_owned(), name), alert).0
+}
+
+/// Claktory's own alert about containment on by default (`notice`), with
+/// `why` this computer can't contain for `NotHere`, or gpg is out of
+/// agents' reach for `Gpg`: kept in Needs you,
+/// with no notification, since it asks nothing. Its id.
+pub(crate) fn containment_notice(
+    factory: &Factory,
+    config: &Config,
+    notice: v1::ContainmentNotice,
+    why: &str,
+    stopped: crate::sandbox::TasksStopped,
+) -> String {
+    let name = config.claktory_name();
+    let linux = cfg!(target_os = "linux");
+    let costs = if linux {
+        "A few things now need you: running Docker or your own servers, such as tmux, and making new folders directly in your home folder."
+    } else {
+        "A few things now need you to run them: installing with Homebrew, Docker, and your own servers, such as tmux."
+    };
+    let on = format!(
+        "Agents can't reach Claktory's keys, your clipboard, or anything that runs later as you. {costs} Agents ask you when they need one. Turn it off in Settings → Security."
+    );
+    let tasks = match stopped {
+        crate::sandbox::TasksStopped::Some => " Background tasks that were running stopped, and their agents were told so they can start them again.",
+        crate::sandbox::TasksStopped::None => "",
+    };
+    let (title, text) = match notice {
+        v1::ContainmentNotice::TurnedOn => {
+            let (first, rest) = on.split_once(". ").map_or((on.as_str(), ""), |(first, rest)| (first, rest));
+            ("Claktory now contains agents' commands".to_owned(), format!("{first}.{tasks} {rest}"))
+        }
+        v1::ContainmentNotice::On => ("Agents' commands are contained".to_owned(), on),
+        v1::ContainmentNotice::Gpg => (
+            "Agents can't use your gpg".to_owned(),
+            format!("{why} Until then, agents can't sign commits with gpg. Everything else works as before."),
+        ),
+        v1::ContainmentNotice::NotHere | v1::ContainmentNotice::None => (
+            format!("Agents' commands aren't contained on {name}"),
+            format!("{why} Until then, agents' commands run as before. Settings → Security shows how to fix it."),
+        ),
+    };
+    alerts::keep(
+        factory,
+        v1::Alert { from_name: name, title, text, containment_notice: notice.into(), ..Default::default() },
+    )
 }
 
 /// Claktory's own alert, in its own words (`what`, its first sentence the
@@ -1347,6 +1468,7 @@ fn send(factory: &Factory, config: &Config, settings: &NotificationsConfig, note
         device_id: note.device_id.clone(),
         share_id: note.share_id.clone(),
         alert_id: note.alert_id.clone(),
+        account_approval_id: note.account_approval_id.clone(),
         urgent: note.urgent && settings.urgent_breaks_quiet,
         collapse,
         thread: note.source.clone(),

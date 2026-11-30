@@ -7,8 +7,10 @@
 import 'package:factory_app/controls.dart' show ExtensionGlyph;
 import 'package:factory_app/message_box.dart' show MessageBox;
 import 'package:factory_app/mobile/device.dart' show hardwareKeyboard;
+import 'package:factory_app/needs_you_history.dart' show NeedsYouHistoryList;
 import 'package:factory_app/pipes.dart' show pipeOverLimitLine;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
+import 'package:factory_app/scope.dart' show AppPage;
 import 'package:factory_app/search_box.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/services.dart';
@@ -305,6 +307,25 @@ void main() {
         .setProjectCollapsed;
     expect((unfolded.projectId, unfolded.collapsed), ('p2', false));
     expect(_focused(tester, _messageBox), isTrue);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets("Needs you's History is a place: 'hist' finds it, and Return "
+      'opens Needs you on it, Needs you already open on what waits too', (
+    tester,
+  ) async {
+    final harness = await _show(tester);
+    harness.page.value = AppPage.inbox;
+    await settle(tester);
+    expect(find.text('Nothing is waiting for your answer.'), findsOneWidget);
+    expect(find.byType(NeedsYouHistoryList), findsNothing);
+    await _keys(tester, [LogicalKeyboardKey.metaLeft], LogicalKeyboardKey.keyK);
+    await tester.enterText(_field, 'hist');
+    await pumpFrames(tester);
+    expect(_rows(tester).first, 'History');
+    await tester.testTextInput.receiveAction(TextInputAction.go);
+    await settle(tester);
+    expect(find.byType(SearchBox), findsNothing);
+    expect(find.byType(NeedsYouHistoryList), findsOneWidget);
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   testWidgets('↓ chooses the next one, and Return opens it', (tester) async {

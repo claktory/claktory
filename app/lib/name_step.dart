@@ -276,7 +276,8 @@ class _NameStepState extends State<NameStep> {
 }
 
 /// A first-launch step's card, over the whole window: a 400px floating
-/// card on a 40% black scrim, scrolling when the window is too short.
+/// card on a 40% black scrim ([StepOnCanvas]: on the canvas), scrolling
+/// when the window is too short.
 ///
 /// On a phone, a page of its own instead: the way back to the
 /// Claktories along the top when there's a list to go back to, then the
@@ -303,49 +304,56 @@ class StepCard extends StatelessWidget {
       400 * scale.clamp(1.0, 1.5),
       MediaQuery.sizeOf(context).width - 2 * Space.l,
     );
-    return ColoredBox(
-      color: const Color(0xFF000000).withValues(alpha: 0.4),
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: SafeArea(
-              bottom: false,
-              child: Padding(
-                padding: EdgeInsets.only(bottom: math.max(safe, keyboard)),
-                child: Center(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.all(Space.l),
-                    child: Container(
-                      width: width,
-                      padding: const EdgeInsets.all(Space.xl),
-                      decoration: BoxDecoration(
-                        color: palette.sidebar,
-                        borderRadius: BorderRadius.circular(Radii.floating),
-                        border: Border.all(color: palette.hairline),
-                        boxShadow: floatingShadow,
+    // The keys' place while nothing in it has them yet, so the first Tab
+    // reaches its first control: with none focused, Tab went nowhere.
+    return FocusScope(
+      autofocus: true,
+      child: ColoredBox(
+        color: StepOnCanvas.of(context)
+            ? palette.canvas
+            : const Color(0xFF000000).withValues(alpha: 0.4),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: SafeArea(
+                bottom: false,
+                child: Padding(
+                  padding: EdgeInsets.only(bottom: math.max(safe, keyboard)),
+                  child: Center(
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.all(Space.l),
+                      child: Container(
+                        width: width,
+                        padding: const EdgeInsets.all(Space.xl),
+                        decoration: BoxDecoration(
+                          color: palette.sidebar,
+                          borderRadius: BorderRadius.circular(Radii.floating),
+                          border: Border.all(color: palette.hairline),
+                          boxShadow: floatingShadow,
+                        ),
+                        child: child,
                       ),
-                      child: child,
                     ),
                   ),
                 ),
               ),
             ),
-          ),
-          // With Windows' title bar drawn into the window, the band's place
-          // still moves it while the step covers the band.
-          ValueListenableBuilder(
-            valueListenable: drawsCaptionButtons,
-            builder: (context, draws, _) => draws
-                ? const Positioned(
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    height: titleBarHeight,
-                    child: WindowDrag(child: SizedBox.expand()),
-                  )
-                : const SizedBox.shrink(),
-          ),
-        ],
+            // With Windows' title bar drawn into the window, the band's place
+            // still moves it while the step covers the band.
+            ValueListenableBuilder(
+              valueListenable: drawsCaptionButtons,
+              builder: (context, draws, _) => draws
+                  ? const Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      height: titleBarHeight,
+                      child: WindowDrag(child: SizedBox.expand()),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -431,6 +439,20 @@ class StepButtons extends StatelessWidget {
 }
 
 /// Keeps Esc and the like from reaching what's under the step.
+/// A step over a window with nothing to show yet (no Claktory set up or
+/// connected on this device): its card stands on the canvas, as an
+/// organization's step does, rather than on a scrim over an empty window
+/// that would read as a Claktory already there, and broken.
+class StepOnCanvas extends InheritedWidget {
+  const StepOnCanvas({super.key, required super.child});
+
+  static bool of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<StepOnCanvas>() != null;
+
+  @override
+  bool updateShouldNotify(StepOnCanvas oldWidget) => false;
+}
+
 class NameStepBarrier extends StatelessWidget {
   const NameStepBarrier({super.key, required this.child});
 

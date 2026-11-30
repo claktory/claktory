@@ -749,9 +749,9 @@ class _TextFieldState extends State<TextField>
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final phone = touchFirst(context);
-    final style = TypeScale.of(
-      context,
-    ).body.copyWith(color: palette.text).merge(widget.style);
+    final style = TypeScale.of(context).body
+        .copyWith(color: palette.text)
+        .merge(widget.style);
     final singleLine = widget.maxLines == 1;
     final setup = widget.kind?.setup;
     final obscure = widget.obscureText || (setup?.obscureText ?? false);
@@ -2997,13 +2997,16 @@ final _lucide = <String, void Function(Canvas, Paint)>{
   'play': _drawPlay,
   'pause': _drawPause,
   'film': _drawFilm,
+  'audio-lines': _drawAudioLines,
   'chart-column': _drawChartColumn,
   'upload': _drawUpload,
   'share': _drawShare,
   'inbox': _drawInbox,
   'bell': _drawBell,
   'message-circle-question': _drawMessageCircleQuestion,
+  'shield': _drawShield,
   'circle-help': _drawCircleHelp,
+  'container': _drawContainer,
   'shield-alert': _drawShieldAlert,
   'maximize-2': _drawMaximize2,
   'minimize-2': _drawMinimize2,
@@ -3134,6 +3137,12 @@ final _drawMinimize2 = _paths(const [
   'M4 14h6v6',
 ]);
 
+final _drawShield = _paths(const [
+  'M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 '
+      '0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 '
+      '5 19 5a1 1 0 0 1 1 1z',
+]);
+
 final _drawShieldAlert = _paths(const [
   'M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 '
       '0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 '
@@ -3157,6 +3166,16 @@ final _drawMessageCircleQuestion = _paths(const [
   'M7.9 20A9 9 0 1 0 4 16.1L2 22Z',
   'M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3',
   'M12 17h.01',
+]);
+
+final _drawContainer = _paths(const [
+  'M22 7.7c0-.6-.4-1.2-.8-1.5l-6.3-3.9a1.72 1.72 0 0 0-1.7 0l-10.3 6'
+      'c-.5.2-.9.8-.9 1.4v6.6c0 .5.4 1.2.8 1.5l6.3 3.9a1.72 1.72 0 0 0 1.7 0'
+      'l10.3-6c.5-.3.9-1 .9-1.5Z',
+  'M10 21.9V14L2.1 9.1',
+  'm10 14 11.9-6.9',
+  'M14 19.8v-8.1',
+  'M18 17.5V9.4',
 ]);
 
 final _drawCircleHelp = _paths(const [
@@ -3292,6 +3311,15 @@ final _drawFilm = _paths(const [
   'M17 3v18',
   'M17 7.5h4',
   'M17 16.5h4',
+]);
+
+final _drawAudioLines = _paths(const [
+  'M2 10v3',
+  'M6 6v11',
+  'M10 3v18',
+  'M14 8v7',
+  'M18 5v13',
+  'M22 10v3',
 ]);
 
 final _drawPaperclip = _paths(const [

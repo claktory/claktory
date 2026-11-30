@@ -29,6 +29,7 @@
 
 use crate::api::dm::*;
 use crate::api::dm_transfer::*;
+use crate::api::rooms::*;
 use crate::api::tunnel::*;
 use flutter_rust_bridge::for_generated::byteorder::{NativeEndian, ReadBytesExt, WriteBytesExt};
 use flutter_rust_bridge::for_generated::{transform_result_dco, Lifetimeable, Lockable};
@@ -42,7 +43,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1815964284;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -733937182;
 
 // Section: executor
 
@@ -3832,6 +3833,77 @@ fn wire__crate__api__tunnel__ForwardHandle_stop_impl(
         },
     )
 }
+fn wire__crate__api__rooms__RoomRequest_frame_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "RoomRequest_frame",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe { flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_) };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that =
+                <RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<RoomRequest>>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ = flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                    flutter_rust_bridge::for_generated::LockableOrderInfo::new(&api_that, 0, false),
+                ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>(crate::api::rooms::RoomRequest::frame(&*api_that_guard))?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__rooms__RoomRequest_open_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "RoomRequest_open",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe { flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_) };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that =
+                <RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<RoomRequest>>>::sse_decode(&mut deserializer);
+            let api_frame = <Vec<u8>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, crate::api::rooms::RoomError>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ = flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                    flutter_rust_bridge::for_generated::LockableOrderInfo::new(&api_that, 0, false),
+                ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = crate::api::rooms::RoomRequest::open(&*api_that_guard, api_frame)?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__tunnel__TunnelHandle_close_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -4469,6 +4541,7 @@ fn wire__crate__api__tunnel__open_org_tunnel_impl(
             let message = unsafe { flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_) };
             let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_device_key = <String>::sse_decode(&mut deserializer);
+            let api_org = <String>::sse_decode(&mut deserializer);
             let api_endpoint_id = <String>::sse_decode(&mut deserializer);
             let api_relays = <Vec<String>>::sse_decode(&mut deserializer);
             let api_addresses = <Vec<String>>::sse_decode(&mut deserializer);
@@ -4477,9 +4550,15 @@ fn wire__crate__api__tunnel__open_org_tunnel_impl(
             move |context| async move {
                 transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::tunnel::open_org_tunnel(api_device_key, api_endpoint_id, api_relays, api_addresses, api_lookup)
-                                .await?;
+                        let output_ok = crate::api::tunnel::open_org_tunnel(
+                            api_device_key,
+                            api_org,
+                            api_endpoint_id,
+                            api_relays,
+                            api_addresses,
+                            api_lookup,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -4689,6 +4768,34 @@ fn wire__crate__api__account__recovery_public_key_impl(
         },
     )
 }
+fn wire__crate__api__rooms__room_request_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "room_request",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe { flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_) };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_device_key = <String>::sse_decode(&mut deserializer);
+            let api_org = <String>::sse_decode(&mut deserializer);
+            let api_pass = <String>::sse_decode(&mut deserializer);
+            let api_host = <String>::sse_decode(&mut deserializer);
+            let api_method = <String>::sse_decode(&mut deserializer);
+            let api_body = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, crate::api::rooms::RoomError>((move || {
+                let output_ok = crate::api::rooms::room_request(api_device_key, api_org, api_pass, api_host, api_method, api_body)?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__tunnel__runtime_answers_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -4724,6 +4831,7 @@ flutter_rust_bridge::frb_generated_moi_arc_impl_value!(flutter_rust_bridge::for_
 flutter_rust_bridge::frb_generated_moi_arc_impl_value!(flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DmHandoff>);
 flutter_rust_bridge::frb_generated_moi_arc_impl_value!(flutter_rust_bridge::for_generated::RustAutoOpaqueInner<DmTransferEndpoint>);
 flutter_rust_bridge::frb_generated_moi_arc_impl_value!(flutter_rust_bridge::for_generated::RustAutoOpaqueInner<ForwardHandle>);
+flutter_rust_bridge::frb_generated_moi_arc_impl_value!(flutter_rust_bridge::for_generated::RustAutoOpaqueInner<RoomRequest>);
 flutter_rust_bridge::frb_generated_moi_arc_impl_value!(flutter_rust_bridge::for_generated::RustAutoOpaqueInner<TunnelHandle>);
 
 // Section: dart2rust
@@ -4769,6 +4877,14 @@ impl SseDecode for ForwardHandle {
     }
 }
 
+impl SseDecode for RoomRequest {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<RoomRequest>>>::sse_decode(deserializer);
+        return flutter_rust_bridge::for_generated::rust_auto_opaque_decode_owned(inner);
+    }
+}
+
 impl SseDecode for TunnelHandle {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -4802,6 +4918,14 @@ impl SseDecode for RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpa
 }
 
 impl SseDecode for RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<ForwardHandle>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <usize>::sse_decode(deserializer);
+        return decode_rust_opaque_moi(inner);
+    }
+}
+
+impl SseDecode for RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<RoomRequest>> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut inner = <usize>::sse_decode(deserializer);
@@ -5862,6 +5986,15 @@ impl SseDecode for (String, String) {
     }
 }
 
+impl SseDecode for crate::api::rooms::RoomError {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_code = <String>::sse_decode(deserializer);
+        let mut var_message = <String>::sse_decode(deserializer);
+        return crate::api::rooms::RoomError { code: var_code, message: var_message };
+    }
+}
+
 impl SseDecode for crate::api::tunnel::TunnelFailure {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -6096,18 +6229,18 @@ fn pde_ffi_dispatcher_primary_impl(
         91 => wire__crate__api__dm_transfer__DmTransferEndpoint_receive_impl(port, ptr, rust_vec_len, data_len),
         92 => wire__crate__api__dm_transfer__DmTransferEndpoint_send_history_impl(port, ptr, rust_vec_len, data_len),
         95 => wire__crate__api__tunnel__ForwardHandle_stop_impl(port, ptr, rust_vec_len, data_len),
-        96 => wire__crate__api__tunnel__TunnelHandle_close_impl(port, ptr, rust_vec_len, data_len),
-        97 => wire__crate__api__tunnel__TunnelHandle_forward_port_impl(port, ptr, rust_vec_len, data_len),
-        98 => wire__crate__api__tunnel__TunnelHandle_forward_port_to_impl(port, ptr, rust_vec_len, data_len),
-        101 => wire__crate__api__tunnel__TunnelHandle_reconnect_impl(port, ptr, rust_vec_len, data_len),
-        109 => wire__crate__api__dm__dm_removal_default_impl(port, ptr, rust_vec_len, data_len),
-        110 => wire__crate__api__dm__dm_remove_store_impl(port, ptr, rust_vec_len, data_len),
-        111 => wire__crate__api__dm__dm_view_default_impl(port, ptr, rust_vec_len, data_len),
-        113 => wire__crate__api__link__link_request_impl(port, ptr, rust_vec_len, data_len),
-        114 => wire__crate__api__windows__loopback_peer_same_user_impl(port, ptr, rust_vec_len, data_len),
-        115 => wire__crate__api__tunnel__open_org_tunnel_impl(port, ptr, rust_vec_len, data_len),
-        116 => wire__crate__api__tunnel__open_tunnel_impl(port, ptr, rust_vec_len, data_len),
-        124 => wire__crate__api__tunnel__runtime_answers_impl(port, ptr, rust_vec_len, data_len),
+        98 => wire__crate__api__tunnel__TunnelHandle_close_impl(port, ptr, rust_vec_len, data_len),
+        99 => wire__crate__api__tunnel__TunnelHandle_forward_port_impl(port, ptr, rust_vec_len, data_len),
+        100 => wire__crate__api__tunnel__TunnelHandle_forward_port_to_impl(port, ptr, rust_vec_len, data_len),
+        103 => wire__crate__api__tunnel__TunnelHandle_reconnect_impl(port, ptr, rust_vec_len, data_len),
+        111 => wire__crate__api__dm__dm_removal_default_impl(port, ptr, rust_vec_len, data_len),
+        112 => wire__crate__api__dm__dm_remove_store_impl(port, ptr, rust_vec_len, data_len),
+        113 => wire__crate__api__dm__dm_view_default_impl(port, ptr, rust_vec_len, data_len),
+        115 => wire__crate__api__link__link_request_impl(port, ptr, rust_vec_len, data_len),
+        116 => wire__crate__api__windows__loopback_peer_same_user_impl(port, ptr, rust_vec_len, data_len),
+        117 => wire__crate__api__tunnel__open_org_tunnel_impl(port, ptr, rust_vec_len, data_len),
+        118 => wire__crate__api__tunnel__open_tunnel_impl(port, ptr, rust_vec_len, data_len),
+        127 => wire__crate__api__tunnel__runtime_answers_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -6136,23 +6269,26 @@ fn pde_ffi_dispatcher_sync_impl(
         90 => wire__crate__api__dm_transfer__DmTransferEndpoint_id_hex_impl(ptr, rust_vec_len, data_len),
         93 => wire__crate__api__tunnel__ForwardHandle_port_impl(ptr, rust_vec_len, data_len),
         94 => wire__crate__api__tunnel__ForwardHandle_status_impl(ptr, rust_vec_len, data_len),
-        99 => wire__crate__api__tunnel__TunnelHandle_path_impl(ptr, rust_vec_len, data_len),
-        100 => wire__crate__api__tunnel__TunnelHandle_port_impl(ptr, rust_vec_len, data_len),
-        102 => wire__crate__api__tunnel__TunnelHandle_set_idle_impl(ptr, rust_vec_len, data_len),
-        103 => wire__crate__api__tunnel__TunnelHandle_set_relays_impl(ptr, rust_vec_len, data_len),
-        104 => wire__crate__api__tunnel__TunnelHandle_status_impl(ptr, rust_vec_len, data_len),
-        105 => wire__crate__api__account__account_public_key_impl(ptr, rust_vec_len, data_len),
-        106 => wire__crate__api__account__account_sign_impl(ptr, rust_vec_len, data_len),
-        107 => wire__crate__api__dm__dm_new_secret_impl(ptr, rust_vec_len, data_len),
-        108 => wire__crate__api__dm__dm_public_key_impl(ptr, rust_vec_len, data_len),
-        112 => wire__crate__api__tunnel__fresh_runtime_impl(ptr, rust_vec_len, data_len),
-        117 => wire__crate__api__link__org_check_pass_impl(ptr, rust_vec_len, data_len),
-        118 => wire__crate__api__link__org_endpoint_hex_impl(ptr, rust_vec_len, data_len),
-        119 => wire__crate__api__link__org_new_device_key_impl(ptr, rust_vec_len, data_len),
-        120 => wire__crate__api__link__org_open_places_impl(ptr, rust_vec_len, data_len),
-        121 => wire__crate__api__link__org_reach_request_impl(ptr, rust_vec_len, data_len),
-        122 => wire__crate__api__tunnel__pairing_ids_impl(ptr, rust_vec_len, data_len),
-        123 => wire__crate__api__account__recovery_public_key_impl(ptr, rust_vec_len, data_len),
+        96 => wire__crate__api__rooms__RoomRequest_frame_impl(ptr, rust_vec_len, data_len),
+        97 => wire__crate__api__rooms__RoomRequest_open_impl(ptr, rust_vec_len, data_len),
+        101 => wire__crate__api__tunnel__TunnelHandle_path_impl(ptr, rust_vec_len, data_len),
+        102 => wire__crate__api__tunnel__TunnelHandle_port_impl(ptr, rust_vec_len, data_len),
+        104 => wire__crate__api__tunnel__TunnelHandle_set_idle_impl(ptr, rust_vec_len, data_len),
+        105 => wire__crate__api__tunnel__TunnelHandle_set_relays_impl(ptr, rust_vec_len, data_len),
+        106 => wire__crate__api__tunnel__TunnelHandle_status_impl(ptr, rust_vec_len, data_len),
+        107 => wire__crate__api__account__account_public_key_impl(ptr, rust_vec_len, data_len),
+        108 => wire__crate__api__account__account_sign_impl(ptr, rust_vec_len, data_len),
+        109 => wire__crate__api__dm__dm_new_secret_impl(ptr, rust_vec_len, data_len),
+        110 => wire__crate__api__dm__dm_public_key_impl(ptr, rust_vec_len, data_len),
+        114 => wire__crate__api__tunnel__fresh_runtime_impl(ptr, rust_vec_len, data_len),
+        119 => wire__crate__api__link__org_check_pass_impl(ptr, rust_vec_len, data_len),
+        120 => wire__crate__api__link__org_endpoint_hex_impl(ptr, rust_vec_len, data_len),
+        121 => wire__crate__api__link__org_new_device_key_impl(ptr, rust_vec_len, data_len),
+        122 => wire__crate__api__link__org_open_places_impl(ptr, rust_vec_len, data_len),
+        123 => wire__crate__api__link__org_reach_request_impl(ptr, rust_vec_len, data_len),
+        124 => wire__crate__api__tunnel__pairing_ids_impl(ptr, rust_vec_len, data_len),
+        125 => wire__crate__api__account__recovery_public_key_impl(ptr, rust_vec_len, data_len),
+        126 => wire__crate__api__rooms__room_request_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -6211,6 +6347,20 @@ impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for FrbWrapper<
 
 impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<ForwardHandle>> for ForwardHandle {
     fn into_into_dart(self) -> FrbWrapper<ForwardHandle> {
+        self.into()
+    }
+}
+
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for FrbWrapper<RoomRequest> {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        flutter_rust_bridge::for_generated::rust_auto_opaque_encode::<_, MoiArc<_>>(self.0).into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for FrbWrapper<RoomRequest> {}
+
+impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<RoomRequest>> for RoomRequest {
+    fn into_into_dart(self) -> FrbWrapper<RoomRequest> {
         self.into()
     }
 }
@@ -7004,6 +7154,18 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::tunnel::PairingIds> for crate
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::rooms::RoomError {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [self.code.into_into_dart().into_dart(), self.message.into_into_dart().into_dart()].into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::rooms::RoomError {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::rooms::RoomError> for crate::api::rooms::RoomError {
+    fn into_into_dart(self) -> crate::api::rooms::RoomError {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::tunnel::TunnelFailure {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         match self {
@@ -7171,6 +7333,16 @@ impl SseEncode for ForwardHandle {
     }
 }
 
+impl SseEncode for RoomRequest {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<RoomRequest>>>::sse_encode(
+            flutter_rust_bridge::for_generated::rust_auto_opaque_encode::<_, MoiArc<_>>(self),
+            serializer,
+        );
+    }
+}
+
 impl SseEncode for TunnelHandle {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -7209,6 +7381,15 @@ impl SseEncode for RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpa
 }
 
 impl SseEncode for RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<ForwardHandle>> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        let (ptr, size) = self.sse_encode_raw();
+        <usize>::sse_encode(ptr, serializer);
+        <i32>::sse_encode(size, serializer);
+    }
+}
+
+impl SseEncode for RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<RoomRequest>> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         let (ptr, size) = self.sse_encode_raw();
@@ -8121,6 +8302,14 @@ impl SseEncode for (String, String) {
     }
 }
 
+impl SseEncode for crate::api::rooms::RoomError {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.code, serializer);
+        <String>::sse_encode(self.message, serializer);
+    }
+}
+
 impl SseEncode for crate::api::tunnel::TunnelFailure {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -8283,6 +8472,7 @@ mod io {
     use super::*;
     use crate::api::dm::*;
     use crate::api::dm_transfer::*;
+    use crate::api::rooms::*;
     use crate::api::tunnel::*;
     use flutter_rust_bridge::for_generated::byteorder::{NativeEndian, ReadBytesExt, WriteBytesExt};
     use flutter_rust_bridge::for_generated::{transform_result_dco, Lifetimeable, Lockable};
@@ -8349,6 +8539,20 @@ mod io {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "C" fn frbgen_factory_app_rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerRoomRequest(
+        ptr: *const std::ffi::c_void,
+    ) {
+        MoiArc::<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<RoomRequest>>::increment_strong_count(ptr as _);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn frbgen_factory_app_rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerRoomRequest(
+        ptr: *const std::ffi::c_void,
+    ) {
+        MoiArc::<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<RoomRequest>>::decrement_strong_count(ptr as _);
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn frbgen_factory_app_rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerTunnelHandle(
         ptr: *const std::ffi::c_void,
     ) {
@@ -8376,6 +8580,7 @@ mod web {
     use super::*;
     use crate::api::dm::*;
     use crate::api::dm_transfer::*;
+    use crate::api::rooms::*;
     use crate::api::tunnel::*;
     use flutter_rust_bridge::for_generated::byteorder::{NativeEndian, ReadBytesExt, WriteBytesExt};
     use flutter_rust_bridge::for_generated::wasm_bindgen;
@@ -8441,6 +8646,20 @@ mod web {
         ptr: *const std::ffi::c_void,
     ) {
         MoiArc::<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<ForwardHandle>>::decrement_strong_count(ptr as _);
+    }
+
+    #[wasm_bindgen]
+    pub fn rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerRoomRequest(
+        ptr: *const std::ffi::c_void,
+    ) {
+        MoiArc::<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<RoomRequest>>::increment_strong_count(ptr as _);
+    }
+
+    #[wasm_bindgen]
+    pub fn rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerRoomRequest(
+        ptr: *const std::ffi::c_void,
+    ) {
+        MoiArc::<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<RoomRequest>>::decrement_strong_count(ptr as _);
     }
 
     #[wasm_bindgen]

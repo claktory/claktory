@@ -203,6 +203,7 @@ void openReviewOf(BuildContext context, NeedsYouItem item, Entry entry) {
 String reviewGlyphFor(String path) => switch (viewerKindFor(path)) {
   'image' => 'image',
   'video' => 'film',
+  'audio' => 'audio-lines',
   'pdf' => 'book-open',
   _ => 'file',
 };

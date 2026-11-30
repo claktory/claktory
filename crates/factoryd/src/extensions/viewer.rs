@@ -500,7 +500,14 @@ fn stamp_of(metadata: &std::fs::Metadata) -> Stamp {
 /// time (or checked every second while it's shown) is hashed once per
 /// version. Files over 2 GB aren't hashed: that's InvalidInput.
 pub(crate) fn whole_sha256(path: &Path) -> std::io::Result<String> {
-    let metadata = std::fs::metadata(path)?;
+    whole_sha256_of(path, &mut std::fs::File::open(path)?)
+}
+
+/// [`whole_sha256`] of `file`, already open at `path`: read from what was
+/// opened, never from the path again (annotations), kept by
+/// `path` and the open file's own size and modification time.
+pub(crate) fn whole_sha256_of(path: &Path, file: &mut std::fs::File) -> std::io::Result<String> {
+    let metadata = file.metadata()?;
     if metadata.len() > VIDEO_LIMIT {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "over 2 GB"));
     }
@@ -511,7 +518,6 @@ pub(crate) fn whole_sha256(path: &Path) -> std::io::Result<String> {
     {
         return Ok(sha.clone());
     }
-    let mut file = std::fs::File::open(path)?;
     let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
     let mut buffer = vec![0; 1 << 20];
     loop {
@@ -523,7 +529,7 @@ pub(crate) fn whole_sha256(path: &Path) -> std::io::Result<String> {
     }
     let sha = crate::encoding::hex(&sha2::Digest::finalize(hasher));
     // Kept only if it didn't change while it was read.
-    if std::fs::metadata(path).is_ok_and(|after| stamp_of(&after) == stamp) {
+    if file.metadata().is_ok_and(|after| stamp_of(&after) == stamp) {
         let mut hashes = lock();
         if hashes.len() >= HASHES_KEPT
             && !hashes.contains_key(path)

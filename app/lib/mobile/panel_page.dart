@@ -2,13 +2,17 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
 import '../backend.dart';
+import '../checklist.dart'
+    show addGoal, checklistHelpTitle, showChecklistHelp, showsTeam;
 import '../extension_pane.dart' show extensionPaneDetails;
 import '../extensions.dart';
 import '../identity.dart';
+import '../protocol/factory/v1/factory.pb.dart' show Agent, Extension;
 import '../scope.dart';
 import 'header.dart';
 import 'metrics.dart';
 import 'navigation.dart';
+import 'presentation.dart' show SheetAction, showActions;
 
 /// [agentId]'s panel for [extensionId] ('checklist', 'tasks',
 /// 'memory:factory') as a page to push over what shows, Back coming back.
@@ -94,7 +98,12 @@ class _PhonePanelPageState extends State<PhonePanelPage> {
   Widget build(BuildContext context) {
     final backend = AppScope.of(context);
     return ListenableBuilder(
-      listenable: Listenable.merge([backend.workspace, backend.extensionView]),
+      listenable: Listenable.merge([
+        backend.workspace,
+        backend.extensionView,
+        backend.presentation,
+        backend.teamCounts,
+      ]),
       builder: (context, _) {
         final agent = backend.workspace.agent(widget.agentId);
         final extension = agent == null
@@ -104,18 +113,22 @@ class _PhonePanelPageState extends State<PhonePanelPage> {
                   .firstOrNull;
         if (agent == null || extension == null) {
           _gone();
-          return _frame(context, title: '', line: '', body: null);
+          return _frame(context, title: '', line: '', body: null, more: []);
         }
         _closing = false;
         final details = extensionPaneDetails(
           extension,
           agent,
           backend.extensionView.of(extension.id, agent.id),
+          team: showsTeam(backend, agent.id)
+              ? backend.teamCounts.value[agent.id]
+              : null,
         );
         return _frame(
           context,
           title: extension.name,
           line: [agent.name, if (details.isNotEmpty) details].join(' · '),
+          more: _more(context, extension, agent),
           body: ExtensionPanel(
             key: ValueKey('${extension.id}/${agent.id}'),
             extension: extension,
@@ -127,11 +140,42 @@ class _PhonePanelPageState extends State<PhonePanelPage> {
     );
   }
 
+  /// What More holds for [extension]'s panel: what its pane's ⋯ holds
+  /// beside a conversation.
+  List<(String, VoidCallback)> _more(
+    BuildContext context,
+    Extension extension,
+    Agent agent,
+  ) => switch (extension.id) {
+    'checklist' => [
+      (checklistHelpTitle, () => showChecklistHelp(context, agent.id)),
+      ('Add goal…', () => addGoal(context, agent.id)),
+    ],
+    _ => const [],
+  };
+
+  Future<void> _showMore(
+    BuildContext context,
+    String title,
+    List<(String, VoidCallback)> more,
+  ) async {
+    final chosen = await showActions<int>(
+      context,
+      title: title,
+      actions: [
+        for (final (i, (label, _)) in more.indexed) SheetAction(label, i),
+      ],
+    );
+    if (chosen == null || !context.mounted) return;
+    more[chosen].$2();
+  }
+
   Widget _frame(
     BuildContext context, {
     required String title,
     required String line,
     required Widget? body,
+    required List<(String, VoidCallback)> more,
   }) {
     final palette = Palette.of(context);
     return Column(
@@ -151,6 +195,10 @@ class _PhonePanelPageState extends State<PhonePanelPage> {
                   line,
                   style: PhoneType.caption.copyWith(color: palette.textMuted),
                 ),
+          trailing: [
+            if (more.isNotEmpty)
+              HeaderButton.more(onTap: () => _showMore(context, title, more)),
+          ],
         ),
         Expanded(child: body ?? const SizedBox.shrink()),
       ],

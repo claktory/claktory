@@ -12,6 +12,7 @@ import 'package:flutter/widgets.dart';
 
 import 'agent_name.dart';
 import 'app_access_card.dart' show AppAccessCard;
+import 'org/create_card.dart' show OrgCreateCard;
 import 'computer_request_card.dart' show ComputerRequestCard;
 import 'provider_request_card.dart' show ProviderRequestCard;
 import 'update_request_card.dart' show UpdateRequestCard;
@@ -2897,6 +2898,15 @@ class _EntryViewState extends State<EntryView> {
         ProviderRequestCard(
           key: ValueKey(entry.providerRequest.id),
           entry.providerRequest,
+          agentId: _shownAgentId(context),
+          seq: seq,
+        ),
+        Space.l,
+      ),
+      Entry_Kind.orgCreateRequest => (
+        OrgCreateCard(
+          key: ValueKey(entry.orgCreateRequest.id),
+          entry.orgCreateRequest,
           agentId: _shownAgentId(context),
           seq: seq,
         ),

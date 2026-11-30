@@ -76,10 +76,12 @@ const TRIAL: Duration = Duration::from_secs(30);
 
 /// Waits for the app to quit (forcing it after 10s), swaps the bundle (the
 /// old one moved aside until the new one is in place), and reopens it;
-/// Factory Dev in the background, as always.
+/// Factory Dev in the background, as always. A third argument is a folder
+/// to remove once it's done (the staged copy, `STAGED_APP`).
 #[cfg(unix)]
-const SWAP_APP: &str = r#"app="$1"; new="$2"
+const SWAP_APP: &str = r#"app="$1"; new="$2"; staged="$3"
 (
+  [ -z "$staged" ] || trap 'rm -rf "$staged"' EXIT
   for _ in $(seq 100); do pgrep -f "$app/Contents/MacOS/" >/dev/null || break; sleep 0.1; done
   pkill -f "$app/Contents/MacOS/"
   rm -rf "$app.updating" "$app.previous" && ditto "$new" "$app.updating" || exit 1
@@ -343,9 +345,7 @@ fn read_trial(home: &Home) -> Option<Trial> {
 
 fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    crate::factory::replace_file(path, &bytes, None)
 }
 
 fn remove(path: &Path) -> std::io::Result<()> {
@@ -380,6 +380,29 @@ pub fn trial_failed(home: &Home, reason: &dyn std::fmt::Display) {
 /// before it coming back.
 pub fn on_trial(home: &Home) -> bool {
     read_trial(home).is_some()
+}
+
+/// The version an update to `version` on trial is from, while it's on
+/// trial.
+pub(crate) fn trial_from(home: &Home, version: &str) -> Option<String> {
+    read_trial(home).filter(|trial| trial.to == version).map(|trial| trial.from)
+}
+
+/// The last update that failed and was gone back from: its version, and
+/// the one it went back to.
+pub(crate) fn went_back(home: &Home) -> Option<(String, String)> {
+    let failed: Failed = serde_json::from_slice(&std::fs::read(home.update_failed_path()).ok()?).ok()?;
+    Some((failed.version, failed.back_to))
+}
+
+/// Tests: an update from `from` to this build is on trial, started.
+#[cfg(feature = "test-hooks")]
+pub fn trial_for_test(home: &Home, from: &str) {
+    let trial = Trial { from: from.to_owned(), to: VERSION.to_owned(), started: true, reason: None };
+    if let Some(folder) = home.trial_path().parent() {
+        std::fs::create_dir_all(folder).expect("the trial's folder");
+    }
+    write_json(&home.trial_path(), &trial).expect("trial.json");
 }
 
 /// The backend a rollback would go back to: the one before the update on
@@ -937,6 +960,8 @@ impl Factory {
             .map_err(std::io::Error::other)?
             .map_err(|why| std::io::Error::other(format!("Claktory couldn't put the new app in: {why}")))?;
         }
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut swap: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
         #[cfg(unix)]
         if !app_path.is_empty() {
             let app = Path::new(app_path);
@@ -949,24 +974,103 @@ impl Factory {
             if !writable(folder) {
                 return Err(RequestError::AppNotWritable(folder.display().to_string()));
             }
+            swap = Some((app.to_path_buf(), new_app));
+        }
+        // An app-only release leaves the backend, and the agents it's running, alone.
+        let backend_too = latest.backend != VERSION;
+        // What goes in is copied where agents' commands can't write, and
+        // checked there, before anything moves (`stage_release`).
+        let signed = self.own_team().await.map(|team| Signed {
+            team,
+            backend: latest.backend.clone(),
+            version: latest.version.clone(),
+            installed_app: swap.as_ref().and_then(|(app, _)| app_version(app)),
+            running: VERSION.to_owned(),
+            codesign: for_test(&self.home).codesign.unwrap_or_else(|| "/usr/bin/codesign".into()),
+        });
+        let home = self.home.clone();
+        let from = release.clone();
+        let new_app = swap.as_ref().map(|(_, new_app)| new_app.clone());
+        // On Linux, while agents' commands are contained: only files just as
+        // a channel gave them, there being no signature to check.
+        #[cfg(target_os = "linux")]
+        let verified = crate::sandbox::on(self).then(|| crate::channel::verified(&self.home, &latest.version));
+        let staged = tokio::task::spawn_blocking(move || {
+            let staged = stage_release(&home, &from, new_app.as_deref(), backend_too, signed.as_ref());
+            #[cfg(target_os = "linux")]
+            let staged = staged.and_then(|staged| match &verified {
+                Some(files) => check_verified(&staged, files.as_ref()).map(|()| staged).inspect_err(|_| remove_staged(&home)),
+                None => Ok(staged),
+            });
+            staged
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        let staged = match staged {
+            Ok(staged) => staged,
+            Err(error @ RequestError::BadRelease(_)) => {
+                // Gone, so the channel downloads the real one afresh rather
+                // than counting this one as what's here; never the release
+                // this backend runs from.
+                if latest.version != VERSION {
+                    if let Err(error) = std::fs::remove_dir_all(&release) {
+                        tracing::warn!(%error, release = %release.display(), "couldn't remove a release that wasn't installed");
+                    }
+                    self.refresh_release().await;
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        #[cfg(unix)]
+        if let Some((app, _)) = &swap {
+            let staged_app = staged.app.as_deref().expect("the app was staged");
             let status = tokio::process::Command::new("/bin/sh")
                 .args(["-c", SWAP_APP, "sh"])
                 .arg(app)
-                .arg(&new_app)
+                .arg(staged_app)
+                .arg(staged_app_dir(&self.home))
+                // ditto, mv, pkill and open from the system, never a folder of the user's.
+                .env("PATH", crate::programs::SYSTEM_PATH)
                 // Its own process group, so nothing that stops the backend stops it.
                 .process_group(0)
                 .status()
                 .await?;
             if !status.success() {
+                remove_staged(&self.home);
                 return Err(RequestError::Io(std::io::Error::other("couldn't start replacing the app")));
             }
         }
-        // An app-only release leaves the backend, and the agents it's running, alone.
-        if latest.backend == VERSION {
+        if !backend_too {
             return Ok(false);
         }
+        let installed = self.put_backend_in(&latest, &staged.release, by, expected).await;
+        let _ = std::fs::remove_dir_all(&staged.release);
+        installed
+    }
+
+    /// The team that signed this backend, whose signature an update's code
+    /// must carry; None when none did (ad hoc: a dev Claktory, a test), and
+    /// on Linux, which checks no signatures.
+    async fn own_team(&self) -> Option<String> {
+        if let Some(team) = for_test(&self.home).team {
+            return team;
+        }
+        crate::channel::own_team().await
+    }
+
+    /// Puts the backend staged in `staged` (and its helpers and tools) in
+    /// place of this one, for `by` (who asked, and from which device);
+    /// Ok(true), as this backend stops for it.
+    async fn put_backend_in(
+        self: &Arc<Self>,
+        latest: &Release,
+        staged: &Path,
+        by: (&str, &str),
+        expected: Option<&Expected>,
+    ) -> Result<bool, RequestError> {
         let backend = self.home.backend();
-        let new_backend = tokio::fs::read(release.join(crate::home::program("factoryd"))).await?;
+        let new_backend = tokio::fs::read(staged.join(crate::home::program("factoryd"))).await?;
         if let Some(expected) = expected
             && !expected.backend_sha256.is_empty()
             && crate::encoding::hex(&<sha2::Sha256 as sha2::Digest>::digest(&new_backend)) != expected.backend_sha256
@@ -976,7 +1080,7 @@ impl Factory {
         let supervised = std::env::var_os(SUPERVISED).is_some();
         // The helpers first: the backend going in is what makes it count.
         let home = self.home.clone();
-        let from = release.clone();
+        let from = staged.to_path_buf();
         tokio::task::spawn_blocking(move || {
             #[cfg(target_os = "macos")]
             put_browser_app(&home, &from)?;
@@ -1101,6 +1205,348 @@ fn writable(folder: &Path) -> bool {
     let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else { return false };
     // SAFETY: a valid C string, for the duration of the call.
     unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// In `bin` (which agents' commands can't write to while they're
+/// contained): the copy of a release's backend, helpers and tools that an
+/// update checks and installs from (`stage_release`).
+const STAGED_RELEASE: &str = ".staged-release";
+
+/// In `bin`: the copy of a release's app that an update checks and swaps in.
+/// Apart from the rest, since the swap (`SWAP_APP`) copies it in after the
+/// app quits, and removes it then.
+const STAGED_APP: &str = ".staged-app";
+
+fn staged_release_dir(home: &Home) -> std::path::PathBuf {
+    home.root().join(crate::sandbox::PROGRAMS).join(STAGED_RELEASE)
+}
+
+fn staged_app_dir(home: &Home) -> std::path::PathBuf {
+    home.root().join(crate::sandbox::PROGRAMS).join(STAGED_APP)
+}
+
+fn remove_staged(home: &Home) {
+    let _ = std::fs::remove_dir_all(staged_release_dir(home));
+    let _ = std::fs::remove_dir_all(staged_app_dir(home));
+}
+
+/// What an update installs from.
+struct Staged {
+    /// Laid out as the release is: `factoryd`, the helpers it has, `tools/`.
+    release: std::path::PathBuf,
+    /// The app, when the update swaps one.
+    app: Option<std::path::PathBuf>,
+}
+
+/// Tests' stand-ins, by Claktory (its home): the team that signed the
+/// backend (`Some(None)` for none) and the program that checks signatures.
+#[derive(Clone, Default)]
+struct ForTest {
+    team: Option<Option<String>>,
+    codesign: Option<std::path::PathBuf>,
+}
+
+static FOR_TEST: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, ForTest>>> = std::sync::Mutex::new(None);
+
+fn for_test(home: &Home) -> ForTest {
+    crate::locking::lock(&FOR_TEST).as_ref().and_then(|all| all.get(home.root()).cloned()).unwrap_or_default()
+}
+
+#[cfg(feature = "test-hooks")]
+fn set_for_test(factory: &Factory, change: impl FnOnce(&mut ForTest)) {
+    let mut all = crate::locking::lock(&FOR_TEST);
+    change(all.get_or_insert_with(std::collections::HashMap::new).entry(factory.home.root().to_path_buf()).or_default());
+}
+
+/// Tests: `factory`'s backend counts as signed by `team` (None: ad hoc),
+/// so an update has to carry that team's signature.
+#[cfg(feature = "test-hooks")]
+pub fn set_own_team_for_test(factory: &Factory, team: Option<&str>) {
+    set_for_test(factory, |test| test.team = Some(team.map(str::to_owned)));
+}
+
+/// Tests: `program` checks an update's signatures for `factory` (/usr/bin/true
+/// passes everything, as a release its team signed would).
+#[cfg(feature = "test-hooks")]
+pub fn set_codesign_for_test(factory: &Factory, program: &Path) {
+    set_for_test(factory, |test| test.codesign = Some(program.to_path_buf()));
+}
+
+/// What an update's code must be, when a Developer ID signed this backend.
+struct Signed {
+    team: String,
+    /// The release's backend version, which the staged factoryd must say it is.
+    backend: String,
+    /// The release's version, which the staged app must be.
+    version: String,
+    /// The installed app's version ("v0.1.24"), which the staged app mustn't be older than.
+    installed_app: Option<String>,
+    /// This backend's version (`VERSION`), which the staged one must be newer than.
+    running: String,
+    codesign: std::path::PathBuf,
+}
+
+/// The identifier each piece of a release is signed with (`scripts/sign-release.sh`).
+fn identifier(name: &str) -> &'static str {
+    match name {
+        "factoryd" => "dev.factory.factoryd",
+        APPS_HOST => "dev.factory.claktory-apps",
+        SPEECH_HOST => "dev.factory.claktory-speech",
+        VIDEO_PREVIEW => "dev.factory.claktory-video-preview",
+        // Mac releases carry none; one that did would fail its check, as it should.
+        WSL_HELPER => "dev.factory.claktory-wsl",
+        "tools/rg" => "dev.factory.rg",
+        "tools/jq" => "dev.factory.jq",
+        crate::browser_host::MAC_BROWSER_APP => "dev.factory.browser",
+        _ => APP_IDENTIFIER,
+    }
+}
+
+/// The identifier of Claktory's app, as the release build signs it.
+const APP_IDENTIFIER: &str = "dev.factory.app";
+
+/// The identifier of the supervisor's app (`scripts/lib.sh`).
+pub(crate) const SUPERVISOR_IDENTIFIER: &str = "dev.factory.supervisor";
+
+/// What `program arg` prints, trimmed, if it ends well within 5 s: a
+/// program a release carries, saying what it is (`factoryd version`).
+pub(crate) fn program_says(program: &Path, arg: &str) -> Option<String> {
+    let mut child = std::process::Command::new(program)
+        .arg(arg)
+        .env("PATH", crate::programs::SYSTEM_PATH)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut said).ok()?;
+    Some(said.trim().to_owned())
+}
+
+/// The app's CFBundleShortVersionString as a Claktory version ("0.1.24" is
+/// "v0.1.24").
+fn app_version(app: &Path) -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/plutil")
+        .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
+        .arg(app.join("Contents/Info.plist"))
+        .output()
+        .ok()?;
+    let version = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    (output.status.success() && !version.is_empty()).then(|| format!("v{version}"))
+}
+
+/// Why an update wasn't installed, for the Update banner.
+fn refused(what: &str, why: &str) -> RequestError {
+    RequestError::BadRelease(format!(
+        "Claktory didn't install this update: its {what} {why}. Claktory removed it, and downloads it again when it next checks for updates."
+    ))
+}
+
+/// Copies what an update puts in from `release` (its backend, helpers,
+/// tools and their licenses when `backend` says the backend changes; the
+/// app `app`, if one is swapped) into `bin`, where agents' commands can't
+/// write while they're contained, and checks the copies there. With `expected` (a Developer ID signed this backend), each
+/// program must carry its team's signature with its own identifier, and
+/// the copies must say they're the versions offered, newer than what runs:
+/// so neither a release an agent planted in `releases` (which its commands
+/// can write to), nor an older genuine one under a newer number, goes in.
+/// The update then installs only from the copies. Nothing moves when
+/// anything is wrong; the copies go again.
+fn stage_release(home: &Home, release: &Path, app: Option<&Path>, backend: bool, expected: Option<&Signed>) -> Result<Staged, RequestError> {
+    remove_staged(home);
+    let staged = stage_copies(home, release, app, backend).and_then(|staged| {
+        if let Some(expected) = expected {
+            check_staged(&staged, expected)?;
+        }
+        Ok(staged)
+    });
+    if staged.is_err() {
+        remove_staged(home);
+    }
+    staged
+}
+
+fn stage_copies(home: &Home, release: &Path, app: Option<&Path>, backend: bool) -> Result<Staged, RequestError> {
+    let dir = staged_release_dir(home);
+    std::fs::create_dir_all(&dir)?;
+    if backend {
+        let programs = std::iter::once(release.join("factoryd")).chain(carried(home, release).into_iter().map(|carried| carried.new));
+        for from in programs {
+            let Ok(relative) = from.strip_prefix(release) else { continue };
+            match copy_program(&from, &dir.join(relative)) {
+                Ok(()) => {}
+                // A release may lack any helper (`HELPERS`); never factoryd.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && relative != Path::new("factoryd") => {}
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                    return Err(refused(&relative.display().to_string(), "isn't a program"));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let licenses = release.join("tools/LICENSES");
+        if licenses.is_dir() {
+            copy_tree(&licenses, &dir.join("tools/LICENSES"))?;
+        }
+        #[cfg(target_os = "macos")]
+        if release.join(BROWSER_APP).is_dir() {
+            let copied = std::process::Command::new("/usr/bin/ditto").arg(release.join(BROWSER_APP)).arg(dir.join(BROWSER_APP)).output()?;
+            if !copied.status.success() {
+                let why = String::from_utf8_lossy(&copied.stderr);
+                return Err(std::io::Error::other(format!("couldn't copy the release's {BROWSER_APP}: {}", why.trim())).into());
+            }
+        }
+    }
+    let app = match app {
+        Some(app) => {
+            let to = staged_app_dir(home).join(app.file_name().unwrap_or_default());
+            std::fs::create_dir_all(staged_app_dir(home))?;
+            // ditto keeps the bundle as it is: links, modes and the signature's extended attributes.
+            let copied = std::process::Command::new("/usr/bin/ditto").arg(app).arg(&to).output()?;
+            if !copied.status.success() {
+                let why = String::from_utf8_lossy(&copied.stderr);
+                return Err(std::io::Error::other(format!("couldn't copy the release's app: {}", why.trim())).into());
+            }
+            Some(to)
+        }
+        None => None,
+    };
+    Ok(Staged { release: dir, app })
+}
+
+/// Copies the program at `from` to a new file at `to` (mode 755). NotFound
+/// only when there's nothing at `from`; InvalidInput when there's something
+/// that isn't a plain file (a link to one is followed), such as a pipe,
+/// whose reading would wait for ever, or a link to nothing.
+fn copy_program(from: &Path, to: &Path) -> std::io::Result<()> {
+    let not_a_file = || std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} isn't a file", from.display()));
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    let mut source = match open.open(from) {
+        Ok(source) => source,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(from).is_ok() => return Err(not_a_file()),
+        Err(error) => return Err(error),
+    };
+    if !source.metadata()?.is_file() {
+        return Err(not_a_file());
+    }
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut made = std::fs::OpenOptions::new();
+    made.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut made, 0o755);
+    let mut copy = made.open(to)?;
+    std::io::copy(&mut source, &mut copy)?;
+    copy.sync_all()
+}
+
+/// Copies the files and folders in `from` into `to` (made first); links
+/// and anything else are left out.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Each staged program, and the app, must verify with the team's Developer
+/// ID signature and its own identifier (as the channel checks a download,
+/// `channel::unpack`); then the staged backend must say it's the version
+/// offered, newer than this one, and the app must be the release's version,
+/// no older than the one installed.
+/// Linux: each file staged is the one a channel gave as this release
+/// (`files`, as `crate::channel::verified` recorded them), or none goes in.
+#[cfg(any(test, target_os = "linux"))]
+fn check_verified(staged: &Staged, files: Option<&std::collections::BTreeMap<String, String>>) -> Result<(), RequestError> {
+    let damaged = |path: &str| {
+        tracing::warn!(path, "an update's file isn't what Claktory downloaded: not installed");
+        RequestError::BadRelease(DAMAGED.to_owned())
+    };
+    let Some(files) = files else { return Err(damaged("(no record of its download)")) };
+    let mut staged_files = std::collections::BTreeMap::new();
+    crate::channel::hash_files(&staged.release, &staged.release, &mut staged_files)?;
+    for (path, hash) in &staged_files {
+        if files.get(path) != Some(hash) {
+            return Err(damaged(path));
+        }
+    }
+    Ok(())
+}
+
+/// Why a release isn't installed on Linux while agents' commands are
+/// contained, when one of its files isn't what Claktory downloaded.
+#[cfg(any(test, target_os = "linux"))]
+const DAMAGED: &str = "A file in this update was damaged, so Claktory didn't install it. Claktory downloads the update again at its next check.";
+
+fn check_staged(staged: &Staged, expected: &Signed) -> Result<(), RequestError> {
+    let mut checked: Vec<(String, std::path::PathBuf, bool)> = Vec::new();
+    for name in std::iter::once("factoryd").chain(HELPERS) {
+        checked.push((name.to_owned(), staged.release.join(name), false));
+    }
+    for name in TOOLS {
+        checked.push((format!("tools/{name}"), staged.release.join("tools").join(name), false));
+    }
+    checked.retain(|(_, path, _)| path.is_file());
+    if let Some(app) = &staged.app {
+        checked.push(("app".to_owned(), app.clone(), true));
+    }
+    #[cfg(target_os = "macos")]
+    if staged.release.join(BROWSER_APP).is_dir() {
+        checked.push((BROWSER_APP.to_owned(), staged.release.join(BROWSER_APP), true));
+    }
+    for (name, path, deep) in &checked {
+        let mut codesign = std::process::Command::new(&expected.codesign);
+        codesign.args(["--verify", "--strict"]);
+        if *deep {
+            codesign.arg("--deep");
+        }
+        let verify = codesign.arg(crate::channel::identified_requirement(&expected.team, identifier(name))).arg(path).output()?;
+        if !verify.status.success() {
+            let why = String::from_utf8_lossy(&verify.stderr);
+            tracing::warn!(program = %name, why = %why.trim(), "an update's code isn't signed as this Claktory's developer signs it");
+            return Err(refused(name, "isn't signed by the developer who signed this Claktory, so it may not be Claktory's"));
+        }
+    }
+    let backend = staged.release.join("factoryd");
+    if backend.is_file() {
+        let said = program_says(&backend, "version").unwrap_or_default();
+        if said != expected.backend || !newer(&said, &expected.running) {
+            tracing::warn!(said, offered = %expected.backend, running = %expected.running, "an update's backend isn't the newer version it was offered as");
+            return Err(refused("backend", "isn't a newer Claktory"));
+        }
+    }
+    if let Some(app) = &staged.app {
+        let version = app_version(app).unwrap_or_default();
+        let older = expected.installed_app.as_deref().is_some_and(|installed| newer(installed, &version));
+        if version != expected.version || older {
+            tracing::warn!(version, offered = %expected.version, installed = ?expected.installed_app, "an update's app isn't the version it was offered as");
+            return Err(refused("app", "isn't a newer Claktory"));
+        }
+    }
+    Ok(())
 }
 
 /// Writes an executable that has to survive a power cut: the bytes and
@@ -1267,26 +1713,13 @@ fn carried(home: &Home, release: &Path) -> Vec<Carried> {
 /// release or the app beside them in `<home>/tools/LICENSES`, as they came,
 /// replacing those there. Text, not programs: nothing to roll back.
 pub fn put_tool_licenses(from: &Path, home: &Home) -> std::io::Result<()> {
-    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                copy(&entry.path(), &to.join(entry.file_name()))?;
-            } else if kind.is_file() {
-                std::fs::copy(entry.path(), to.join(entry.file_name()))?;
-            }
-        }
-        Ok(())
-    }
     if !from.is_dir() {
         return Ok(());
     }
     let to = tools_dir(home).join("LICENSES");
     let staged = tools_dir(home).join(".LICENSES.new");
     let _ = std::fs::remove_dir_all(&staged);
-    copy(from, &staged)?;
+    copy_tree(from, &staged)?;
     let _ = std::fs::remove_dir_all(&to);
     std::fs::rename(&staged, &to)
 }
@@ -1546,7 +1979,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.join("stub/open"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let path = format!("{}:{}", dir.join("stub").display(), std::env::var("PATH").unwrap_or_default());
-        let status = std::process::Command::new("/bin/sh").args(["-c", SWAP_APP, "sh"]).arg(&app).arg(&new).env("PATH", path).status();
+        let status = std::process::Command::new("/bin/sh").args(["-c", SWAP_APP, "sh"]).arg(&app).arg(&new).arg(dir.join("release")).env("PATH", path).status();
         assert!(status.expect("sh").success());
         // A failsafe only, so a broken swap fails rather than hangs.
         let deadline = std::time::Instant::now() + Duration::from_secs(120);
@@ -1558,6 +1991,11 @@ mod tests {
         let left: Vec<_> =
             std::fs::read_dir(dir.join("Applications")).expect("dir").map(|entry| entry.expect("entry").file_name()).collect();
         assert_eq!(left, ["Fake.app"], "nothing left beside it");
+        // The staged copy goes once it's in (as the swap ends, just after it opens the app).
+        while dir.join("release").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!dir.join("release").exists(), "the staged copy was left");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1875,6 +2313,195 @@ mod helpers_tests {
         assert_eq!(read(&tools_dir(&home).join(file("jq"))).as_deref(), Some("jq 1.8.2"));
         assert_eq!(read(&tools_dir(&home).join("LICENSES/jq/COPYING")).as_deref(), Some("jq's"), "its license");
         assert_eq!(read(&tools_dir(&home).join("LICENSES/ripgrep/UNLICENSE")).as_deref(), Some("ripgrep's"), "ripgrep's kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Linux, while agents' commands are contained: a release goes in only
+    /// as a channel gave it, each file as recorded then, its copies checked.
+    #[test]
+    fn only_the_files_a_channel_gave_go_in() {
+        let (home, dir) = home("verified");
+        let release = home.releases().join("v99.0.0");
+        std::fs::create_dir_all(release.join("tools")).expect("release");
+        std::fs::write(release.join("factoryd"), "backend 2").expect("release backend");
+        std::fs::write(release.join("tools/rg"), "rg 2").expect("release rg");
+        let staged = stage_release(&home, &release, None, true, None).expect("staged");
+        assert!(check_verified(&staged, None).is_err(), "never recorded: none goes in");
+        crate::channel::record_verified_for_test(&home, "v99.0.0", &release);
+        let files = crate::channel::verified(&home, "v99.0.0");
+        check_verified(&staged, files.as_ref()).expect("as the channel gave it");
+        std::fs::write(staged.release.join("factoryd"), "planted").expect("a swapped copy");
+        match check_verified(&staged, files.as_ref()) {
+            Err(RequestError::BadRelease(why)) => assert_eq!(why, DAMAGED),
+            other => panic!("a changed copy went in: {:?}", other.map(|()| "staged")),
+        }
+        assert!(crate::channel::verified(&home, "v98.0.0").is_none(), "another version");
+        crate::channel::forget_verified(&home);
+        if cfg!(target_os = "linux") {
+            assert!(crate::channel::verified(&home, "v99.0.0").is_none(), "forgotten as containment turns on");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An update installs from copies in `bin`, laid out as
+    /// the release is, so what goes in is what was checked, whatever the
+    /// release folder becomes meanwhile.
+    #[test]
+    fn an_update_installs_from_its_checked_copies() {
+        let (home, dir) = home("staged");
+        let release = dir.join("release");
+        std::fs::write(release.join("factoryd"), "backend 2").expect("release backend");
+        std::fs::write(release.join(APPS_HOST), "host 2").expect("release host");
+        std::fs::create_dir_all(release.join("tools/LICENSES/ripgrep")).expect("licenses");
+        std::fs::write(release.join("tools/rg"), "rg 2").expect("release rg");
+        std::fs::write(release.join("tools/LICENSES/ripgrep/UNLICENSE"), "ripgrep's").expect("license");
+        let staged = stage_release(&home, &release, None, true, None).expect("staged");
+        assert_eq!(staged.release, home.root().join("bin/.staged-release"));
+        assert!(staged.app.is_none());
+        // What an agent changes in the release now changes nothing.
+        std::fs::write(release.join(APPS_HOST), "planted").expect("planted");
+        std::fs::write(release.join("tools/rg"), "planted").expect("planted");
+        assert_eq!(read(&staged.release.join("factoryd")).as_deref(), Some("backend 2"));
+        assert!(!staged.release.join(SPEECH_HOST).exists(), "a helper the release lacks is passed over");
+        stage_helpers(&home, &staged.release).expect("helpers in");
+        assert_eq!(read(&helper(&home, APPS_HOST)).as_deref(), Some("host 2"));
+        assert_eq!(read(&tools_dir(&home).join("rg")).as_deref(), Some("rg 2"));
+        assert_eq!(read(&tools_dir(&home).join("LICENSES/ripgrep/UNLICENSE")).as_deref(), Some("ripgrep's"));
+
+        // An app-only update copies no backend, and the last copies go.
+        let staged = stage_release(&home, &release, None, false, None).expect("staged");
+        assert!(!staged.release.join("factoryd").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A helper that's there but isn't a program (a pipe, whose reading
+    /// would wait for ever; a link to nothing) fails the update, rather than
+    /// leaving the old helper beside the new backend. No factoryd fails it too.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_isnt_a_file_fails_the_update() {
+        let (home, dir) = home("not-a-file");
+        let release = dir.join("release");
+        std::fs::write(release.join("factoryd"), "backend 2").expect("release backend");
+        let fifo = std::ffi::CString::new(release.join(SPEECH_HOST).as_os_str().as_encoded_bytes()).expect("path");
+        // SAFETY: a valid C string, for the duration of the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0, "a pipe");
+        match stage_release(&home, &release, None, true, None) {
+            Err(RequestError::BadRelease(why)) => assert!(why.contains("its claktory-speech isn't a program"), "{why}"),
+            Err(other) => panic!("another error: {other}"),
+            Ok(_) => panic!("staged"),
+        }
+        std::fs::remove_file(release.join(SPEECH_HOST)).expect("unpipe");
+        std::os::unix::fs::symlink(dir.join("nowhere"), release.join(VIDEO_PREVIEW)).expect("a link to nothing");
+        assert!(matches!(stage_release(&home, &release, None, true, None), Err(RequestError::BadRelease(_))));
+        assert!(!staged_release_dir(&home).exists(), "its copies went");
+        std::fs::remove_file(release.join(VIDEO_PREVIEW)).expect("unlink");
+        std::fs::remove_file(release.join("factoryd")).expect("no backend");
+        assert!(stage_release(&home, &release, None, true, None).is_err(), "a release without factoryd");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn expected(codesign: &Path, backend: &str) -> Signed {
+        Signed {
+            team: "AB12CD34EF".into(),
+            backend: backend.into(),
+            version: backend.into(),
+            installed_app: None,
+            running: "v0.2.0".into(),
+            codesign: codesign.to_path_buf(),
+        }
+    }
+
+    /// With a team, code that isn't its Developer ID's (this test's
+    /// program, signed ad hoc by the linker) is turned away, and its
+    /// copies go.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn code_another_team_signed_isnt_staged() {
+        let (home, dir) = home("unsigned");
+        let release = dir.join("release");
+        std::fs::copy(std::env::current_exe().expect("this test"), release.join("factoryd")).expect("an ad hoc program");
+        match stage_release(&home, &release, None, true, Some(&expected(Path::new("/usr/bin/codesign"), "v99.0.0"))) {
+            Err(RequestError::BadRelease(why)) => assert!(why.contains("its factoryd isn't signed"), "{why}"),
+            Err(other) => panic!("another error: {other}"),
+            Ok(_) => panic!("staged"),
+        }
+        assert!(!staged_release_dir(&home).exists() && !staged_app_dir(&home).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each piece is checked against its own identifier, so the
+    /// team's other programs can't stand in for it; and the staged backend
+    /// must say it's the version offered, newer than this one, so an older
+    /// genuine backend under a newer number is turned away.
+    #[cfg(unix)]
+    #[test]
+    fn each_piece_is_checked_as_itself_and_the_backend_must_be_the_newer_version_offered() {
+        let (home, dir) = home("identified");
+        let release = dir.join("release");
+        let said = dir.join("codesign-calls");
+        let codesign = dir.join("codesign");
+        std::fs::write(&codesign, format!("#!/bin/sh\necho \"$*\" >> '{}'\n", said.display())).expect("codesign");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&codesign, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        // A backend that says it's v0.1.9, a genuine older one.
+        std::fs::write(release.join("factoryd"), "#!/bin/sh\n[ \"$1\" = version ] && echo v0.1.9\n").expect("backend");
+        std::fs::write(release.join(APPS_HOST), "host").expect("host");
+        std::fs::create_dir_all(release.join("tools")).expect("tools");
+        std::fs::write(release.join("tools/jq"), "jq").expect("jq");
+        for offered in ["v99.0.0", "v0.1.9"] {
+            match stage_release(&home, &release, None, true, Some(&expected(&codesign, offered))) {
+                Err(RequestError::BadRelease(why)) => assert!(why.contains("its backend isn't a newer Claktory"), "{offered}: {why}"),
+                Err(other) => panic!("another error: {other}"),
+                Ok(_) => panic!("an older backend offered as {offered} was staged"),
+            }
+            assert!(!staged_release_dir(&home).exists());
+        }
+        let calls = std::fs::read_to_string(&said).expect("codesign ran");
+        for (piece, identifier) in
+            [("factoryd", "dev.factory.factoryd"), (APPS_HOST, "dev.factory.claktory-apps"), ("tools/jq", "dev.factory.jq")]
+        {
+            let wanted = crate::channel::identified_requirement("AB12CD34EF", identifier);
+            assert!(
+                calls.lines().any(|call| call.contains(&wanted) && call.ends_with(&format!("/{piece}"))),
+                "{piece} wasn't checked as {identifier}: {calls}"
+            );
+        }
+        // The same backend saying it's the version offered, newer than this one, goes in.
+        std::fs::write(release.join("factoryd"), "#!/bin/sh\n[ \"$1\" = version ] && echo v99.0.0\n").expect("backend");
+        std::fs::set_permissions(release.join("factoryd"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        stage_release(&home, &release, None, true, Some(&expected(&codesign, "v99.0.0"))).expect("staged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The app must be the release's version and no older than the one
+    /// installed, read from its own (sealed) Info.plist.
+    #[test]
+    fn the_app_must_be_the_version_offered_and_no_older_than_the_installed_one() {
+        let (home, dir) = home("app-version");
+        let codesign = Path::new("/usr/bin/true");
+        let app = |version: &str| {
+            let app = dir.join("release").join(format!("Factory-{version}.app"));
+            std::fs::create_dir_all(app.join("Contents")).expect("app");
+            let plist = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"#
+            );
+            std::fs::write(app.join("Contents/Info.plist"), plist).expect("plist");
+            app
+        };
+        let old = app("0.1.9");
+        let release = dir.join("release");
+        let refused = stage_release(&home, &release, Some(&old), false, Some(&expected(codesign, "v99.0.0")));
+        assert!(matches!(&refused, Err(RequestError::BadRelease(why)) if why.contains("its app isn't a newer Claktory")), "offered as v99.0.0");
+        assert!(!staged_app_dir(&home).exists(), "its copy went");
+        let mut older = expected(codesign, "v0.1.9");
+        older.installed_app = Some("v0.1.24".into());
+        assert!(matches!(stage_release(&home, &release, Some(&old), false, Some(&older)), Err(RequestError::BadRelease(_))), "older than installed");
+        let new = app("0.1.25");
+        let mut newer = expected(codesign, "v0.1.25");
+        newer.installed_app = Some("v0.1.24".into());
+        let staged = stage_release(&home, &release, Some(&new), false, Some(&newer)).expect("staged");
+        assert_eq!(app_version(staged.app.as_deref().expect("the app")).as_deref(), Some("v0.1.25"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

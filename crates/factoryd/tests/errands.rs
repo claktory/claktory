@@ -3116,17 +3116,15 @@ async fn a_value_across_browser_reads_cut_shows_no_piece_of_itself() {
         assert!(said.contains(&filler[..200]) && said.contains(r#""truncated":true"#), "{before}: not cut, so this proves nothing: {said}");
         assert!(!said.contains(&VALUE[..2]), "{before}: a piece of the value shows: {said}");
     }
-    // What the cut leaves out doesn't tell a value's first character from
-    // any other.
-    let mut texts = Vec::new();
+    // A cut doesn't tell a value's first character from any other: each
+    // shows as the page has it, up to the length asked for.
     for last in [&VALUE[..1], "Q"] {
         factoryd::errands::show_for_test(&factory, &page(last)).await;
         let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({"limit": filler.len() + 1})).await;
         let json = said.lines().find(|line| line.starts_with('{')).unwrap_or_else(|| panic!("a page in {said}"));
         let read: serde_json::Value = serde_json::from_str(json).expect("the page's JSON");
-        texts.push(read["text"].as_str().expect("its text").to_owned());
+        assert_eq!(read["text"].as_str().expect("its text"), format!("{filler}{last}"));
     }
-    assert_eq!(texts[0], texts[1]);
 }
 
 /// An agent without the Browser extension, an admin agent among them, is

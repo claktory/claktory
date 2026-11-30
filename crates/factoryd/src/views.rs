@@ -27,10 +27,17 @@ impl Views {
     /// agent was given.
     /// `given` reads the vault and the database, so it's called with no
     /// view locked.
-    pub(crate) fn set(&self, hidden: &[SecretVariable], partial: bool, given: impl Fn(&str) -> BTreeSet<String>) {
+    /// Each view hides codes too (`codes`).
+    pub(crate) fn set(
+        &self,
+        hidden: &[SecretVariable],
+        partial: bool,
+        codes: &crate::code_sightings::Sightings,
+        given: impl Fn(&str) -> BTreeSet<String>,
+    ) {
         let (strong, weak): (Vec<SecretVariable>, Vec<SecretVariable>) =
             hidden.iter().filter(|variable| !variable.public).cloned().partition(|variable| factory_agent::secrets::hard_to_guess(&variable.bytes()));
-        let strong = Redactor::new(&strong);
+        let strong = codes.hiding(Redactor::new(&strong));
         let agents: Vec<String> = {
             let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             inner.strong = Arc::new(if partial { strong.partial() } else { strong });

@@ -679,6 +679,7 @@ pub(super) fn waiting(service: &Service, call: &Call) -> Result<Reply, ApiError>
     let now = service.now();
     let conn = service.db();
     let waiting = db::authorizations_waiting(&conn, &claktory.account_id, now)?;
+    let web_waiting = db::web_waiting(&conn, &claktory.account_id, now)?;
     let mut ended = Vec::new();
     for asked in db::authorizations_ended(&conn, &claktory.account_id, now, ENDED_KEPT)? {
         // Its own way in isn't news to it.
@@ -706,5 +707,5 @@ pub(super) fn waiting(service: &Service, call: &Call) -> Result<Reply, ApiError>
             answered_by: answered_by.unwrap_or_default(),
         });
     }
-    Ok(Reply::json(&ClaktoryAuthorizations { waiting, ended: Some(ended) }))
+    Ok(Reply::json(&ClaktoryAuthorizations { waiting, web_waiting, ended: Some(ended) }))
 }

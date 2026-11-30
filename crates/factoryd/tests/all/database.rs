@@ -117,7 +117,7 @@ async fn admin_agents_read_factorys_records_but_not_agents_memory() {
     let read = call(&mut client, &mut view, "rivet", "db_query", sent).await;
     assert!(read.starts_with("text\ncall db_query"), "{read}");
     let tables = call(&mut client, &mut view, "rivet", "db_schema", r#"{"instance": "factory"}"#).await;
-    assert!(tables.contains("messages (") && tables.contains("runs (") && !tables.contains("memory_"), "{tables}");
+    assert!(tables.contains("messages (") && tables.contains("runs (") && !tables.lines().any(|table| table.starts_with("memory_")), "{tables}");
     let memory = call(&mut client, &mut view, "rivet", "db_query", r#"{"sql": "SELECT * FROM memory_notes", "instance": "factory"}"#).await;
     assert!(memory.contains("aren't readable"), "{memory}");
     // Without an instance it's Rivet's own database.

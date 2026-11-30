@@ -385,7 +385,7 @@ fn keep(factory: &Factory, asked: &Asked, worked: Worked) -> Result<v1::Computer
     Ok(card)
 }
 
-fn reason_of(reason: &str) -> Result<String, String> {
+pub(super) fn reason_of(reason: &str) -> Result<String, String> {
     let reason = reason.trim();
     if reason.chars().count() > MAX_REASON {
         return Err(format!("That reason is too long: keep it to {MAX_REASON} characters."));
@@ -395,7 +395,7 @@ fn reason_of(reason: &str) -> Result<String, String> {
 
 /// Words fit to show on the card: no control, format or bidi characters,
 /// runs of spaces as one, at most `MAX_REASON` characters.
-fn shown(text: &str) -> String {
+pub(super) fn shown(text: &str) -> String {
     let clean: String = text.chars().filter(|c| !c.is_control() && !super::shown_badly(*c)).collect();
     clean.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_REASON).collect()
 }
@@ -515,11 +515,12 @@ pub(crate) fn pending_of(store: &Store, agent: &str) -> bool {
 }
 
 /// The agent's conversation was cleared: its waiting cards can't be seen
-/// any more, so they close as 'cleared' (shown as declined), without
+/// any more, so they close as 'cleared' (shown as declined; Needs
+/// you's history lists them withdrawn, saying why from `closed`), without
 /// telling it.
 pub(crate) fn cleared(store: &Store, agent: &str) -> rusqlite::Result<()> {
     store.db().execute(
-        "UPDATE computer_requests SET state = 'cleared', decided = ?2 WHERE agent = ?1 AND state = 'pending'",
+        "UPDATE computer_requests SET state = 'cleared', decided = ?2, closed = 'cleared' WHERE agent = ?1 AND state = 'pending'",
         params![agent, now_ms()],
     )?;
     Ok(())
@@ -529,7 +530,7 @@ pub(crate) fn cleared(store: &Store, agent: &str) -> rusqlite::Result<()> {
 /// its cards made since then close as /clear's do.
 pub(crate) fn cleared_since(store: &Store, agent: &str, since: i64) -> rusqlite::Result<()> {
     store.db().execute(
-        "UPDATE computer_requests SET state = 'cleared', decided = ?3 WHERE agent = ?1 AND state = 'pending' AND created >= ?2",
+        "UPDATE computer_requests SET state = 'cleared', decided = ?3, closed = 'went_back' WHERE agent = ?1 AND state = 'pending' AND created >= ?2",
         params![agent, since, now_ms()],
     )?;
     Ok(())

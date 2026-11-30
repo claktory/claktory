@@ -13,6 +13,8 @@ use rusqlite::params;
 
 use crate::factory::{Factory, RequestError};
 
+pub(crate) mod rivet;
+
 /// Matching entries per page: when the request says 0, and at most.
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 500;

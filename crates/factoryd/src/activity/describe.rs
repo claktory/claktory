@@ -178,6 +178,7 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
         // Reading, the app's own layout and state, and the connection's
         // plumbing: nothing the person would look for.
         Body::Hello(_)
+        | Body::BrokerRun(_)
         | Body::FocusProject(_)
         | Body::ExpandFolder(_)
         | Body::ShowAllFiles(_)
@@ -355,6 +356,9 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
             )
         }
         Body::StopTask(request) => about_agent(names, "stop-task", &request.agent_id, |name| format!("Stopped a task of {name}'s")),
+        Body::PrioritizeTask(request) => {
+            about_agent(names, "prioritize-task", &request.agent_id, |name| format!("Moved a build of {name}'s to the front of the queue"))
+        }
         Body::ChangeMonitor(request) => {
             let action = match request.action() {
                 v1::MonitorAction::Pause => "Paused",
@@ -446,6 +450,24 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
             about_agent(names, &format!("provider-request:{decided}"), &request.agent_id, |name| {
                 format!("{decided} {name}'s request about a model provider")
             })
+        }
+        Body::DecideOrgCreate(request) => {
+            use v1::DecideOrgCreateAction as Action;
+            let (key, words) = match request.action() {
+                Action::Approve => ("approved", "Approved"),
+                Action::ChooseStarter => ("starter", "Chose a starter file for"),
+                Action::CheckAgain => ("check-again", "Checked the servers again for"),
+                _ => ("dismissed", "Dismissed"),
+            };
+            about_agent(names, &format!("org-create:{key}"), &request.agent_id, |name| format!("{words} {name}'s request to create an organization"))
+        }
+        Body::DecideOrgRequest(request) => {
+            let decided = match request.answer() {
+                v1::OrgRequestAnswer::Allow => "Let in a device waiting for the organization",
+                v1::OrgRequestAnswer::Deny => "Turned away a device waiting for the organization",
+                _ => "Dismissed a request in the organization",
+            };
+            Described::Row(Entry::new(format!("org-request:{}", request.id), decided))
         }
         Body::UndoAppAccessChange(_) => row("undo-app-access", "Undid a change to an app's access", settings("apps")),
         Body::DismissPipeStart(request) => about_agent(names, "pipe-start", &request.agent_id, |name| format!("Dismissed {name}'s pipe")),
@@ -631,6 +653,11 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
         Body::SetKeepAwake(request) => {
             row("keep-awake", if request.on { "Turned on Keep awake" } else { "Turned off Keep awake" }, settings("general"))
         }
+        Body::SetCommandContainment(request) => row(
+            "containment",
+            if request.on { "Turned on Contain agents' commands" } else { "Turned off Contain agents' commands" },
+            settings("security"),
+        ),
         Body::SetLidClosed(request) => row(
             "lid-closed",
             if request.on { "Turned on running with the lid closed" } else { "Turned off running with the lid closed" },
@@ -825,6 +852,7 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
         }
         Body::AddComputer(_) => row("computer-add", "Added a computer for agents", settings("computers")),
         Body::RemoveComputer(_) => row("computer-remove", "Removed a computer", settings("computers")),
+        Body::SetComputerHeavySlots(_) => row("computer-heavy-slots", "Changed how many builds a computer runs at once", settings("computers")),
         Body::JoinComputerOverSsh(_) => row("computer-ssh", "Started joining a computer over ssh", settings("computers")),
         Body::PlaceAgent(request) => {
             let name = names.agent(&request.agent_id);
@@ -1198,6 +1226,7 @@ mod tests {
         "AnswerLogin",
         "AppsShown",
         "ArrangeAgent",
+        "BrokerRun",
         "BrowserCapability",
         "BrowserGrant",
         "BrowserHeartbeat",

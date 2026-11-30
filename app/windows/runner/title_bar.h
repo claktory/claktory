@@ -14,7 +14,7 @@
 // the pointer is over or pressing, to draw it so (core/caption.h). The top
 // edge still resizes it.
 //
-// An experiment for now: only when CLAKTORY_TITLE_BAR=integrated is set.
+// Always, unless CLAKTORY_TITLE_BAR=system asks for Windows' own title bar.
 namespace title_bar {
 
 // Whether this start draws the title bar into the window.

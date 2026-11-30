@@ -51,6 +51,7 @@ const PROTECTED: &str = "macOS's Files and Folders prompts and their Needs you i
 const COMPUTERS: &str = "removing a computer, and with it what its agents had there, is the person's alone";
 const WAITING: &str = "a waiting device's own request: only that device takes it back, on its waiting connection (#603)";
 const SEALED: &str = "a sealed version's copy is the person's to delete: an agent's tools never change a seal";
+const BROKER: &str = "an agent's own command asks it with its agent's key, through brew: never Rivet's or the app's";
 const ACTIVITY: &str = "Device activity is the person's record of what their devices did: never an agent's or a pipe's";
 const HISTORY: &str = "History is the person's own, on their devices: never an agent's or a pipe's (Fugo, #458)";
 
@@ -78,6 +79,8 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         Body::PinAgent(_) | Body::UnpinAgent(_) => vec![Config(&["pinned_agents"])],
         Body::GetHistoryOverview(_) | Body::GetHistoryEvents(_) | Body::WatchHistory(_) => vec![Person(HISTORY)],
         Body::ReadAlerts(_) => vec![Person(ALERTS)],
+        Body::BrokerRun(_) => vec![Person(BROKER)],
+        Body::SearchConversation(_) => vec![Tool(&[crate::find::rivet::TOOL])],
         Body::DeleteSealedCopy(_) => vec![Person(SEALED)],
         Body::ListDeviceActivity(_) => vec![Person(ACTIVITY)],
         Body::DismissNotificationsOffer(_) => vec![Person(OFFER)],
@@ -114,6 +117,7 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         Body::OpenErrand(_) | Body::SetAgentContained(_) => vec![Person(BROWSER)],
         Body::ShuffleAvatar(_) => vec![Config(&["user.avatar.seed", "user.avatar.choice"])],
         Body::LinkRequest(_) | Body::LinkFollow(_) | Body::LinkUnfollow(_) => vec![Person(DEVICE_SIGNS)],
+        Body::DecideOrgRequest(_) => vec![Person("an admin answers what waits on the organization's Claktory, on their own device")],
         Body::SetRemoteAccess(_) => vec![Config(&["remote.relays"])],
         // What a connection shows, reads and transfers.
         Body::SelectAgent(_)
@@ -172,7 +176,6 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         | Body::ReadInkBlob(_)
         | Body::ListInkLayers(_)
         | Body::ListPipeReports(_)
-        | Body::SearchConversation(_)
         | Body::ListAppFiles(_)
         | Body::ListMonitors(_)
         | Body::ListMonitorHistory(_)
@@ -193,6 +196,7 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         Body::RunCommand(_) => vec![Tool(&["agents_clear", "agents_compact"])],
         Body::ChangeMonitor(_) => vec![Tool(&["monitors_change"])],
         Body::StopTask(_) => vec![Tool(&["tasks_stop"])],
+        Body::PrioritizeTask(_) => vec![Tool(&["tasks_prioritize"])],
         // Resources' `clear_cache`.
         Body::ClearBuildCache(_) => vec![Tool(&["resources"])],
         Body::GrantApp(_) | Body::SubscribeApp(_) | Body::GrantAppSource(_) => vec![Tool(&["apps_set_access"])],
@@ -207,6 +211,8 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         Body::AddComputer(_) | Body::JoinComputerOverSsh(_) => vec![Tool(&["computers_add"])],
         Body::PlaceAgent(_) => vec![Tool(&["computers_place"])],
         Body::RemoveComputer(_) => vec![Person(COMPUTERS)],
+        // Resources' heavy_slots with computer.
+        Body::SetComputerHeavySlots(_) => vec![Tool(&["resources"])],
         Body::StartMove(_) => vec![Person("only the person starts a move, which hands over everything")],
         Body::CancelMove(_) => vec![Tool(&["move_cancel"])],
         Body::CreatePipeInvite(_) => vec![Tool(&["pipes_invite"])],
@@ -280,6 +286,7 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         | Body::DecideComputerRequest(_)
         | Body::DecideUpdateRequest(_)
         | Body::DecideProviderRequest(_)
+        | Body::DecideOrgCreate(_)
         | Body::UndoModelChange(_)
         | Body::DecideSuggestion(_)
         | Body::ApprovePipe(_)
@@ -311,6 +318,9 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         // An agent's card shares for its hours (#46, Fugo 46375); only the
         // person changes how long one lasts.
         Body::SetPipeShareExpiry(_) => vec![Person("only the person changes how long a website of theirs stays shared (#46)")],
+        // What contains agents' commands is the person's alone.
+        // On at once; off only on a card the person approves.
+        Body::SetCommandContainment(_) => vec![Tool(&[crate::extensions::settings::containment::TOOL])],
         Body::CheckPipeSharePort(_) => vec![View],
         Body::SendMessage(_)
         | Body::RetryVoiceMessage(_)
@@ -462,6 +472,7 @@ fn update_settings(request: &v1::UpdateSettings) -> Vec<Reach> {
         resource_alert_agents: _,
         signup_email: _,
         open_filling_window: _,
+        heavy_slots: _,
     } = request;
     vec![
         Config(&[
@@ -477,6 +488,7 @@ fn update_settings(request: &v1::UpdateSettings) -> Vec<Reach> {
             "resources.build_cache_floor_gb",
             "resources.alerts_to_admins",
             "resources.alert_agents",
+            "resources.heavy_slots",
             "display.sidebar_width",
             "display.panel_width",
             "display.open_filling_window",

@@ -104,6 +104,7 @@ pub(crate) async fn follow(
         .map_err(|error| (v1::ErrorCode::Unreachable, format!("That Claktory can't be reached now: {error}.")))?;
     let sender = port.sender.clone();
     let open = port.open.clone();
+    let carrier = factory.clone();
     // Held until the follow is listed, so it can't end and unlist itself
     // first.
     let mut listed = lock(&port.open);
@@ -111,6 +112,8 @@ pub(crate) async fn follow(
         let _counted = counted;
         let code = loop {
             match super::next_frame(&mut receive).await {
+                // Out of the organization: nothing more is carried.
+                Ok(Some(_)) if crate::feed::traffic(&carrier).is_err() => break "unreachable",
                 Ok(Some(frame)) => {
                     if sender.send(Body::LinkFrame(v1::LinkFrame { follow: id, frame: frame.encode() })).await.is_err() {
                         return;

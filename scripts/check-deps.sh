@@ -44,7 +44,7 @@ fi
 
 # The locks of what ships: the backend and the servers, the app's Rust
 # library, and Claktory's own apps.
-SHIPPED=(Cargo.lock app/rust/Cargo.lock apps/calendar/Cargo.lock apps/charts/Cargo.lock apps/telegram/Cargo.lock)
+SHIPPED=(Cargo.lock app/rust/Cargo.lock apps/calendar/Cargo.lock apps/charts/Cargo.lock apps/telegram/Cargo.lock apps/member/Cargo.lock apps/org/Cargo.lock)
 # Built only by claktory-apps' tests, never shipped.
 NOT_SHIPPED=(crates/claktory-apps/tests/guest/Cargo.lock)
 

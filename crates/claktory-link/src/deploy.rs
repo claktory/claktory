@@ -3,7 +3,8 @@
 //! itself at its first start, which the deployer never knows. The org
 //! Claktory makes it, signed by the organization's key, for one Claktory
 //! (its name) and one day; it takes it once, and from the first key that
-//! shows it.
+//! shows it. It also says what that Claktory is to be: a member, or the
+//! organization's chat Claktory.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -27,17 +28,31 @@ pub struct DeployToken {
     pub org: String,
     /// The Claktory it deploys, as the directory will name it.
     pub name: String,
+    /// What that Claktory is to be.
+    #[serde(default)]
+    pub role: Deploys,
     /// 16 random bytes, base64url: which token it is.
     pub token: String,
     /// Unix seconds after which it's no good.
     pub exp: i64,
 }
 
+/// What a deployed Claktory is to be in its organization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Deploys {
+    #[default]
+    Member,
+    /// The organization's chat Claktory, which hosts its rooms: at most
+    /// one.
+    Chat,
+}
+
 impl DeployToken {
-    /// A new one for `org`, naming `name`, good from `now` for
+    /// A new one for `org`, naming `name` as `role`, good from `now` for
     /// [`LIFETIME_SECS`]: `random` must be fresh random bytes.
-    pub fn new(org: &Key, name: &str, now: i64, random: [u8; 16]) -> DeployToken {
-        DeployToken { v: 1, org: org.b64(), name: name.to_owned(), token: B64.encode(random), exp: now + LIFETIME_SECS }
+    pub fn new(org: &Key, name: &str, role: Deploys, now: i64, random: [u8; 16]) -> DeployToken {
+        DeployToken { v: 1, org: org.b64(), name: name.to_owned(), role, token: B64.encode(random), exp: now + LIFETIME_SECS }
     }
 
     /// Signed by the organization's `key`.
@@ -68,7 +83,7 @@ mod tests {
     fn a_deploy_token_opens_only_with_its_organizations_key_and_within_its_day() {
         let org = key(1);
         let public = signed::public(&org);
-        let made = DeployToken::new(&public, "Ana's Claktory", 1_000, [7; 16]);
+        let made = DeployToken::new(&public, "Ana's Claktory", Deploys::Member, 1_000, [7; 16]);
         let text = made.sign(&org);
         assert_eq!(DeployToken::open(&text, &public, 1_000), Some(made.clone()));
         assert_eq!(DeployToken::open(&text, &public, 1_000 + LIFETIME_SECS), Some(made.clone()), "its last second");
@@ -85,5 +100,12 @@ mod tests {
         let mut changed = text.clone();
         changed.replace_range(0..1, if text.starts_with('A') { "B" } else { "A" });
         assert_eq!(DeployToken::open(&changed, &public, 1_000), None, "changed after signing");
+        let chat = DeployToken { role: Deploys::Chat, ..made.clone() };
+        let signed_chat = chat.sign(&org);
+        assert_eq!(
+            DeployToken::open(&signed_chat, &public, 1_000).map(|token| token.role),
+            Some(Deploys::Chat),
+            "the role is signed with it"
+        );
     }
 }

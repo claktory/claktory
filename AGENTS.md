@@ -65,6 +65,7 @@ The person you work with uses the real Claktory: that's where they talk to you a
 - No comments by default: say it in code, with names, types (an enum rather than "None means…") and a test for a rule that matters. Write a comment only where code can't say it: `// SAFETY:` on `unsafe`, and the cases listed here.
 - Never cite where a decision came from: no agents' messages ("Fugo 38436"), QA rows, board items ("#451"), someone's ruling, Matt, or a document outside this repository. No reader can check them, and every comment goes public with the source. Give the reason itself, or a test.
 - `scripts/check-comments.py --added main` lists the citations your branch adds; run it before landing.
+- Agents' commands write in their own folders and checkouts, in projects' folders (pipes' inboxes and outboxes among them) and in the workspace, and may leave a link there for factoryd to follow. factoryd opens what's in those places through `factory_agent::own_files::OwnFolder` (`Home::agent_files` for an agent's folder), never by path with `std::fs`; `scripts/check-own-files.py` lists functions that don't.
 
 ## Checks
 
@@ -74,6 +75,7 @@ cargo clippy --workspace --all-targets
 cd app && flutter analyze
 scripts/app-test.py
 scripts/check-comments.py --added main
+scripts/check-own-files.py
 scripts/check-lock-order.py
 ```
 

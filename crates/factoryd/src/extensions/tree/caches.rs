@@ -62,6 +62,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::factory::{Factory, Inner, Queued, host_event};
+use factory_agent::own_files::OwnFolder;
+use crate::home::Home;
 use crate::transcript::now_ms;
 
 /// Cache folders by name, each with the files beside it that make it one.
@@ -198,17 +200,22 @@ fn tagged(dir: &Path) -> bool {
     std::fs::File::open(dir.join("CACHEDIR.TAG")).and_then(|mut file| file.read_exact(&mut start)).is_ok() && start == CACHEDIR_SIGNATURE
 }
 
-/// Whether git tracks a file in `dir`; false outside a repository.
-fn tracked(dir: &Path) -> bool {
+/// Whether git tracks a file in `dir`; false outside a repository. git as
+/// factoryd runs it outside an agent's sandbox (`crate::programs`); one that
+/// can't run safely here takes it as tracked, so it's never cleared.
+fn tracked(home: &Home, dir: &Path) -> bool {
     let Some(parent) = dir.parent() else { return false };
     let Some(name) = dir.file_name() else { return false };
-    let output = crate::trees::git_command(parent).args(["ls-files", "-z", "--"]).arg(name).output();
+    let Ok(git) = crate::programs::git(home) else { return true };
+    let output = git.output(|command| {
+        command.args(crate::trees::SAFE_GIT).arg("-C").arg(parent).args(["ls-files", "-z", "--"]).arg(name);
+    });
     // Not a repository (or no git): nothing is tracked.
     output.is_ok_and(|output| output.status.success() && !output.stdout.is_empty())
 }
 
 /// The build caches below `root`, and leftovers of clearing to delete.
-fn find(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn find(home: &Home, root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let (mut caches, mut leftovers) = (Vec::new(), Vec::new());
     let mut stack = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
@@ -227,7 +234,7 @@ fn find(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
                 leftovers.push(path);
             } else if name == ".git" {
             } else if is_cache(&path) {
-                if !tracked(&path) {
+                if !tracked(home, &path) {
                     caches.push(path);
                 }
             } else if depth + 1 < DEPTH {
@@ -319,7 +326,7 @@ fn profiles(target: &Path) -> Vec<PathBuf> {
 /// Deletes the object files Rust builds leave in a target folder's `deps`
 /// (`<profile>/deps`, `<triple>/<profile>/deps`) that are older than
 /// `STALE_OBJECTS`; returns how many and their bytes.
-fn sweep_objects(target: &Path) -> (usize, u64) {
+fn sweep_objects(own: &OwnFolder, target: &Path) -> (usize, u64) {
     let Some(stale) = SystemTime::now().checked_sub(STALE_OBJECTS) else { return (0, 0) };
     let (mut count, mut bytes) = (0, 0);
     for dir in profiles(target).into_iter().map(|profile| profile.join("deps")) {
@@ -333,7 +340,7 @@ fn sweep_objects(target: &Path) -> (usize, u64) {
             let Ok(metadata) = entry.metadata() else { continue };
             if metadata.is_file()
                 && metadata.modified().is_ok_and(|modified| modified < stale)
-                && std::fs::remove_file(entry.path()).is_ok()
+                && own.remove_file(&entry.path()).is_ok()
             {
                 count += 1;
                 bytes += metadata.blocks() * 512;
@@ -444,13 +451,13 @@ fn date_folder(folder: &Path) -> std::io::Result<std::fs::File> {
 
 /// Takes away what `trimmable` found in `target`: a folder is moved aside
 /// and deleted in the background, a file deleted. Returns the bytes freed.
-fn trim(factory: &Factory, target: &Path, found: &[(PathBuf, u64)]) -> u64 {
+fn trim(factory: &Factory, own: &OwnFolder, target: &Path, found: &[(PathBuf, u64)]) -> u64 {
     let mut freed = 0;
     for (path, bytes) in found {
         // Its folder keeps its time: what a trim takes isn't a build
         // writing there (`in_use`, `written_lately`).
         let parent = path.parent().and_then(|parent| Some((parent, std::fs::metadata(parent).ok()?.modified().ok()?)));
-        let gone = if path.is_dir() { move_aside(factory, path, target) } else { std::fs::remove_file(path) };
+        let gone = if path.is_dir() { move_aside(factory, own, path, target) } else { own.remove_file(path) };
         if let Some((parent, modified)) = parent
             && let Err(error) = date_folder(parent).and_then(|folder| folder.set_modified(modified))
         {
@@ -587,14 +594,16 @@ fn written_lately(dir: &Path, recent: Duration) -> bool {
 
 /// Moves the cache aside at once and deletes it in the background: into
 /// `<home>/trash`, or beside it when that's on another volume.
-fn clear(factory: &Factory, cache: &Path) -> std::io::Result<()> {
-    move_aside(factory, cache, cache)
+fn clear(factory: &Factory, own: &OwnFolder, cache: &Path) -> std::io::Result<()> {
+    move_aside(factory, own, cache, cache)
 }
 
 /// Moves `path` aside at once and deletes it in the background: into
 /// `<home>/trash`, or beside `cache` (where a sweep finds what a restart
 /// left) when that's on another volume.
-fn move_aside(factory: &Factory, path: &Path, cache: &Path) -> std::io::Result<()> {
+/// `own`: the checkout or project folder it's in, where agents' commands
+/// write, so nothing is moved through a link they left on the way.
+fn move_aside(factory: &Factory, own: &OwnFolder, path: &Path, cache: &Path) -> std::io::Result<()> {
     static MOVED: AtomicU64 = AtomicU64::new(0);
     let trash = factory.home.root().join("trash");
     std::fs::create_dir_all(&trash)?;
@@ -605,7 +614,7 @@ fn move_aside(factory: &Factory, path: &Path, cache: &Path) -> std::io::Result<(
     #[cfg(windows)]
     let same_volume = crate::windows::fs::identity(&trash).ok().zip(crate::windows::fs::identity(path).ok()).is_some_and(|(a, b)| a.volume == b.volume);
     let aside = if same_volume { trash.join(stamp) } else { cache.with_file_name(format!("{TRASH_PREFIX}{stamp}")) };
-    std::fs::rename(path, &aside)?;
+    if same_volume { own.move_out(path, &aside)? } else { own.rename(path, &aside)? }
     delete_later(aside);
     Ok(())
 }
@@ -725,14 +734,15 @@ pub(crate) fn sweep(factory: &Arc<Factory>) {
     let mut places = places(factory);
     let mut seen = HashSet::new();
     for place in &mut places {
-        let (caches, leftovers) = find(&place.path);
+        let own = OwnFolder::new(&place.path);
+        let (caches, leftovers) = find(&factory.home, &place.path);
         for leftover in leftovers {
             delete_later(leftover);
         }
         // Stale objects first, whatever the agents do: they cost no
         // rebuild, and no build uses them, only one running now might.
         for cache in caches.iter().filter(|cache| !cargo_locked(cache)) {
-            let (count, bytes) = sweep_objects(cache);
+            let (count, bytes) = sweep_objects(&own, cache);
             if count > 0 {
                 tracing::info!(cache = %cache.display(), count, bytes = %gb(bytes), "deleted stale build objects");
             }
@@ -741,19 +751,22 @@ pub(crate) fn sweep(factory: &Arc<Factory>) {
     }
     // Replaced test binaries, from every quiet Rust target: the newest
     // build of each test stays, so nothing rebuilds.
-    for cache in places.iter_mut().flat_map(|place| place.caches.iter_mut()) {
-        if in_use(cache, TRIM_QUIET) || !rust_target(&cache.path) {
-            continue;
-        }
-        let found = superseded(&cache.path);
-        if found.is_empty() || written_lately(&cache.path, TRIM_QUIET) || cargo_locked(&cache.path) {
-            continue;
-        }
-        let gone = trim(factory, &cache.path, &found);
-        if gone > 0 {
-            tracing::info!(cache = %cache.path.display(), count = found.len(), freed = %gb(gone), "deleted test binaries a newer build replaced");
-            cache.bytes = cache.bytes.saturating_sub(gone);
-            freed(factory, gone);
+    for place in &mut places {
+        let own = OwnFolder::new(&place.path);
+        for cache in &mut place.caches {
+            if in_use(cache, TRIM_QUIET) || !rust_target(&cache.path) {
+                continue;
+            }
+            let found = superseded(&cache.path);
+            if found.is_empty() || written_lately(&cache.path, TRIM_QUIET) || cargo_locked(&cache.path) {
+                continue;
+            }
+            let gone = trim(factory, &own, &cache.path, &found);
+            if gone > 0 {
+                tracing::info!(cache = %cache.path.display(), count = found.len(), freed = %gb(gone), "deleted test binaries a newer build replaced");
+                cache.bytes = cache.bytes.saturating_sub(gone);
+                freed(factory, gone);
+            }
         }
     }
     if floor > 0 {
@@ -834,7 +847,7 @@ fn clear_idle(factory: &Arc<Factory>, places: &mut [Place], held: &[usize], mut 
         if written_lately(&cache.path, RECENT) || cargo_locked(&cache.path) {
             continue;
         }
-        match clear(factory, &cache.path) {
+        match clear(factory, &OwnFolder::new(&place.path), &cache.path) {
             Ok(()) => {
                 tracing::info!(cache = %cache.path.display(), size = %gb(cache.bytes), free = %gb(free), "cleared a build cache, least recently written, to free disk");
                 free += cache.bytes;
@@ -865,6 +878,7 @@ fn trim_over_budget(
 ) -> u64 {
     for &at in held {
         let place = &mut places[at];
+        let own = OwnFolder::new(&place.path);
         let mut total: u64 = place.caches.iter().map(|cache| cache.bytes).sum();
         place.caches.sort_by_key(|cache| std::cmp::Reverse(cache.bytes));
         for cache in &mut place.caches {
@@ -879,7 +893,7 @@ fn trim_over_budget(
             if found.is_empty() || written_lately(&cache.path, TRIM_QUIET) || cargo_locked(&cache.path) {
                 continue;
             }
-            let gone = trim(factory, &cache.path, &found);
+            let gone = trim(factory, &own, &cache.path, &found);
             if gone > 0 {
                 tracing::info!(cache = %cache.path.display(), size = %gb(cache.bytes), freed = %gb(gone), budget = %gb(budget), "trimmed a build cache over budget to free disk");
                 cache.bytes = cache.bytes.saturating_sub(gone);
@@ -912,7 +926,7 @@ pub(crate) fn clear_on_request(factory: &Factory, path: &str) -> Result<String, 
         }
         return Err(format!("{} isn't in an agent's checkout or a project's folder.", path.display()));
     };
-    if !is_cache(path) || tracked(path) {
+    if !is_cache(path) || tracked(&factory.home, path) {
         return Err(format!(
             "{} isn't a build cache Claktory knows (such as a target/ beside a Cargo.toml, or node_modules/ beside a package.json); only those are cleared.",
             path.display()
@@ -928,7 +942,7 @@ pub(crate) fn clear_on_request(factory: &Factory, path: &str) -> Result<String, 
     if cargo_locked(path) {
         return Err(format!("A build is running in {} now; clear it once it's done.", path.display()));
     }
-    clear(factory, path).map_err(|error| format!("Couldn't clear {}: {error}", path.display()))?;
+    clear(factory, &OwnFolder::new(&place.path), path).map_err(|error| format!("Couldn't clear {}: {error}", path.display()))?;
     tracing::info!(cache = %path.display(), bytes = cache.bytes, "cleared a build cache on request");
     tell(factory, None, &place, &workers, &cache);
     {
@@ -999,7 +1013,7 @@ mod tests {
             std::fs::write(path, text).expect("write");
         }
         std::fs::create_dir_all(root.join(".factory-trash-1-target")).expect("leftover");
-        let (caches, leftovers) = find(&root);
+        let (caches, leftovers) = find(&Home::new(root.join(".factory")), &root);
         let found: Vec<String> = caches.iter().map(|path| path.strip_prefix(&root).expect("inside").display().to_string()).collect();
         let expected = ["app/.dart_tool", "app/build", "app/rust/target", "tagged", "target", "web/node_modules"];
         assert_eq!(found, expected.map(|path| path.replace('/', std::path::MAIN_SEPARATOR_STR)));
@@ -1016,7 +1030,7 @@ mod tests {
         let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&root).args(args).output().expect("git");
         git(&["init", "-q"]);
         git(&["add", "-f", "node_modules/vendored/index.js"]);
-        let (caches, _) = find(&root);
+        let (caches, _) = find(&Home::new(root.join(".factory")), &root);
         assert!(caches.is_empty(), "{caches:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1042,10 +1056,32 @@ mod tests {
             }
             files.push(path);
         }
-        assert_eq!(sweep_objects(&target).0, 2);
+        assert_eq!(sweep_objects(&OwnFolder::new(&root), &target).0, 2);
         let left: Vec<bool> = files.iter().map(|path| path.exists()).collect();
         assert_eq!(left, [false, true, false, true, true], "old objects in deps go; libraries, incremental state and new objects stay");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A cache's folder an agent's command swapped for a link never has
+    /// what it leads to swept or moved away.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_swept_or_cleared_through_a_link_in_a_cache() {
+        let root = dir("linked");
+        let elsewhere = dir("linked-elsewhere");
+        let object = elsewhere.join("deps/x-1a.x.abc.rcgu.o");
+        std::fs::create_dir_all(object.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&object, b"the person's").expect("write");
+        std::fs::File::options().write(true).open(&object).expect("open").set_modified(SystemTime::now() - Duration::from_secs(4 * 3600)).expect("age");
+        let target = root.join("target");
+        std::fs::create_dir_all(&target).expect("mkdir");
+        std::os::unix::fs::symlink(&elsewhere, target.join("debug")).expect("a link");
+        let own = OwnFolder::new(&root);
+        assert_eq!(sweep_objects(&own, &target).0, 0);
+        assert!(own.move_out(&target.join("debug/deps"), &root.with_file_name("moved")).is_err());
+        assert!(object.exists());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&elsewhere);
     }
 
     // Test binaries on Windows end in .exe, which a trim leaves alone.

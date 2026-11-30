@@ -338,6 +338,11 @@ class Backend implements AppViewTransport {
   /// coming back finds the list it was opened from (row 684).
   var needsYouHistoryNext = false;
 
+  /// Needs you shows History now, once (the sidebar's row with nothing
+  /// waiting, Search's History): a Needs you already showing switches to
+  /// it, else it opens on it. Needs you clears it.
+  final needsYouHistoryNow = ValueNotifier(false);
+
   /// The card Needs you shows next, by its NeedsYouItem key, once (a
   /// notification tapped): focus mode, or a phone's Needs you, goes to it
   /// when it's there and clears it.
@@ -2631,6 +2636,7 @@ class Backend implements AppViewTransport {
           ? switch (tunnels) {
               OrgTunnels() => tunnels.openOrg(
                 deviceKey: deviceKey(target),
+                org: target.org,
                 endpointId: target.endpointId,
                 relays: target.relays,
                 addresses: target.addresses,
@@ -3974,6 +3980,10 @@ class Backend implements AppViewTransport {
   /// from before agents described what they need names its secret, and
   /// approving it needs neither. With [approveOnly], approves the need
   /// instead, and the request's admin agent finds or collects the secret.
+  /// [secretId] with [entries]: that secret, one the agent already has,
+  /// gets these values for everyone who has it, and the agent is told.
+  /// [askWhatFailed] (dismissing): the agent already has it, and is asked
+  /// to read the error and say what failed.
   Future<void> decideSecretRequest(
     String agentId,
     String requestId, {
@@ -3991,6 +4001,7 @@ class Backend implements AppViewTransport {
     bool deleteOriginals = false,
     bool grantToAsker = false,
     bool reply = false,
+    bool askWhatFailed = false,
     int? revision,
   }) => _request(
     ClientMessage(
@@ -4011,6 +4022,7 @@ class Backend implements AppViewTransport {
         deleteOriginals: deleteOriginals,
         grantToAsker: grantToAsker,
         reply: reply,
+        askWhatFailed: askWhatFailed ? true : null,
         revision: revision,
       ),
     ),
@@ -4725,6 +4737,52 @@ class Backend implements AppViewTransport {
     return reply.agentPaths.paths;
   }
 
+  /// This device's own record (Presentation): sent after Welcome when it
+  /// keeps anything, and whenever it changes. Empty until then.
+  final presentation = ValueNotifier<Presentation>(Presentation());
+
+  /// The team counts each lead's checklist showed last (TeamChecklist), by
+  /// the lead's id, for its pane's header.
+  final teamCounts = ValueNotifier<Map<String, TeamCounts>>(const {});
+
+  /// Whether this device shows [agentId]'s checklist as its whole team's
+  /// (Presentation.checklist_team).
+  Future<void> setChecklistScope(String agentId, {required bool team}) =>
+      _request(
+        ClientMessage(
+          setChecklistScope: SetChecklistScope(agentId: agentId, team: team),
+        ),
+      );
+
+  /// The checklist of [agentId]'s whole team (GetTeamChecklist): each
+  /// band's first page, or [band] from [offset] ([group]'s items within
+  /// Blocked), at most [limit] (0: the backend's page).
+  Future<TeamChecklist> getTeamChecklist(
+    String agentId, {
+    String band = '',
+    int offset = 0,
+    int limit = 0,
+    String group = '',
+  }) async {
+    final reply = await _call(
+      ClientMessage(
+        getTeamChecklist: GetTeamChecklist(
+          agentId: agentId,
+          band: band,
+          offset: offset,
+          limit: limit,
+          group: group,
+        ),
+      ),
+    );
+    if (!reply.hasTeamChecklist()) {
+      throw const RequestFailure(
+        "Couldn't read the team's checklist. Try again.",
+      );
+    }
+    return reply.teamChecklist;
+  }
+
   /// Focus mode's layout for this device (Settings.focus_layouts): only
   /// the parts given change.
   Future<void> setFocusLayout({
@@ -4890,6 +4948,12 @@ class Backend implements AppViewTransport {
   /// the person's answer, from Settings or Needs you.
   Future<void> setKeepAwake(bool on) =>
       _request(ClientMessage(setKeepAwake: SetKeepAwake(on: on)));
+
+  /// Contains agents' commands, or stops containing them
+  /// (Settings.command_containment).
+  Future<void> setCommandContainment(bool on) => _request(
+    ClientMessage(setCommandContainment: SetCommandContainment(on: on)),
+  );
 
   /// Turns crediting Claktory in what agents publish on or off.
   Future<void> setAttribution(bool on) =>
@@ -5596,6 +5660,36 @@ class Backend implements AppViewTransport {
     return answer.hasComputerJoin() ? answer.computerJoin : null;
   }
 
+  /// The person's decision on an admin agent's request to create an
+  /// organization (OrgCreateRequest): [action] with what it needs (the
+  /// card's [digest] for an approval, the [comment] for a reply, a starter
+  /// file's [starter] contents and [starterName] for another file chosen).
+  Future<void> decideOrgCreate(
+    String agentId,
+    int seq,
+    DecideOrgCreateAction action, {
+    String digest = '',
+    String comment = '',
+    String firstAdmin = '',
+    List<int> starter = const [],
+    String starterName = '',
+  }) async {
+    await _answered(
+      ClientMessage(
+        decideOrgCreate: DecideOrgCreate(
+          agentId: agentId,
+          seq: Int64(seq),
+          action: action,
+          digest: digest,
+          comment: comment,
+          firstAdmin: firstAdmin,
+          starter: starter,
+          starterName: starterName,
+        ),
+      ),
+    );
+  }
+
   /// The folders in [path] on the machine Factory runs on: absolute, or
   /// from the home folder ("", "~" or "~/code").
   Future<FolderList> listFolders(String path) async {
@@ -5621,7 +5715,10 @@ class Backend implements AppViewTransport {
   /// preview. With [unlessSha256], the version this device keeps: still
   /// it, the answer says `unchanged` and brings no bytes (a Claktory from
   /// before reads it as asked). With [computerId], the path is on that
-  /// computer, where an agent placed there works (FilesOn).
+  /// computer, where an agent placed there works (FilesOn). With
+  /// [playable], a sound file as this device's player plays it: the
+  /// original, or a copy made for it (`FileContent.preview`); with
+  /// [waveform], its first piece also says its loudness and length.
   Future<FileContent> readFile(
     String path, {
     String computerId = '',
@@ -5635,6 +5732,8 @@ class Backend implements AppViewTransport {
     int previewPage = 0,
     String sealedSha256 = '',
     String unlessSha256 = '',
+    bool playable = false,
+    bool waveform = false,
   }) => pacedRead(
     range: (at, most, expected) => _readRange(
       path,
@@ -5646,6 +5745,8 @@ class Backend implements AppViewTransport {
       previewPage: previewPage,
       sealedSha256: sealedSha256,
       unlessSha256: at == offset ? unlessSha256 : '',
+      playable: playable,
+      waveform: waveform && at == offset,
     ),
     connected: connected,
     pace: _downPace,
@@ -5656,6 +5757,23 @@ class Backend implements AppViewTransport {
     carryOn: carryOn,
     onFirst: onFirst,
     hurry: _hurry,
+  );
+
+  /// The video at [path]'s first frame, a JPEG made for [preview]'s
+  /// screen, in one answer. A Claktory that can't make one answers with
+  /// the file's first bytes instead, as a read of 64 bytes.
+  Future<FileContent> readStill(
+    String path, {
+    String computerId = '',
+    required PreviewBox preview,
+  }) => _readRange(
+    path,
+    computerId: computerId,
+    maxBytes: 64,
+    offset: 0,
+    expectedSha256: '',
+    preview: preview,
+    still: true,
   );
 
   /// Whether the person is doing something on this connection, so a
@@ -5709,6 +5827,9 @@ class Backend implements AppViewTransport {
     int previewPage = 0,
     String sealedSha256 = '',
     String unlessSha256 = '',
+    bool playable = false,
+    bool waveform = false,
+    bool still = false,
   }) async {
     final asked = DateTime.now();
     final bulk = offset > 0;
@@ -5728,6 +5849,9 @@ class Backend implements AppViewTransport {
             previewPage: previewPage == 0 ? null : previewPage,
             sealedSha256: sealedSha256.isEmpty ? null : sealedSha256,
             unlessSha256: unlessSha256.isEmpty ? null : unlessSha256,
+            playable: playable ? true : null,
+            waveform: waveform ? true : null,
+            still: still ? true : null,
           ),
         ),
       );
@@ -5816,9 +5940,7 @@ class Backend implements AppViewTransport {
 
   /// The person has seen [commentIds]: no device shows them as new.
   Future<void> seeThreadComments(List<String> commentIds) => _request(
-    ClientMessage(
-      seeThreadComments: SeeThreadComments(commentIds: commentIds),
-    ),
+    ClientMessage(seeThreadComments: SeeThreadComments(commentIds: commentIds)),
   );
 
   Future<void> readdressThread(String threadId, String agentId) => _request(
@@ -5975,6 +6097,15 @@ class Backend implements AppViewTransport {
   Future<void> denyDevice(String deviceId) =>
       _request(ClientMessage(denyDevice: DenyDevice(deviceId: deviceId)));
 
+  /// Answers the org Claktory's request [id] (Workspace.org_requests):
+  /// allows or turns away a device, or dismisses a notice, through the org
+  /// app's own decision, so it ends there too.
+  Future<void> decideOrgRequest(String id, OrgRequestAnswer answer) => _request(
+    ClientMessage(
+      decideOrgRequest: DecideOrgRequest(id: id, answer: answer),
+    ),
+  );
+
   /// Ends [deviceId]'s code as Add a device closes, unless a device was
   /// already let in with it.
   Future<void> cancelPairing(String deviceId) =>
@@ -6034,6 +6165,7 @@ class Backend implements AppViewTransport {
     ClientMessage_Body.decideAppGrant,
     ClientMessage_Body.decideAppAccess,
     ClientMessage_Body.decideComputerRequest,
+    ClientMessage_Body.decideOrgCreate,
     ClientMessage_Body.decidePipeMessage,
     ClientMessage_Body.decideSuggestion,
     ClientMessage_Body.approvePipe,
@@ -6207,6 +6339,8 @@ class Backend implements AppViewTransport {
     switch (message.whichBody()) {
       case ServerMessage_Body.welcome:
         _welcomed = true;
+        // A new connection's record comes after Welcome, if it keeps any.
+        presentation.value = Presentation();
         localRefused.value = null;
         // A connection made afresh starts awake: its tunnel may be new.
         if (_idle) _leaveIdle();
@@ -6411,6 +6545,8 @@ class Backend implements AppViewTransport {
         highlights.apply(message.highlight);
       case ServerMessage_Body.openScreen:
         screenRequested(message.openScreen);
+      case ServerMessage_Body.presentation when message.replyTo == 0:
+        presentation.value = message.presentation;
       case ServerMessage_Body.pairingCode:
       case ServerMessage_Body.appChunk:
       case ServerMessage_Body.folderList:
@@ -6607,6 +6743,9 @@ class Backend implements AppViewTransport {
       case ServerMessage_Body.browserCommand:
       case ServerMessage_Body.browserEnded:
         _browser.add(message);
+      case ServerMessage_Body.brokerResult:
+        // Only agents' commands run brew through Claktory; the app never asks.
+        break;
       case ServerMessage_Body.teamChecklist:
         // GetTeamChecklist's answer, to the asker.
         _pending.remove(message.replyTo.toInt())?.complete(message);

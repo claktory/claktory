@@ -228,6 +228,14 @@ pub enum RequestError {
     /// A usage wait that can't be ended so, and why (`crate::waits`).
     #[error("{0}")]
     Wait(String),
+    /// Containing agents' commands can't be turned on here, and why
+    /// (`crate::sandbox`).
+    #[error("{0}")]
+    Containment(String),
+    /// A release that isn't installed, and why: its code isn't signed by
+    /// the team that signed this backend, or isn't newer (`crate::update`).
+    #[error("{0}")]
+    BadRelease(String),
     /// A computer that can't be added, removed or placed on so, and why
     /// (`crate::computers`).
     #[error("{0}")]
@@ -298,6 +306,8 @@ impl RequestError {
             | RequestError::TooLong { .. }
             | RequestError::Find(_)
             | RequestError::Wait(_)
+            | RequestError::Containment(_)
+            | RequestError::BadRelease(_)
             | RequestError::Computer(_)
             | RequestError::Organization(_) => v1::ErrorCode::InvalidRequest,
             RequestError::Unreachable(_) => v1::ErrorCode::Unreachable,
@@ -394,6 +404,8 @@ pub struct Factory {
     /// segments, and ones still JSON, are saved as JSON: the version it
     /// would roll back to may not read JSON Lines (`transcript::log`).
     pub(crate) old_segments: Arc<std::sync::atomic::AtomicBool>,
+    /// What Claktory wrote in conversations' files (`transcript::seal`).
+    pub(crate) seals: Arc<crate::transcript::Seals>,
     /// The release channel and Check for updates (`crate::update`).
     pub(crate) updates: crate::update::Updates,
     /// Answers held for Undo (`crate::held`).
@@ -452,6 +464,8 @@ pub struct Factory {
     pub(crate) remote: crate::remote::State,
     /// The machine's resources as last sampled (`extensions::resources`).
     pub(crate) resources: crate::extensions::resources::State,
+    /// This computer's build slots for agents' heavy jobs (`crate::heavy`).
+    pub(crate) heavy: Arc<crate::heavy::Slots>,
     /// Build caches found, and cleared ones agents are to hear of
     /// (`extensions::tree::caches`).
     pub(crate) build_caches: crate::extensions::tree::caches::State,
@@ -463,6 +477,11 @@ pub struct Factory {
     pub(crate) uploads: crate::uploads::Uploads,
     /// Connecting services (`crate::connectors`).
     pub(crate) broker: crate::connectors::Broker,
+    /// Each agent's key, which its own commands prove themselves with
+    /// (`crate::capabilities`).
+    pub(crate) agent_keys: crate::capabilities::Keys,
+    /// Tests: the brew run for agents (`capabilities::homebrew`).
+    pub(crate) brew_for_test: crate::capabilities::homebrew::ForTest,
     /// Agents' layouts (`extensions::viewer`).
     pub(crate) viewer: crate::extensions::viewer::State,
     /// Comments on files: the files in panes as last checked (`crate::annotations`).
@@ -491,6 +510,8 @@ pub struct Factory {
     pub(crate) org: crate::org::State,
     /// When the grants in force change (`crate::grants::changed`).
     pub(crate) grants: crate::grants::State,
+    /// The organization's seats, on its org Claktory (`crate::seats`).
+    pub(crate) seats: crate::seats::State,
     /// The person's devices' sends to their home (#451 H3, `crate::dm_device`).
     pub(crate) dm_device: crate::dm_device::State,
     /// Hellos from the person's other Claktories (#451 H2, `crate::dm_hello`).
@@ -505,6 +526,8 @@ pub struct Factory {
     pub(crate) redaction: factory_agent::Redaction,
     /// What each agent's own output hides (`views`).
     pub(crate) views: crate::views::Views,
+    /// Codes hidden in what agents read, and told of (`crate::code_sightings`).
+    pub(crate) code_sightings: crate::code_sightings::Sightings,
     /// Hiding values said before they were in the vault (`crate::rehide`).
     pub(crate) rehide: crate::rehide::State,
     /// This Claktory's color until the person picks one (`remote::key_color`).
@@ -567,6 +590,9 @@ pub struct Factory {
     pub(crate) browser: crate::browser::Browser,
     /// Claktory's browser for errands (#435, `crate::browser_host`).
     pub(crate) agent_browser: crate::browser_host::Host,
+    /// Agents' Docker proxies (`crate::docker`).
+    #[cfg(unix)]
+    pub(crate) docker: crate::docker::Docker,
     /// Each device's connections, waiting for where it was reading
     /// (`crate::presentation`).
     pub(crate) presentations: crate::presentation::Hub,
@@ -928,7 +954,7 @@ impl Factory {
         let last_update = crate::update::last_update(&home);
         let mut created = false;
         let mut dropped_browsers = Vec::new();
-        let (config, config_error) = match tokio::fs::read_to_string(home.config_path()).await {
+        let (mut config, config_error) = match tokio::fs::read_to_string(home.config_path()).await {
             Ok(text) => match Config::parse_settled(&text, home.root()) {
                 Ok((mut config, dropped)) => {
                     // After going back from an update, most likely: say so at once.
@@ -964,6 +990,16 @@ impl Factory {
         for agent in &dropped_browsers {
             crate::browser_switches::record(&store, crate::browser_switches::By::Claktory, agent, false);
         }
+        // While agents' commands are contained, the account and the relays
+        // stay as the person set them, whatever the file says (D7).
+        let held = crate::sandbox::trust::hold(&store.db(), &mut config);
+        if !held.is_empty() {
+            tracing::warn!(?held, "config.json asks for other account or relay settings than the person set: keeping theirs");
+        }
+        #[cfg(unix)]
+        for agent in crate::docker::hold(&store.db(), &mut config) {
+            tracing::warn!(%agent, "config.json gives an agent Docker, which only the person does in Claktory: keeping it off");
+        }
         crate::runs::import_files(&home, &store).await?;
         if let Err(error) = crate::activity::end_left_open(&store.db()) {
             tracing::error!(%error, "Device activity couldn't end the sessions left open");
@@ -992,6 +1028,7 @@ impl Factory {
         // The providers' models as last fetched, and those added by their
         // id, before they're first listed.
         let catalog = crate::catalog::load(&home, &store, models.as_ref());
+        let heavy = crate::heavy::Slots::new(crate::heavy::slots_for(config.resources.heavy_slots));
         let inner = Inner {
             config,
             config_unread: config_error.is_some(),
@@ -1033,14 +1070,17 @@ impl Factory {
             (Vec::new(), true)
         });
         let views = crate::views::Views::default();
-        views.set(&hidden, partial, |_| std::collections::BTreeSet::new());
+        let code_sightings = crate::code_sightings::Sightings::default();
+        views.set(&hidden, partial, &code_sightings, |_| std::collections::BTreeSet::new());
         let account = crate::account::State::new(&home, inner.config.account.enabled);
         let home_for_speech = home.clone();
         let onboarding = crate::onboarding::State::load(&store, created, &inner.models, crate::service::runs_here(&home))?;
         let service = crate::service::Service::load(&store);
         let old_segments = Arc::new(std::sync::atomic::AtomicBool::new(crate::update::on_trial(&home)));
+        let seals = Arc::new(crate::transcript::Seals::open(&home)?);
         let factory = Arc::new(Factory {
             old_segments,
+            seals,
             home,
             models,
             inner: Mutex::new(inner),
@@ -1076,15 +1116,19 @@ impl Factory {
             characters: crate::characters::State::new(presences),
             remote,
             resources: crate::extensions::resources::State::default(),
+            heavy,
             build_caches: crate::extensions::tree::caches::State::default(),
             idle: crate::idle::State::default(),
             unload: crate::unload::State::default(),
             uploads: crate::uploads::Uploads::default(),
             broker: crate::connectors::Broker::default(),
+            agent_keys: crate::capabilities::Keys::default(),
+            brew_for_test: crate::capabilities::homebrew::ForTest::default(),
             viewer,
             annotations: crate::annotations::State::default(),
-            redaction: factory_agent::Redaction::new(redactor(&hidden, partial)),
+            redaction: factory_agent::Redaction::new(redactor(&hidden, partial, &code_sightings)),
             views,
+            code_sightings,
             rehide: crate::rehide::State::new(&vault),
             vault,
             vault_moved: Arc::default(),
@@ -1097,6 +1141,7 @@ impl Factory {
             feed: crate::feed::State::default(),
             org: crate::org::State::default(),
             grants: crate::grants::State::default(),
+            seats: crate::seats::State::default(),
             dm_device: crate::dm_device::State::default(),
             dm_hello: crate::dm_hello::State::default(),
             apps: crate::apps::Apps::default(),
@@ -1126,6 +1171,8 @@ impl Factory {
             protected: crate::protected::Protected::default(),
             browser: crate::browser::Browser::default(),
             agent_browser: crate::browser_host::Host::default(),
+            #[cfg(unix)]
+            docker: crate::docker::Docker::default(),
             presentations: crate::presentation::Hub::default(),
             focus_mode: crate::focus_mode::FocusMode::default(),
             focus_layout: crate::focus_layout::FocusLayouts::default(),
@@ -1162,6 +1209,11 @@ impl Factory {
         // Panels kept open before panels as windows become panes, once.
         crate::panels::migrate(&factory);
         crate::panels::refresh_all(&factory, &mut factory.lock());
+        // Containment's default, before any agent runs a command.
+        crate::sandbox::settle(&factory);
+        // Sign-ins on their way out of an organization's Claktory stay out
+        // of use across a restart.
+        crate::feed::hold_at_start(&factory);
         if let Err(error) = factory.resume() {
             tracing::error!(%error, "could not resume what agents were doing");
         }
@@ -1172,6 +1224,10 @@ impl Factory {
         // A provider request approved when Claktory stopped: its asker hears.
         crate::provider_requests::after_start(&factory);
         crate::errands::retire_browser_control(&factory).await;
+        // A hard link made to config.json while Claktory was stopped writes
+        // nothing once contained.
+        crate::sandbox::at_start(&factory);
+        sweep_partials(factory.home.root());
         crate::errands::recover(&factory);
         // Each agent browses in its own Claktory's browser, once it's on here.
         if crate::browser_host::enabled() {
@@ -1184,6 +1240,8 @@ impl Factory {
             }
         }
         tokio::spawn(watch(Arc::downgrade(&factory)));
+        // Agents' commands refused while containment is on: the person told.
+        tokio::spawn(crate::sandbox::watch_refused(Arc::downgrade(&factory)));
         // factoryd.log, rotated past 50 MB, its lines hidden.
         crate::log_file::hide_with(factory.redaction.clone());
         tokio::spawn(crate::log_file::watch(factory.home.root().join("factoryd.log")));
@@ -1202,6 +1260,8 @@ impl Factory {
         tokio::spawn(crate::remote::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::feed::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::org::door::monitor(Arc::downgrade(&factory)));
+        crate::computers::org_create::resume(&factory);
+        tokio::spawn(crate::org::requests::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::extensions::devices::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::onboarding::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::onboarding::recovery_key_day(Arc::downgrade(&factory)));
@@ -1430,7 +1490,7 @@ impl Factory {
                 if !path.is_absolute() {
                     return Err(RequestError::RelativePath(path.display().to_string()));
                 }
-                Some(path)
+                Some(followed(path))
             }
         };
         let workspace = self.home.workspace();
@@ -1622,6 +1682,7 @@ impl Factory {
                 Ok(id)
             })
             .await?;
+        self.seals.forget(&home.agent_dir(&id));
         if let Some((from, from_effort, _)) = &started {
             crate::usage_switch::started_switched(self, &id, from, from_effort);
             self.broadcast_workspace(&self.lock());
@@ -1671,11 +1732,14 @@ impl Factory {
         crate::computers::requests::forget(&self.store, id)?;
         crate::update::requests::forget(&self.store, id)?;
         crate::provider_requests::forget(&self.store, id)?;
+        crate::computers::org_create::forget(&self.store, id)?;
         crate::answered_on::forget(&self.store, id)?;
+        crate::capabilities::forget(self, id);
         self.watches.gone(&crate::watch::agent_key(id));
         self.usage_switches.forget(&self.store, id);
         crate::browser_hours::forget(self, id)?;
         self.forget_presence(id)?;
+        self.seals.forget(&self.home.agent_dir(id));
         match tokio::fs::remove_dir_all(self.home.agent_dir(id)).await {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
             _ => Ok(()),
@@ -1746,6 +1810,7 @@ impl Factory {
             resource_alert_agents,
             signup_email,
             open_filling_window,
+            heavy_slots,
         } = request;
         // The sidebar's sections, folded or open: the workspace's UI state
         // (#249), not settings, so a fold alone leaves config.json alone.
@@ -1799,7 +1864,8 @@ impl Factory {
             && resource_alerts_to_admins.is_none()
             && resource_alert_agents.is_none()
             && signup_email.is_none()
-            && open_filling_window.is_none();
+            && open_filling_window.is_none()
+            && heavy_slots.is_none();
         if only_folds {
             return Ok(());
         }
@@ -1839,6 +1905,9 @@ impl Factory {
             }
             if let Some(floor) = build_cache_floor_gb {
                 config.resources.build_cache_floor_gb = floor;
+            }
+            if let Some(slots) = heavy_slots {
+                config.resources.heavy_slots = slots;
             }
             // Who hears the Resources alerts (friend bug #54).
             if let Some(on) = resource_alerts_to_admins {
@@ -1986,9 +2055,10 @@ impl Factory {
         let read = self.config_text().await;
         let text = self.lock().config.to_json_keeping_form(self.home.root(), &read)?;
         let path = self.home.config_path();
-        match tokio::fs::copy(&path, path.with_file_name("config.broken.json")).await {
+        match tokio::fs::read(&path).await {
+            Ok(broken) => write_atomic(&path.with_file_name("config.broken.json"), &broken).await?,
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
+            Err(_) => {}
         }
         write_atomic(&path, text.as_bytes()).await?;
         let mut inner = self.lock();
@@ -2067,6 +2137,11 @@ impl Factory {
                     if let Some(why) = limited {
                         return Err(RequestError::Invalid(crate::config::Invalid::BrowserRefused(why)));
                     }
+                }
+                // Only the person's request turns Docker on (`authority`).
+                #[cfg(unix)]
+                if crate::extensions::docker::turns_on(&v1::UpdateAgent { extension: Some(extension.clone()), ..Default::default() }) {
+                    crate::docker::grant(&self.store.db(), id);
                 }
                 crate::extensions::apply_change(config, id, extension)?;
             }
@@ -2431,7 +2506,21 @@ impl Factory {
             return Ok(());
         }
         let folder = if crate::chats::is_chat(id) { crate::chats::dir(&self.home, id) } else { self.home.agent_dir(id) };
-        let mut transcript = Transcript::load(folder, id.to_owned()).await?;
+        let mut transcript = Transcript::load(folder, id.to_owned(), self.seals.clone()).await?;
+        let set_aside = transcript.take_set_aside();
+        if !set_aside.is_empty() {
+            let config = self.lock().config.clone();
+            let whose = config.agent(id).map_or_else(|| "a chat".to_owned(), |agent| format!("{}'s conversation", agent.name));
+            let names: Vec<String> = set_aside.iter().map(|path| path.display().to_string()).collect();
+            crate::notify::host_alert(
+                self,
+                &config,
+                &format!(
+                    "Something other than Claktory added lines to {whose}, so Claktory left them out. They're kept in {}.",
+                    names.join(" and ")
+                ),
+            );
+        }
         transcript.save_old_form(self.old_segments.clone());
         if let Err(error) = crate::proposals::restore(&self.store, id, &mut transcript) {
             tracing::error!(agent = %id, %error, "could not read proposals; decided ones show as pending");
@@ -2463,6 +2552,9 @@ impl Factory {
         }
         if let Err(error) = crate::provider_requests::restore(&self.store, id, &mut transcript) {
             tracing::error!(agent = %id, %error, "could not read its provider requests; decided ones show as waiting");
+        }
+        if let Err(error) = crate::computers::org_create::restore(&self.store, id, &mut transcript) {
+            tracing::error!(agent = %id, %error, "could not read its requests to create an organization; decided ones show as waiting");
         }
         match self.vault.requests_of(id) {
             Ok(requests) => {
@@ -2553,6 +2645,7 @@ impl Factory {
             || crate::computers::requests::pending_of(&self.store, id)
             || crate::update::requests::pending_of(&self.store, id)
             || crate::provider_requests::pending_of(&self.store, id)
+            || crate::computers::org_create::pending_of(&self.store, id)
     }
 
     /// Changes the config in memory and on disk, or changes nothing.
@@ -2585,6 +2678,9 @@ impl Factory {
         };
         // Panels of extensions turned off leave their layouts.
         crate::extensions::viewer::close_panels_turned_off(self);
+        // The person's request, or memory, which holds only theirs (D7).
+        let config = self.lock().config.clone();
+        crate::sandbox::trust::record(&self.store.db(), &config);
         write_atomic(&self.home.config_path(), text.as_bytes()).await?;
         Ok(result)
     }
@@ -2611,6 +2707,19 @@ impl Factory {
             }
         };
         let mut parsed = Config::parse_settled(&text, self.home.root());
+        // While agents' commands are contained, the account and the relays
+        // stay as the person set them, whatever the file says (D7).
+        if let Ok((config, _)) = &mut parsed {
+            let held = crate::sandbox::trust::hold(&self.store.db(), config);
+            if !held.is_empty() {
+                tracing::warn!(?held, "config.json asks for other account or relay settings than the person set: keeping theirs");
+            }
+            // Docker only for agents the person gave it to.
+            #[cfg(unix)]
+            for agent in crate::docker::hold(&self.store.db(), config) {
+                tracing::warn!(%agent, "config.json gives an agent Docker, which only the person does in Claktory: keeping it off");
+            }
+        }
         // An agent written in without a color gets one, and a shipped prompt
         // written in becomes this version's, saved.
         if let Ok((config, dropped)) = &mut parsed {
@@ -2706,7 +2815,10 @@ impl Factory {
 
     /// Re-reads which providers are signed in and so which models are available.
     pub(crate) async fn refresh_models(&self) {
-        let (models, providers) = crate::feed::settings::hold_back(self, self.models.list().await, self.models.providers().await);
+        // Who added each account first: an assigned seat isn't held back by
+        // the organization's own email rule.
+        let providers = crate::sign_in_origins::shown(self, self.models.providers().await);
+        let (models, providers) = crate::feed::settings::hold_back(self, self.models.list().await, providers);
         let mut inner = self.lock();
         if models != inner.models || providers != inner.providers {
             // Usage and plan belong to a sign-in; a new one's are read afresh, now.
@@ -2741,8 +2853,12 @@ impl Factory {
     fn apply_config(&self, inner: &mut Inner, config: Config) {
         // An agent waiting for an account may have another model now.
         self.capacity_changed();
+        self.heavy.set_capacity(crate::heavy::slots_for(config.resources.heavy_slots));
         // A browser turned off, or its agent gone: its session ends.
         crate::errands::config_changed(&self.errands, &inner.config, &config);
+        // Docker taken away, or its agent gone: its containers go.
+        #[cfg(unix)]
+        crate::docker::config_changed(self, &inner.config, &config);
         let mut removed = Vec::new();
         for id in inner.agents.keys() {
             if config.agent(id).is_none() && !crate::chats::is_chat(id) {
@@ -2843,8 +2959,17 @@ impl Factory {
         for agent in &before.agents {
             let now = after.agent(&agent.id);
             if wants(agent) && now.is_none_or(|now| !wants(now)) {
+                // Its git runs as the agent's commands did;
+                // when they can't be contained, the checkouts stay.
+                let git = match crate::sandbox::git_retiring(self, before, agent) {
+                    Ok(git) => git,
+                    Err(error) => {
+                        tracing::error!(agent = %agent.id, %error, "kept the own checkouts: their git can't be contained");
+                        continue;
+                    }
+                };
                 let (home, id) = (self.home.clone(), agent.id.clone());
-                tokio::task::spawn_blocking(move || crate::trees::retire(&home, &id));
+                tokio::task::spawn_blocking(move || crate::trees::retire(&home, &id, &git));
             } else if !wants(agent) && now.is_some_and(wants) {
                 crate::trees::retry(&self.home, &agent.id);
             }
@@ -3000,6 +3125,17 @@ impl Factory {
         self.known_agent(agent)?;
         let person = self.lock().config.person().to_owned();
         crate::extensions::tasks::stop(self, agent, task, &person).map_err(RequestError::NoTask)
+    }
+
+    /// Moves the agent's heavy job waiting for a build slot to the front of
+    /// the queue, as the person.
+    pub fn prioritize_task(&self, agent: &str, task: &str) -> Result<(), RequestError> {
+        self.known_agent(agent)?;
+        if !self.heavy.prioritize(agent, task) {
+            return Err(RequestError::NoTask(format!("{agent}'s {task} isn't waiting for a build slot.")));
+        }
+        crate::extensions::tasks::refresh_view(self);
+        Ok(())
     }
 
     /// Folds a project folder's agents away in the sidebar, or shows them.
@@ -3254,6 +3390,7 @@ impl Factory {
         let moving = self.computers.moving(self);
         let switching = crate::usage_switch::view(self, inner);
         let pools_in_use = crate::usage_switch::pools_in_use(self, inner);
+        let capabilities = crate::capabilities::all(self);
         for agent in &inner.config.agents {
             let runtime = inner.agents.get(&agent.id);
             let character = self.character(inner, agent, now);
@@ -3277,7 +3414,7 @@ impl Factory {
                 model_available: inner.models.iter().any(|model| model.id == agent.model),
                 color: agent.color.clone(),
                 unseen: inner.state.unseen.contains(&agent.id),
-                extensions: crate::extensions::of_agent(&inner.config, agent),
+                extensions: [crate::extensions::of_agent(&inner.config, agent), crate::capabilities::of_agent(&capabilities, &agent.id)].concat(),
                 parent_id: crate::arrange::parent_of(&inner.config, &agent.id).unwrap_or_default().to_owned(),
                 collapsed: inner.state.collapsed.contains(&agent.id),
                 commands: crate::commands::of_agent(agent),
@@ -3389,6 +3526,7 @@ impl Factory {
         let (chats, selected_chat_id) = crate::chats::view(self, inner, &switching);
         let provider_waits = crate::provider_waits::view(inner, &agents, &chats);
         let (alerts, alerts_unread) = self.notify.alerts.view(self);
+        let containing = crate::sandbox::availability(&self.home);
         // Claktory's browser: unset while it's off here.
         let mut agent_browser = self.agent_browser.view(self, &config.browser);
         let mut agent_browsers = self.agent_browser.agent_views(config);
@@ -3445,7 +3583,7 @@ impl Factory {
             report_type_rules: Some(crate::pipes::handoff::type_rules()),
             usage_auto_continue: self.usage_switches.auto_continue(),
             next_agent_color: inner.config.next_color().to_owned(),
-            extensions: crate::extensions::catalog(),
+            extensions: [crate::extensions::catalog(), crate::capabilities::catalog()].concat(),
             open_panel: inner.state.selected_agent.as_deref().map(|agent| crate::panels::first(self, inner, agent)).unwrap_or_default(),
             highlights: config.highlights,
             attribution: config.attribution,
@@ -3457,7 +3595,8 @@ impl Factory {
             unasked_items,
             checklists_revision: self.checklists_revision.load(std::sync::atomic::Ordering::Relaxed),
             rooms: crate::rooms::view(self, config),
-            org: self.feed.org_here(),
+            org: self.feed.org_here_now(self),
+            org_requests: crate::org::requests::view(self),
             selected_agent_id: inner.state.selected_agent.clone().unwrap_or_default(),
             config_error: inner.config_error.clone().unwrap_or_default(),
             providers: inner
@@ -3515,6 +3654,8 @@ impl Factory {
                 cpu_percent: config.resources.cpu_percent,
                 build_cache_gb: config.resources.build_cache_gb,
                 build_cache_floor_gb: config.resources.build_cache_floor_gb,
+                heavy_slots: config.resources.heavy_slots,
+                heavy_slots_automatic: u32::try_from(crate::heavy::automatic()).unwrap_or(u32::MAX),
                 sidebar_width: config.display.sidebar_width,
                 panel_width: config.display.panel_width,
                 zoom: config.display.zoom.iter().map(|(device, zoom)| (device.clone(), *zoom)).collect(),
@@ -3543,6 +3684,12 @@ impl Factory {
                 when_app_quits: self.service.when_app_quits().into(),
                 resource_alerts_to_admins: config.resources.alerts_to_admins,
                 resource_alert_agents: crate::extensions::resources::hearers(config, &inner.models),
+                command_containment: crate::sandbox::on(self),
+                command_containment_available: containing.why.is_none(),
+                command_containment_unavailable: containing.why.unwrap_or_default(),
+                command_containment_setup: containing.setup.unwrap_or_default(),
+                command_containment_chosen: crate::sandbox::chosen(self),
+                command_containment_setup_restarts: containing.restarts,
             }),
         };
         self.since.stamp(&self.store, &mut workspace, crate::transcript::now_ms());
@@ -3559,8 +3706,18 @@ fn folder_path(path: &str) -> Result<Option<PathBuf>, RequestError> {
             if !path.is_absolute() {
                 return Err(RequestError::RelativePath(path.display().to_string()));
             }
-            Ok(Some(path))
+            Ok(Some(followed(path)))
         }
+    }
+}
+
+/// A folder the person chose, where it really is if its own name is a
+/// link: Claktory opens a project's files from its folder without
+/// following a link there, which only an agent could have put in since.
+fn followed(path: PathBuf) -> PathBuf {
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => std::fs::canonicalize(&path).unwrap_or(path),
+        _ => path,
     }
 }
 
@@ -3869,8 +4026,8 @@ fn environment_keys() -> Vec<factory_agent::SecretVariable> {
         .collect()
 }
 
-fn redactor(hidden: &[factory_agent::SecretVariable], partial: bool) -> factory_agent::Redactor {
-    let redactor = factory_agent::Redactor::new(hidden);
+fn redactor(hidden: &[factory_agent::SecretVariable], partial: bool, codes: &crate::code_sightings::Sightings) -> factory_agent::Redactor {
+    let redactor = codes.hiding(factory_agent::Redactor::new(hidden));
     if partial { redactor.partial() } else { redactor }
 }
 
@@ -3879,10 +4036,125 @@ pub(crate) async fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<(
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    tokio::fs::write(&tmp, bytes).await?;
-    tokio::fs::rename(&tmp, path).await
+    let (path, bytes) = (path.to_path_buf(), bytes.to_vec());
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let (tmp, mut file) = fresh_partial(&path)?;
+        let written = file.write_all(&bytes).and_then(|()| std::fs::rename(&tmp, &path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// A new file to write `path` through before renaming it into place, made
+/// by this call alone: a random name next to it (`<name>.<random>.tmp`),
+/// created only if nothing has that name, so nothing planted there (a file,
+/// or a symlink that would carry the write elsewhere) is ever written
+/// through.
+pub(crate) fn fresh_partial(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    loop {
+        let mut random = [0_u8; 8];
+        getrandom::fill(&mut random).map_err(std::io::Error::other)?;
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{}.tmp", crate::encoding::hex(&random)));
+        let tmp = PathBuf::from(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Writes `path` whole or not at all: `bytes` into a `fresh_partial` beside
+/// it, given `mode` (on the open file, never by path) where set, then
+/// renamed over it, so nothing planted at a temp name is written through,
+/// and another name the old file had keeps the old.
+pub(crate) fn replace_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+    use std::io::Write;
+    replace_with(path, mode, |file| file.write_all(bytes))
+}
+
+/// `replace_file`, with what `write` puts in the file.
+pub(crate) fn replace_with(
+    path: &Path,
+    mode: Option<u32>,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let (tmp, mut file) = fresh_partial(path)?;
+    let written = write(&mut file).and_then(|()| set_mode(&file, mode)).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+#[cfg(unix)]
+fn set_mode(file: &std::fs::File, mode: Option<u32>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    mode.map_or(Ok(()), |mode| file.set_permissions(std::fs::Permissions::from_mode(mode)))
+}
+
+/// Windows: a file has what its folder gives it.
+#[cfg(windows)]
+fn set_mode(_file: &std::fs::File, _mode: Option<u32>) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// `path` opened to read, never through a link at its last name (one a
+/// contained command left there could name a file it can't read).
+pub(crate) fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    options.open(path)
+}
+
+/// A hard link at `to` to the file `from` names itself, never to what a
+/// link there leads to.
+pub(crate) fn hard_link_no_follow(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other);
+        let (from, to) = (c(from)?, c(to)?);
+        // SAFETY: two NUL-terminated paths; flags 0 never follows a link.
+        if unsafe { libc::linkat(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    std::fs::hard_link(from, to)
+}
+
+/// Removes what writes through `fresh_partial` left in `dir` when Claktory
+/// stopped mid-write: only files named exactly
+/// so (`<name>.<16 hex>.tmp`), never a symlink, an hour old or more.
+pub(crate) fn sweep_partials(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(stem) = name.strip_suffix(".tmp") else { continue };
+        let Some((before, random)) = stem.rsplit_once('.') else { continue };
+        if before.is_empty() || random.len() != 16 || !random.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
+        let old = meta.modified().ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age >= std::time::Duration::from_secs(3600));
+        if meta.file_type().is_file() && old {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => tracing::info!(file = %name, "removed what a write left when Claktory stopped"),
+                Err(error) => tracing::warn!(file = %name, %error, "couldn't remove what a write left"),
+            }
+        }
+    }
 }
 
 impl Factory {
@@ -3939,17 +4211,19 @@ impl Factory {
         self.views.renew(agent, &self.in_view(agent));
     }
 
-    /// What's hidden follows the vault, the connections' tokens and the
-    /// provider sign-ins as they are now.
+    /// What's hidden follows the vault, the connections' tokens, the
+    /// provider sign-ins and agents' keys as they are now.
     pub(crate) fn hidden_changed(&self) {
         let mut more = self.broker.hidden(&self.vault);
         more.extend(crate::vault::signins::hidden(&self.vault, &self.home.auth_path()));
+        more.extend(crate::capabilities::hidden(self));
+        more.extend(crate::seats::member::hidden(self));
         // One that can't be read keeps what's hidden now, rather than
         // hiding nothing until the next change.
         match hidden(&self.vault, more) {
             Ok((hidden, partial)) => {
-                self.redaction.set(redactor(&hidden, partial));
-                self.views.set(&hidden, partial, |agent| self.in_view(agent));
+                self.redaction.set(redactor(&hidden, partial, &self.code_sightings));
+                self.views.set(&hidden, partial, &self.code_sightings, |agent| self.in_view(agent));
             }
             Err(error) => tracing::error!(%error, "could not read the vault's values to hide them; what was hidden stays hidden"),
         }

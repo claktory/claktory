@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use factory_agent::{AgentEvent, AssistantMessage, AssistantPart, Message, StopReason, Usage};
-use factoryd::transcript::{Frame, Persist, Transcript};
+use factoryd::transcript::{Frame, Persist, Seals, Transcript};
 use serde_json::{Value, json};
 
 use crate::common::temp_dir;
@@ -52,7 +52,7 @@ fn save(mut persist: Persist) {
 }
 
 async fn load(dir: &Path) -> Transcript {
-    Transcript::load(dir.to_owned(), "builder".into()).await.expect("load")
+    Transcript::load(dir.to_owned(), "builder".into(), Arc::new(Seals::unchecked())).await.expect("load")
 }
 
 fn file(dir: &Path, number: u32) -> PathBuf {
@@ -130,7 +130,7 @@ async fn a_conversation_is_saved_a_message_at_a_time_and_reads_back_the_same() {
 #[tokio::test]
 async fn a_save_cut_off_by_a_crash_loses_only_itself() {
     let dir = temp_dir();
-    save(Transcript::cleared(dir.clone(), "builder".into(), Arc::new(AtomicBool::new(false))).1);
+    save(Transcript::cleared(dir.clone(), "builder".into(), Arc::new(AtomicBool::new(false)), Arc::new(Seals::unchecked())).1);
     let mut transcript = load(&dir).await;
     end(&mut transcript, user("one", 1));
     end(&mut transcript, said("echo: one", 2));
@@ -156,7 +156,7 @@ async fn a_save_cut_off_by_a_crash_loses_only_itself() {
 #[tokio::test]
 async fn a_save_not_made_or_a_linked_file_has_the_next_save_write_it_whole() {
     let dir = temp_dir();
-    save(Transcript::cleared(dir.clone(), "builder".into(), Arc::new(AtomicBool::new(false))).1);
+    save(Transcript::cleared(dir.clone(), "builder".into(), Arc::new(AtomicBool::new(false)), Arc::new(Seals::unchecked())).1);
     let mut transcript = load(&dir).await;
     let applied = transcript.apply(AgentEvent::MessageEnd { message: user("lost", 1) }).expect("applied");
     drop(applied.persist);

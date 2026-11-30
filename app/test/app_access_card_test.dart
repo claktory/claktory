@@ -170,6 +170,40 @@ void main() {
     );
   });
 
+  group("where it could go is said once: the card's own line only when a "
+      "source's words don't say it", () {
+    AppDataSource checklist(String holds) =>
+        AppDataSource(id: 'checklist', label: 'Checklist', holds: holds);
+    const sends = 'Charts could send these checklist items to: sync.example.';
+    const stays =
+        "Charts can't reach the internet, so they stay on this computer.";
+    const reach = 'Charts can reach sync.example.';
+    const nowhere =
+        "Charts can't reach the internet, so what it reads stays on this "
+        'computer.';
+    for (final (name, sources, hosts, line, shown) in [
+      ('every source names its hosts', [sends], ['sync.example'], reach, false),
+      ('every source says it stays', [stays], <String>[], nowhere, false),
+      ('one source names nothing', [sends, ''], ['sync.example'], reach, true),
+      ('one source says nothing', [stays, ''], <String>[], nowhere, true),
+    ]) {
+      testWidgets(name, (tester) async {
+        await _card(
+          tester,
+          _access(
+            sources: [
+              for (final holds in sources)
+                holds.isEmpty ? _activity : checklist(holds),
+            ],
+            hosts: hosts,
+          ),
+        );
+        expect(find.text(sources.first), findsOneWidget);
+        expect(find.text(line), shown ? findsOneWidget : findsNothing);
+      });
+    }
+  });
+
   testWidgets('pending: the app, each source with what it holds, where it '
       'could go, each agent with what it could do and read, and why', (
     tester,

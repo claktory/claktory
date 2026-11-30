@@ -13,6 +13,7 @@
 //! The logic speaks to the host only through [`Host`], so it's tested
 //! natively with a stand-in ([`tests`]); `wasm.rs` is the real host.
 
+pub mod chat;
 pub mod doc;
 pub mod edit;
 pub mod tools;
@@ -75,6 +76,32 @@ pub struct WaitingDevice {
     pub another_account: bool,
 }
 
+/// A document in force and where each of the organization's Claktories it's
+/// for stands with it, as each said when it last pulled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pulled {
+    pub current: u64,
+    /// When the version in force was signed, unix seconds.
+    pub signed_at: i64,
+    /// How often a member pulls when nothing nudges it, seconds.
+    pub every: u64,
+    pub claktories: Vec<PulledClaktory>,
+}
+
+/// Where one Claktory stands with a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PulledClaktory {
+    /// Its endpoint, as the directory lists it.
+    pub claktory: String,
+    /// The version it holds; 0 for none.
+    pub holds: u64,
+    /// When it last pulled, unix seconds; none if it never has.
+    pub seen_at: Option<i64>,
+    /// It doesn't hold the version in force, a whole pull interval after it
+    /// could have.
+    pub behind: bool,
+}
+
 /// Why the organization's interface refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrgError {
@@ -116,6 +143,46 @@ pub trait Host {
     fn agents(&mut self) -> Result<Vec<Agent>, OrgError>;
     /// The newest release the org Claktory's updater knows: "v0.1.40".
     fn release(&mut self) -> Result<Option<String>, OrgError>;
+    /// Where each Claktory the latest `topic` for `scope` is for stands with
+    /// it; none when no such document is in force.
+    fn pulled(&mut self, topic: &str, scope: &str) -> Result<Option<Pulled>, OrgError>;
+    /// Deploys a new Claktory on a host joined here, answering the deploy's
+    /// id; factoryd checks who drives it.
+    fn deploy(&mut self, name: &str, size: &str, host: &str, role: DeployRole) -> Result<String, OrgError>;
+    /// The Claktories deployed from here, newest first.
+    fn deploys(&mut self) -> Result<Vec<Deploying>, OrgError>;
+}
+
+/// What a deployed Claktory is to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeployRole {
+    Member,
+    /// The organization's chat Claktory, which hosts its groups.
+    Chat,
+}
+
+/// Where a deploy is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeployState {
+    Asking,
+    Started,
+    Joined,
+    Failed,
+}
+
+/// A Claktory deployed from here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deploying {
+    pub id: String,
+    pub name: String,
+    /// The host's computer id.
+    pub host: String,
+    pub role: DeployRole,
+    pub state: DeployState,
+    /// The host's words when it failed.
+    pub why: String,
+    /// When it was asked, unix seconds.
+    pub at: i64,
 }
 
 /// One of the org Claktory's agents.

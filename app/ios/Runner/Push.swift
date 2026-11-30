@@ -48,6 +48,9 @@ struct PushTarget: Equatable {
   var device = ""
   /// The alert it's about: the app opens Needs you at it.
   var alert = ""
+  /// The account page's request waiting for this device to allow it: the
+  /// app opens Needs you at its card.
+  var accountApproval = ""
   /// The push's kind, "needs_you" or another.
   var kind = ""
 
@@ -56,7 +59,7 @@ struct PushTarget: Equatable {
   func map(claktory: String) -> [String: Any] {
     [
       "claktory": claktory, "agentId": agent, "pipeId": pipe, "chatId": chat, "seq": Int(seq),
-      "deviceId": device, "alertId": alert, "kind": kind,
+      "deviceId": device, "alertId": alert, "accountApprovalId": accountApproval, "kind": kind,
     ]
   }
 }
@@ -169,7 +172,7 @@ enum PushOpener {
         seq: (target["seq"] as? NSNumber)?.uint64Value ?? 0,
         // Older Claktories send none: no device.
         device: text("device", in: target), alert: text("alert", in: target),
-        kind: text("kind")))
+        accountApproval: text("account_approval", in: target), kind: text("kind")))
   }
 }
 

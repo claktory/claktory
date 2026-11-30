@@ -191,7 +191,7 @@ async fn rivet_lowers_a_liaisons_spending_limit_at_once_and_raises_it_only_on_a_
     let (seq, card) = cards(&view).pop().expect("a card");
     assert!(
         card.action_description.ends_with(
-            "Liaison is then no longer limited to the pipe: it can run commands, reach your files and use secrets on this computer."
+            "Liaison is then no longer limited to the pipe and can run commands, reach your files and use secrets on this computer."
         ),
         "{}",
         card.action_description

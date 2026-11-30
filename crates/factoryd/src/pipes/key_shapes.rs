@@ -34,6 +34,16 @@ static SHAPES: LazyLock<Regex> = LazyLock::new(|| {
     .expect("the shapes are a valid pattern")
 });
 
+static ARMOR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?-u)-----BEGIN[ A-Z0-9]*PRIVATE KEY( BLOCK)?-----|PuTTY-User-Key-File-[0-9]").expect("armor is a valid pattern")
+});
+
+/// Whether `bytes` hold a private key's armor (PEM's, PGP's, PuTTY's),
+/// which only a private key has, whatever the file is called.
+pub(crate) fn private_key(bytes: &[u8]) -> bool {
+    ARMOR.is_match(bytes)
+}
+
 /// Where in a message something looks like a key: in its text, and in
 /// which of its files (by index).
 #[derive(Debug, Default, PartialEq, Eq)]

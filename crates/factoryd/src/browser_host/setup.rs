@@ -325,7 +325,7 @@ fn nixos_gate_command(own: &str) -> String {
 }
 
 /// `word` as one word for the shell.
-fn shell_word(word: &str) -> String {
+pub(crate) fn shell_word(word: &str) -> String {
     if !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/._-+:=@%,".contains(&byte)) {
         word.to_owned()
     } else {

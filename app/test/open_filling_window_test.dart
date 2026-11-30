@@ -1,4 +1,5 @@
 import 'package:factory_app/controls.dart';
+import 'package:factory_app/open_filling_window.dart' show leafFillsWindow;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:factory_app/settings_view.dart' show settingsSectionsOf;
@@ -95,6 +96,26 @@ void main() {
     await settle(tester);
     expect(harness.last.hasUpdateSettings(), isTrue);
     expect(_sent(harness), isEmpty);
+  });
+
+  testWidgets('sound files have a row of their own, beside the conversation '
+      'until chosen to fill the window, and then an audio pane fills it', (
+    tester,
+  ) async {
+    final harness = Harness(_workspace());
+    await _openDisplay(tester, harness);
+    expect(
+      find.descendant(of: _row('audio'), matching: find.text('Sound files')),
+      findsOneWidget,
+    );
+    expect(_select(tester, 'audio').value, isFalse);
+    _select(tester, 'audio').onChanged(true);
+    await settle(tester);
+    expect(_sent(harness), {'audio': true});
+    final chosen = Settings(openFillingWindow: {'audio': true}.entries);
+    final song = ViewLeaf(kind: 'audio', path: '/w/song.m4a');
+    expect(leafFillsWindow(chosen, song), isTrue);
+    expect(leafFillsWindow(Settings(), song), isFalse);
   });
 
   testWidgets('it shows what the backend keeps, not what was picked', (

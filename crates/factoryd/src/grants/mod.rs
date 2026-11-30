@@ -18,7 +18,7 @@ mod workspace;
 use claktory_link::{Key, Place, Principal};
 
 pub use messages::{permission_of, personal_only};
-pub(crate) use workspace::{Sees, Watcher, hears};
+pub(crate) use workspace::{Sees, Watcher, hears, sees};
 
 /// What a request needs. Each ClientMessage needs exactly one
 /// (`permission_of`).
@@ -215,7 +215,9 @@ impl Bundle {
         match self {
             Bundle::All => true,
             Bundle::Owner => matches!(permission, Enter | Use | Providers | Pipes | MemberAppRead | MessageApp | Room(_)),
-            Bundle::Visitor => !matches!(permission, Providers | Room(_)) && Bundle::Owner.allows(permission),
+            // A visitor on a host reads and runs every room as its owner
+            // does: the organization's admins visit its chat Claktory (13).
+            Bundle::Visitor => permission != Providers && Bundle::Owner.allows(permission),
             Bundle::Admin => matches!(permission, Enter | Org(..)),
             Bundle::MessageAppOnly => matches!(permission, Enter | MessageApp),
             Bundle::RoomMember => matches!(permission, Room(RoomAct::Read | RoomAct::Post)),
@@ -529,11 +531,17 @@ pub(crate) fn refused(
     };
     let (permission, place) = for_role_app(factory, here, body).unwrap_or_else(|| (needed(factory, body), Place::Claktory(here)));
     let grants = grants(factory, owner, here);
-    let decision = if named { grants.names(&who, permission, &place) } else { grants.may(&who, permission, &place) };
-    match decision {
-        Decision::Allowed => None,
-        Decision::NotGranted => Some(not_granted()),
-    }
+    let allowed = |permission: Permission, place: &Place| {
+        let decision = if named { grants.names(&who, permission, place) } else { grants.may(&who, permission, place) };
+        decision == Decision::Allowed
+    };
+    // Needs you's History shows each record to whoever holds the grant its
+    // decision needed (`needs_you::shown_by`), so any of those lists it.
+    let history_by_grant = || {
+        matches!(body, factory_protocol::v1::client_message::Body::ListNeedsYouHistory(_))
+            && crate::needs_you::SHOWN_BY_GRANT.iter().any(|permission| allowed(*permission, &Place::Claktory(here)))
+    };
+    if allowed(permission, &place) || history_by_grant() { None } else { Some(not_granted()) }
 }
 
 #[cfg(test)]
@@ -611,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn room_bundles_give_only_rooms_and_an_owner_runs_every_room() {
+    fn room_bundles_give_only_rooms_and_an_owner_or_a_visitor_runs_every_room() {
         use RoomAct::{Create, Manage, Post, Read, Start};
         let here = Key([1; 32]);
         let room = Place::Room { claktory: here, room: "AAAAAAAAAAAAAAAAAAAAAA".into() };
@@ -625,7 +633,7 @@ mod tests {
         let may = |who: &Principal, act, place: &Place| set.may(who, Permission::Room(act), place) == Decision::Allowed;
         for act in [Read, Post, Manage, Start, Create] {
             assert!(may(&ana, act, &room) && may(&ana, act, &Place::Claktory(here)), "the host's owner: {act:?}");
-            assert!(!may(&dana, act, &room), "a visitor isn't in rooms: {act:?}");
+            assert!(may(&dana, act, &room) && may(&dana, act, &Place::Claktory(here)), "a visitor on the host, as the owner: {act:?}");
         }
         assert!(may(&bob, Read, &room) && may(&bob, Post, &room) && may(&bob, Manage, &room));
         assert!(!may(&bob, Create, &Place::Claktory(here)) && !may(&bob, Read, &Place::Claktory(here)), "a room's admin, on the room only");

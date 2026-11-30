@@ -64,13 +64,13 @@ void main() {
     );
     expect(
       deletingLetsGoText(_workspace(pipes: [pipe]), pipe),
-      'Deleting it also lifts the limit on Mia and Bo, so they get their '
-      'tools back.',
+      'Deleting it also lifts the limit on Mia and Bo, and their tools come '
+      'back.',
     );
     final other = _pipe('pipe2', kept: ['mia']);
     expect(
       deletingLetsGoText(_workspace(pipes: [pipe, other]), pipe),
-      "Deleting it also lifts Bo's limit, and Bo gets their tools back.",
+      "Deleting it also lifts Bo's limit, and Bo's tools come back.",
     );
     final alone = _pipe('pipe1', state: PipeState.PIPE_STATE_CLOSED);
     expect(deletingLetsGoText(_workspace(pipes: [alone]), alone), isNull);

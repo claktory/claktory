@@ -21,6 +21,8 @@ async fn a_command_its_sandbox_refused_doesnt_read_as_exit_0() {
     let refusing: Vec<std::ffi::OsString> = vec!["/bin/sh".into(), "-c".into(), "echo 'sandbox initialization failed' >&2; exit 71".into()];
     factory_agent::tools::confine::set(Some(Arc::new(move || Some(refusing.clone()))));
     let background = factory_agent::Background {
+        contain: None,
+        slots: None,
         dir: dir.path().join("tasks"),
         environment: Vec::new(),
         started: Arc::new(|_| {}),

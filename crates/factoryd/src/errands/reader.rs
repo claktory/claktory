@@ -721,11 +721,28 @@ impl Page {
     /// to read yet (a site's script draws it after it loads) is read again
     /// as it draws, for up to `DRAWING`.
     pub(crate) async fn read(&self, limit: usize) -> Result<Answer, (String, String)> {
+        self.read_with(limit, 0).await
+    }
+
+    /// A read for the agent, with what `hiding` hides hidden wherever the
+    /// reader cut something short: the reader goes on as far past each cut
+    /// as a value could take, so what's left out to hide a piece of one
+    /// comes from there and the agent still gets `limit`.
+    pub(crate) async fn read_hiding(&self, limit: usize, hiding: &factory_agent::Redactor) -> Result<Answer, (String, String)> {
         let limit = limit.clamp(1, schema::TEXT_MAX);
+        let mut answer = self.read_with(limit, hiding.cut_loss()).await?;
+        if let Answer::Page(page) = &mut answer {
+            page.hide_cut_values(hiding, limit, frames::FRAME_TEXT);
+        }
+        Ok(answer)
+    }
+
+    async fn read_with(&self, limit: usize, tail: usize) -> Result<Answer, (String, String)> {
+        let limit = (limit.clamp(1, schema::TEXT_MAX) + tail).min(schema::TEXT_MAX);
         let began = Instant::now();
         let (document, mut value) = loop {
             let (context, document, _) = self.world().await.map_err(gone)?;
-            let json = self.ask(context, json!({"op": "read", "limit": limit, "budget": schema::RESULT_MAX - 1024})).await?;
+            let json = self.ask(context, json!({"op": "read", "limit": limit, "tail": tail, "budget": schema::RESULT_MAX - 1024})).await?;
             let value: Value = serde_json::from_str(&json).map_err(|_| unreadable())?;
             if value["unsupported_page"] != NOTHING_YET || began.elapsed() >= DRAWING {
                 break (document, value);
@@ -735,14 +752,14 @@ impl Page {
         if value.get("error").is_none() {
             value["document"] = Value::String(document.clone());
         }
-        let op = Op::Read { limit };
+        let op = Op::Read { limit, tail };
         let mut answer = schema::answer(&op, &value.to_string()).map_err(|_| unreadable())?;
         if let Answer::Page(page) = &mut answer {
             let origin = self.frame().await.map(|frame| frame.origin).unwrap_or_default();
             mark_sensitive(&mut page.elements, &origin, &self.two_step());
             // Its frames, beside it: Claktory's to read, never the page's
             // to say (Fugo 40527).
-            self.read_frames(page).await;
+            self.read_frames(page, tail).await;
         }
         Ok(answer)
     }

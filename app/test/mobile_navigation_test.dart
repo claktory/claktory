@@ -17,6 +17,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:factory_app/inbox.dart' show InboxView;
+import 'package:factory_app/needs_you_history.dart' show NeedsYouHistoryList;
 import 'package:factory_app/mobile/needs_you_phone.dart' show PhoneNeedsYou;
 
 import 'harness.dart';
@@ -309,11 +310,16 @@ void main() {
     expect(find.byType(AgentView), findsOneWidget);
   });
 
-  testWidgets('nothing waiting: no Needs you in the drawer', (tester) async {
-    await _show(tester, workspace());
+  testWidgets('nothing waiting: Needs you in the drawer opens on History', (
+    tester,
+  ) async {
+    final harness = await _show(tester, workspace());
     await tester.tap(menuButton());
     await pumpFrames(tester);
-    expect(_inDrawer('Needs you'), findsNothing);
+    await tester.tap(_inDrawer('Needs you'));
+    await pumpFrames(tester);
+    expect(harness.page.value, AppPage.inbox);
+    expect(find.byType(NeedsYouHistoryList), findsOneWidget);
   });
 
   testWidgets("a pipe opens in the conversation's place, with the Menu", (

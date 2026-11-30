@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use factory_agent::own_files::OwnFolder;
 use factory_protocol::v1;
 use sha2::{Digest, Sha256};
 
@@ -64,12 +65,12 @@ fn write_white(file: std::fs::File, width: u32, height: u32) -> std::io::Result<
 }
 
 /// `name`, `name 2`, `name 3`…: the first that isn't taken, made empty.
-fn claim(directory: &Path, name: &str) -> Result<(PathBuf, std::fs::File), RequestError> {
+fn claim(own: &OwnFolder, directory: &Path, name: &str) -> Result<(PathBuf, std::fs::File), RequestError> {
     for n in 1..=TRIES {
         let file = if n == 1 { format!("{name}.png") } else { format!("{name} {n}.png") };
         let path = directory.join(file);
         // Never over anything there, a link included.
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match own.create_new(&path, 0o666) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(refused(format!("Claktory can't make a sketch in {}: {error}", directory.display()))),
@@ -118,20 +119,22 @@ pub(crate) async fn create(factory: &Arc<Factory>, request: v1::CreateSketch) ->
             .flat_map(|project| std::iter::once(project.path.clone()).chain(project.folders.iter().map(|folder| folder.path.clone())))
             .collect()
     };
-    let inside = roots.iter().filter_map(|root| std::fs::canonicalize(root).ok()).any(|root| directory.starts_with(root));
-    if !inside {
+    // Agents' commands write there too: made from the folder's root, never
+    // through a link one left on the way since it was looked at.
+    let Some(own) = roots.iter().filter_map(|root| std::fs::canonicalize(root).ok()).find(|root| directory.starts_with(root)).map(OwnFolder::new)
+    else {
         return Err(refused("A sketch goes in one of your projects' folders."));
-    }
+    };
     let private = crate::ink::root(&factory.home);
     if std::fs::canonicalize(&private).is_ok_and(|private| directory.starts_with(private)) {
         return Err(refused("That folder is Claktory's own storage; choose one of your project's folders."));
     }
     tokio::task::spawn_blocking(move || {
-        let (path, file) = claim(&directory, &name)?;
+        let (path, file) = claim(&own, &directory, &name)?;
         match write_white(file, width, height) {
             Ok(sha256) => Ok(v1::SketchCreated { path: path.display().to_string(), sha256 }),
             Err(error) => {
-                let _ = std::fs::remove_file(&path);
+                let _ = own.remove_file(&path);
                 Err(refused(format!("Claktory couldn't write the sketch: {error}")))
             }
         }
@@ -148,7 +151,7 @@ mod tests {
     fn a_sketch_is_a_white_png_of_its_size() {
         let dir = std::env::temp_dir().join(format!("factory-sketch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let (path, file) = claim(&dir, "Idea").expect("claimed");
+        let (path, file) = claim(&OwnFolder::new(&dir), &dir, "Idea").expect("claimed");
         let sha = write_white(file, 300, 200).expect("written");
         let bytes = std::fs::read(&path).expect("read");
         assert_eq!(crate::encoding::hex(&Sha256::digest(&bytes)), sha);
@@ -159,8 +162,8 @@ mod tests {
         reader.next_frame(&mut pixels).expect("decoded");
         assert!(pixels.iter().all(|pixel| *pixel == 0xff), "white");
         // Taken: " 2", then " 3".
-        assert_eq!(claim(&dir, "Idea").expect("claimed").0, dir.join("Idea 2.png"));
-        assert_eq!(claim(&dir, "Idea").expect("claimed").0, dir.join("Idea 3.png"));
+        assert_eq!(claim(&OwnFolder::new(&dir), &dir, "Idea").expect("claimed").0, dir.join("Idea 2.png"));
+        assert_eq!(claim(&OwnFolder::new(&dir), &dir, "Idea").expect("claimed").0, dir.join("Idea 3.png"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

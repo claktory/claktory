@@ -10,6 +10,7 @@ use crate::errors::{AgentError, AgentFailure, Error, FsError};
 use crate::secrets::{Length, Redactor};
 use crate::text::utf16_len;
 use crate::tools::bounded;
+use crate::tools::fileio::{self, Io};
 use crate::types::ToolResult;
 
 /// `path.resolve(cwd, input)`: absolute and lexically normalized, never touching the filesystem.
@@ -53,53 +54,32 @@ pub async fn workspace_path(cwd: &Path, input: &str) -> Result<PathBuf, Error> {
 }
 
 /// UTF-8 with replacement characters, as `readFile(path, "utf8")`; a directory fails on `read` like Node.
-pub async fn read_text(target: &Path) -> Result<String, Error> {
-    Ok(String::from_utf8_lossy(&read_bytes(target).await?).into_owned())
+pub async fn read_text(target: &Path, io: Io<'_>) -> Result<String, Error> {
+    Ok(String::from_utf8_lossy(&read_bytes(target, io).await?).into_owned())
 }
 
-async fn read_bytes(target: &Path) -> Result<Vec<u8>, Error> {
-    match tokio::fs::read(target).await {
+async fn read_bytes(target: &Path, io: Io<'_>) -> Result<Vec<u8>, Error> {
+    match fileio::read(io, target).await {
         Ok(bytes) => Ok(bytes),
-        Err(error) if error.raw_os_error() == Some(libc::EISDIR) => Err(FsError::new(error, "read", None, None).into()),
-        Err(error) => Err(Error::fs(error, "open", target)),
+        Err(failed) if failed.error.raw_os_error() == Some(libc::EISDIR) => Err(FsError::new(failed.error, "read", None, None).into()),
+        Err(failed) => Err(failed_at(failed, target)),
     }
+}
+
+/// A failed step of `fileio`, as the tool says it, on `target` (or its
+/// folder, for `mkdir`).
+fn failed_at(failed: fileio::Failed, target: &Path) -> Error {
+    if let Some(from) = &failed.from {
+        return Error::fs_rename(failed.error, from, target);
+    }
+    let at = if failed.step == "mkdir" { target.parent().unwrap_or(target) } else { target };
+    Error::fs(failed.error, failed.step, at)
 }
 
 /// Writes `content` over `target` at once: into a new file beside it, then
-/// renamed over it. The new file's name can't be guessed and it's made
-/// only where nothing is (never through a file or link put there first).
-pub async fn replace_file(target: &Path, content: &str) -> Result<(), Error> {
-    use tokio::io::AsyncWriteExt;
-
-    if let Some(parent) = target.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|error| Error::fs(error, "mkdir", parent))?;
-    }
-    let (temp, mut file) = new_beside(target).await?;
-    let written = match file.write_all(content.as_bytes()).await.and(file.flush().await) {
-        Ok(()) => {
-            drop(file);
-            tokio::fs::rename(&temp, target).await.map_err(|error| Error::fs_rename(error, &temp, target))
-        }
-        Err(error) => Err(Error::fs(error, "write", &temp)),
-    };
-    if written.is_err() {
-        let _ = tokio::fs::remove_file(&temp).await;
-    }
-    written
-}
-
-/// A new, empty file beside `target`, under a name no one can guess.
-async fn new_beside(target: &Path) -> Result<(PathBuf, tokio::fs::File), Error> {
-    let name = target.file_name().map_or_else(|| "file".into(), |name| name.to_string_lossy());
-    let mut tries = 0;
-    loop {
-        let temp = target.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-        match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&temp).await {
-            Ok(file) => return Ok((temp, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && tries < 3 => tries += 1,
-            Err(error) => return Err(Error::fs(error, "open", &temp)),
-        }
-    }
+/// renamed over it (`fileio::replace`).
+pub async fn replace_file(target: &Path, content: &str, io: Io<'_>) -> Result<(), Error> {
+    fileio::replace(io, target, content.as_bytes()).await.map_err(|failed| failed_at(failed, target))
 }
 
 fn split_lines(text: &str) -> Vec<&str> {
@@ -137,12 +117,26 @@ struct ReadArgs {
     limit: Option<u64>,
 }
 
-pub async fn read_file(cwd: &Path, args: &Value, cancel: &CancellationToken, redactor: &Redactor) -> Result<ToolResult, Error> {
+pub async fn read_file(cwd: &Path, args: &Value, cancel: &CancellationToken, io: Io<'_>, redactor: &Redactor) -> Result<ToolResult, Error> {
     let args: ReadArgs = serde_json::from_value(args.clone())?;
     let target = workspace_path(cwd, &args.path).await?;
     aborted(cancel)?;
-    let bytes = read_bytes(&target).await?;
+    let bytes = read_bytes(&target, io).await?;
     Ok(render_read(args, &target, &bytes, redactor))
+}
+
+pub(super) async fn open_for_worker_read(
+    cwd: &Path,
+    args: &Value,
+    cancel: &CancellationToken,
+    io: Io<'_>,
+) -> Result<(PathBuf, zeroize::Zeroizing<Vec<u8>>), Error> {
+    let args: ReadArgs = serde_json::from_value(args.clone())?;
+    let target = workspace_path(cwd, &args.path).await?;
+    aborted(cancel)?;
+    let bytes = fileio::read_opened(io, &target).await.map_err(|failed| failed_at(failed, &target))?;
+    aborted(cancel)?;
+    Ok((target, bytes))
 }
 
 pub fn read_opened(args: &Value, target: &Path, bytes: &[u8], redactor: &Redactor) -> Result<ToolResult, Error> {
@@ -174,12 +168,12 @@ struct WriteArgs {
     content: String,
 }
 
-pub async fn write_file(cwd: &Path, args: &Value, cancel: &CancellationToken) -> Result<ToolResult, Error> {
+pub async fn write_file(cwd: &Path, args: &Value, cancel: &CancellationToken, io: Io<'_>) -> Result<ToolResult, Error> {
     let args: WriteArgs = serde_json::from_value(args.clone())?;
     let target = workspace_path(cwd, &args.path).await?;
     aborted(cancel)?;
-    let existed = tokio::fs::metadata(&target).await.is_ok();
-    replace_file(&target, &args.content).await?;
+    let existed = fileio::size(io, &target).await.is_ok();
+    replace_file(&target, &args.content, io).await?;
     let text = format!("{} {} ({} characters).", if existed { "Replaced" } else { "Created" }, args.path, utf16_len(&args.content));
     Ok(ToolResult::text(text, json!({"path": args.path, "absolute": target, "existed": existed})))
 }
@@ -325,11 +319,11 @@ fn locate(original: &str, lines: &[Line], old: &str, replace_all: bool, redactor
     }
 }
 
-pub async fn edit_file(cwd: &Path, args: &Value, cancel: &CancellationToken, redactor: &Redactor) -> Result<ToolResult, Error> {
+pub async fn edit_file(cwd: &Path, args: &Value, cancel: &CancellationToken, io: Io<'_>, redactor: &Redactor) -> Result<ToolResult, Error> {
     let args: EditArgs = serde_json::from_value(args.clone())?;
     let target = workspace_path(cwd, &args.path).await?;
     aborted(cancel)?;
-    let before = read_text(&target).await?;
+    let before = read_text(&target, io).await?;
     let newline = if before.contains("\r\n") { "\r\n" } else { "\n" };
     let original = before.replace("\r\n", "\n");
     let lines = lines_at(&original);
@@ -366,10 +360,10 @@ pub async fn edit_file(cwd: &Path, args: &Value, cancel: &CancellationToken, red
     }
     let after = after.replace('\n', newline);
     aborted(cancel)?;
-    if read_text(&target).await? != before {
+    if read_text(&target, io).await? != before {
         return Err(invalid_edit(&args.path, "file changed while preparing the edit"));
     }
-    tokio::fs::write(&target, &after).await.map_err(|error| Error::fs(error, "open", &target))?;
+    fileio::overwrite(io, &target, after.as_bytes()).await.map_err(|failed| failed_at(failed, &target))?;
     // Shown hidden whole on both sides, before it's cut to fit: a value
     // across lines shows no piece of itself between the diff's marks.
     let diff = crate::tools::diff::two_files_patch(
@@ -415,8 +409,8 @@ mod tests {
         let other = dir.path().join("other.md");
         std::os::unix::fs::symlink(&victim, dir.path().join("other.md.tmp")).unwrap();
 
-        replace_file(&target, "new").await.unwrap();
-        replace_file(&other, "fresh").await.unwrap();
+        replace_file(&target, "new", Io::Here).await.unwrap();
+        replace_file(&other, "fresh", Io::Here).await.unwrap();
 
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "fresh");
@@ -455,21 +449,21 @@ mod tests {
         let redactor = hiding();
         let cancel = CancellationToken::new();
         for (offset, limit) in [(1, 200), (1, 2), (2, 1), (3, 1), (3, 2), (4, 3)] {
-            let read = read_file(&dir, &json!({"path": "key.txt", "offset": offset, "limit": limit}), &cancel, &redactor).await.expect("read");
+            let read = read_file(&dir, &json!({"path": "key.txt", "offset": offset, "limit": limit}), &cancel, Io::Here, &redactor).await.expect("read");
             let text = said(&read);
             assert!(pieces(&text).is_empty(), "{offset}/{limit}: {text}");
             assert_eq!(read.details["totalLines"], 7, "{offset}/{limit}");
         }
-        let whole = read_file(&dir, &json!({"path": "key.txt"}), &cancel, &redactor).await.expect("read");
+        let whole = read_file(&dir, &json!({"path": "key.txt"}), &cancel, Io::Here, &redactor).await.expect("read");
         let whole = said(&whole);
         assert!(whole.starts_with("1: one\n2: [secret Cert/CERT]\n3: \n4: \n5: after\n6: end"), "{whole}");
 
         let edit = json!({"path": "key.txt", "edits": [{"oldText": "after", "newText": "later"}]});
-        let edited = edit_file(&dir, &edit, &cancel, &redactor).await.expect("edited");
+        let edited = edit_file(&dir, &edit, &cancel, Io::Here, &redactor).await.expect("edited");
         let shown = said(&edited);
         assert!(pieces(&shown).is_empty() && pieces(&edited.details.to_string()).is_empty(), "{shown}");
         let missing = json!({"path": "key.txt", "edits": [{"oldText": "QZ82second-of-it-m4RX", "newText": "x"}]});
-        let refused = edit_file(&dir, &missing, &cancel, &redactor).await.expect_err("not found").to_string();
+        let refused = edit_file(&dir, &missing, &cancel, Io::Here, &redactor).await.expect_err("not found").to_string();
         assert!(pieces(&refused).is_empty(), "{refused}");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -17,6 +17,7 @@ import '../protocol/factory/v1/factory.pb.dart';
 import '../resources.dart' show formatBytes;
 import '../scope.dart';
 import '../selection.dart';
+import 'audio.dart';
 import 'file_cache.dart';
 import 'image.dart';
 import 'loading_progress.dart';
@@ -104,6 +105,26 @@ final _viewers = <Viewer>[
         defaultTargetPlatform == TargetPlatform.windows
         ? WindowsVideoPane(key: _key(leaf, sealed), path: leaf.path)
         : VideoViewer(key: _key(leaf, sealed), path: leaf.path, sealed: sealed),
+  ),
+  // Windows has no player of Claktory's own yet.
+  Viewer(
+    kind: 'audio',
+    label: 'Audio',
+    icon: (color) => ExtensionGlyph(
+      icon: 'audio-lines',
+      name: 'Audio',
+      color: color,
+      size: 14,
+    ),
+    build: (context, leaf, sealed) =>
+        defaultTargetPlatform == TargetPlatform.windows
+        ? _problemPane(
+            context,
+            leaf.path,
+            "Claktory can't play audio on this PC yet. To play it, open it "
+            'on a Mac, iPhone, iPad or Android phone.',
+          )
+        : AudioViewer(key: _key(leaf, sealed), path: leaf.path, sealed: sealed),
   ),
 ];
 

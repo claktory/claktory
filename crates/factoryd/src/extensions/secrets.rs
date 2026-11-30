@@ -70,7 +70,7 @@ const CONNECTED: &str = "## Connected services
 A connected service (Cloudflare, AWS) is given to no one. When the person connects one for an agent's suggestion, compare what it asked for with what the connection reaches (`secrets_inspect`), see what a secret can be made of (`secrets_choices`), make one with only the access that work needs (`secrets_derive`), give that to the agent with `secrets_grant`, and tell it what it got.
 ";
 
-const REQUEST: &str = "Ask the person for a secret you need: name, a short name for it (\"Cloudflare token\"); description, what the secret is and grants: which service, what it must be able to do and roughly how much (\"an Anthropic API key that can run Claude models a few times\"); it becomes the vault's description of the secret, so never words for the person or about the request (those go in reason); variables, the environment variables you expect ([{name, file}], file: true for a key file given to commands as its path; never values); reason, why you need it. link: the https address of the service's own page where the person makes it, with the name and permissions filled in where the service allows (public sites only); steps: at most one line of what to do there. Ask for the least access that works. You're told what you got when it's decided. For a new key no one has ever seen (an ssh deploy key), pass generate: \"ssh-ed25519\": the vault makes it when the person approves, its private half in one file variable (SSH_KEY unless you name one), name also the key's comment, and you're told only its public half; place: where it goes, owner/repo (\"claktory/factory\") or a host, with link to its deploy keys page. For a new password, pass generate: \"password\" and password: {length (at least 16, 256 at most; the shortest strong one if left out), lowercase, uppercase, digits, symbols (true for each kind wanted; all four if none), or allowed (the exact characters a fussy service accepts), avoid_similar (no 0 O o 1 l I |), require_each (at least one of each kind), max_length (the most the service takes, if under 16)}: the vault makes it when the person approves, in one variable (PASSWORD unless you name one), and refuses anything weaker than 80 bits (72 when the service caps the length). grant: \"nobody\" gives it to no one, you included (for a key or password the person gives elsewhere); \"me\", the default, gives it to you. For a file already on this computer (a keystore, a credentials file), pass import: [{variable, path}] (each file's full path, and the variable that gives it to commands as a file) with name and reason: the person sees exactly which files, never their contents, and when they approve, Claktory reads them into the vault itself, binary files too; they choose whether you get it. Never ask the person to copy a file's contents into the vault by hand; ask to import it. item: the checklist item it's for (12 for #12, or Ana#12), whenever it unblocks one: the request shows as that item in their Needs you, so don't also ask them about it. A website login isn't asked for here: with the Browser extension, browser_sign_in on the site's sign-in page asks the person for it, and Claktory types it there.";
+const REQUEST: &str = "Ask the person for a secret you need: name, a short name for it (\"Cloudflare token\"); description, what the secret is and grants: which service, what it must be able to do and roughly how much (\"an Anthropic API key that can run Claude models a few times\"); it becomes the vault's description of the secret, so never words for the person or about the request (those go in reason); variables, the environment variables you expect ([{name, file}], file: true for a key file given to commands as its path; never values); reason, why you need it. link: the https address of the service's own page where the person makes it, with the name and permissions filled in where the service allows (public sites only); steps: at most one line of what to do there. Ask for the least access that works. You're told what you got when it's decided. For a new key no one has ever seen (an ssh deploy key), pass generate: \"ssh-ed25519\": the vault makes it when the person approves, its private half in one file variable (SSH_KEY unless you name one), name also the key's comment, and you're told only its public half; place: where it goes, owner/repo (\"claktory/factory\") or a host, with link to its deploy keys page. For a new password, pass generate: \"password\" and password: {length (at least 16, 256 at most; the shortest strong one if left out), lowercase, uppercase, digits, symbols (true for each kind wanted; all four if none), or allowed (the exact characters a fussy service accepts), avoid_similar (no 0 O o 1 l I |), require_each (at least one of each kind), max_length (the most the service takes, if under 16)}: the vault makes it when the person approves, in one variable (PASSWORD unless you name one), and refuses anything weaker than 80 bits (72 when the service caps the length). grant: \"nobody\" gives it to no one, you included (for a key or password the person gives elsewhere); \"me\", the default, gives it to you. For a file already on this computer (a keystore, a credentials file), pass import: [{variable, path}] (each file's full path, and the variable that gives it to commands as a file) with name and reason: the person sees exactly which files, never their contents, and when they approve, Claktory reads them into the vault itself, binary files too; they choose whether you get it. Never ask the person to copy a file's contents into the vault by hand; ask to import it. item: the checklist item it's for (12 for #12, or Ana#12), whenever it unblocks one: the request shows as that item in their Needs you, so don't also ask them about it. A website login isn't asked for here: with the Browser extension, browser_sign_in on the site's sign-in page asks the person for it, and Claktory types it there. Asking for a secret you already have is answered at once, since it would hand you the same value: read the error your command got first, and if it says the key is expired, revoked or lacks a permission, ask again with replace: true and that error in reason, so the person can replace its value.";
 const REQUESTS: &str = "Your requests for secrets: the ones waiting for the person, and your latest decided ones, each with its id, name, state, variables and reason.";
 const UPDATE: &str = "Change a request of yours that's still waiting, rather than asking again: id from secrets_requests; give only what changes: description, variables ([{name, file}], all of them) or reason. The person sees it changed.";
 const CANCEL: &str = "Withdraw a request of yours that's still waiting, once you no longer need it: id from secrets_requests; reason, optional, why. The person sees it withdrawn.";
@@ -125,6 +125,7 @@ impl Extension for Secrets {
                 "link": {"type": "string"},
                 "steps": {"type": "string"},
                 "place": {"type": "string"},
+                "replace": {"type": "boolean"},
                 "generate": {"type": "string", "enum": crate::vault::generate::KINDS},
                 "grant": {"type": "string", "enum": ["me", "nobody"]},
                 "import": {"type": "array", "items": {
@@ -351,6 +352,10 @@ struct AskArgs {
     /// Where a generated key goes: owner/repo or a host (K6).
     #[serde(default)]
     place: String,
+    /// Asked again for a secret it already has, which failed: the person
+    /// may replace its value.
+    #[serde(default)]
+    replace: bool,
 }
 
 #[derive(Deserialize)]
@@ -428,6 +433,19 @@ fn ask(factory: &Arc<Factory>, asker: &str, args: AskArgs) -> Result<ToolResult,
         },
     };
     let wanted = crate::vault::asks::Wanted { link: args.link, steps: args.steps, place: args.place, ..wanted };
+    // One it has already: giving it again would hand over the same value,
+    // so it's sent back to its error first, unless it asks to replace it.
+    if !args.replace && wanted.generate.trim().is_empty() && wanted.imports.is_empty() {
+        let variables: Vec<&str> = wanted.variables.iter().map(|variable| variable.name.trim()).collect();
+        if let Some((_, name, label)) = crate::vault::requests::held_for(factory, asker, &wanted.name, &variables) {
+            let person = factory.lock().config.person().to_owned();
+            let said = format!(
+                "You already have {label}. If a command using it failed, read the error first. If it says the key is expired, revoked or lacks a permission, ask again with replace: true and say so in reason: {person} can replace its value. Nothing was asked."
+            );
+            return Ok(ToolResult::text(said, json!({"already_has": name})));
+        }
+    }
+    let file_key = wanted.variables.iter().any(|variable| variable.file && variable.name.trim().ends_with("_API_KEY"));
     // The checklist item it's for: it shows as that item in Needs you.
     let (item, linked) = super::checklist::item_for(factory, asker, args.item.as_deref())
         .map_err(|problem| format!("item: {problem}. Nothing was asked."))?;
@@ -465,7 +483,8 @@ fn ask(factory: &Arc<Factory>, asker: &str, args: AskArgs) -> Result<ToolResult,
     };
     let on_item =
         if item.is_empty() { super::checklist::on_no_item(factory, asker, None) } else { super::checklist::taken_for(linked, &person) };
-    let said = format!("{said}{on_item}");
+    let file_note = if file_key { " Most tools want an API key itself; ask for a file only if the tool needs one." } else { "" };
+    let said = format!("{said}{file_note}{on_item}");
     Ok(ToolResult::text(said, crate::vault::asks::details(&request)))
 }
 

@@ -133,3 +133,35 @@ async fn the_door_reads_as_factoryd_answers_and_a_new_grant_goes_to_it_as_given(
     assert_eq!(text(&mut factoryd, driven_call("org-set-door", grant, 5)).await, "not-granted: org.door.write");
     factoryd.close().await.expect("closed");
 }
+
+#[tokio::test]
+async fn where_each_claktory_stands_reads_as_factoryd_answers_it() {
+    use factory_protocol::apps::{OrgNothing, OrgPulled, OrgPulledList, OrgRead};
+    let dir = temp_dir("org-pulled");
+    let mut factoryd = Factoryd::start(quick()).await;
+    assert_eq!(factoryd.load("org", &dir, as_org).await, "");
+    assert_eq!(factoryd.start_app("org").await, "");
+
+    let pulled = |claktory: &str, holds: u64, seen_at: i64, behind: bool| OrgPulled { claktory: claktory.into(), holds, seen_at, behind };
+    factoryd.org_answer = OrgAnswer {
+        answer: Some(Answer::Pulled(OrgPulledList {
+            current: 9,
+            signed_at: 1_800_000_000,
+            every: 600,
+            claktories: vec![pulled("aa", 9, 1_800_000_100, false), pulled("bb", 0, 0, true)],
+        })),
+    };
+    assert_eq!(
+        text(&mut factoryd, driven_call("org-pulled", "people *", 6)).await,
+        "9 1800000000 600\naa 9 1800000100 fine\nbb 0 never behind"
+    );
+    let asked = factoryd.org_asked.last().expect("asked").clone();
+    assert_eq!((asked.driven, asked.ask), (6, Some(Ask::Pulled(OrgRead { topic: "people".into(), scope: "*".into() }))));
+    factoryd.org_answer = OrgAnswer { answer: Some(Answer::None(OrgNothing {})) };
+    assert_eq!(text(&mut factoryd, driven_call("org-pulled", "people *", 6)).await, "none");
+    factoryd.org_answer = OrgAnswer {
+        answer: Some(Answer::Error(OrgError { kind: OrgErrorKind::NotGranted.into(), text: "org.deploy.read".into(), stale: 0 })),
+    };
+    assert_eq!(text(&mut factoryd, driven_call("org-pulled", "people *", 7)).await, "not-granted: org.deploy.read");
+    factoryd.close().await.expect("closed");
+}

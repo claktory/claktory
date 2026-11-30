@@ -2,7 +2,7 @@
 // beside the file, or at an absolute path, shows in place, read as the
 // image viewer reads it, never wider than the text; a click opens it in its
 // own pane, a right click offers Open and Share…; a video is a card with
-// Play that opens the video viewer. Never fetched: a picture on the web is
+// its first frame with Play over it, which plays it in place. Never fetched: a picture on the web is
 // a link; a path that isn't a picture or video isn't read; an SVG isn't
 // read; a file named as a picture that isn't one is never kept on the
 // device. One that can't show says so under its words.
@@ -14,6 +14,7 @@ import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/viewers/file_cache.dart';
 import 'package:factory_app/viewers/image.dart' show ImageViewer;
 import 'package:factory_app/viewers/markdown_media.dart';
+import 'package:factory_app/viewers/video.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -22,6 +23,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'harness.dart';
 import 'panes_test.dart' show beside, snapshot, text;
+import 'video_test.dart' show FakePlayback;
 import 'viewers_test.dart' show png;
 
 const _doc = '/w/docs/notes.md';
@@ -381,41 +383,234 @@ void main() {
     expect(find.textContaining('Vector'), findsOneWidget);
   });
 
-  testWidgets('a video is a card with Play that opens the video viewer, '
-      'with only its first bytes read', (tester) async {
+  group('a video', () {
+    final system = newVideoPlayback;
+    setUp(() {
+      FakePlayback.made.clear();
+      FakePlayback.size = const Size(1280, 720);
+      newVideoPlayback = FakePlayback.new;
+    });
+    tearDown(() => newVideoPlayback = system);
+
+    const clip = '/w/docs/demo.mp4';
     final movie = [
-      0, 0, 0, 0x18, ...'ftypisom'.codeUnits, ...List<int>.filled(200, 0), //
+      0, 0, 0, 0x18, ...'ftypisom'.codeUnits, ...List<int>.filled(4000, 0), //
     ];
-    final harness = await _show(
-      tester,
-      '![The demo](demo.mp4)\n',
-      files: {
-        '/w/docs/demo.mp4': FileContent(
-          path: '/w/docs/demo.mp4',
-          mime: 'video/mp4',
-          size: Int64(movie.length),
-          data: movie,
-          sha256: 'm1',
-        ),
-      },
+    final video = FileContent(
+      path: clip,
+      mime: 'video/mp4',
+      size: Int64(movie.length),
+      data: movie,
+      sha256: 'm1',
     );
-    final reads = [
+    List<ReadFile> reads(Harness harness) => [
       for (final message in harness.backend.sent)
-        if (message.hasReadFile() && message.readFile.path.endsWith('.mp4'))
+        if (message.hasReadFile() && message.readFile.path == clip)
           message.readFile,
     ];
-    expect(reads.map((r) => r.maxBytes.toInt()), [64]);
-    expect(find.text('The demo'), findsOneWidget);
-    await tester.tap(find.text('The demo'));
-    await tester.pump();
-    final layouts = [
-      for (final message in harness.backend.sent)
-        if (message.hasSetLayout()) message.setLayout,
-    ];
-    expect(
-      layouts.last.root.toString(),
-      allOf(contains('/w/docs/demo.mp4'), contains('video')),
-    );
+
+    Future<void> playing(WidgetTester tester) async {
+      for (var i = 0; i < 30 && FakePlayback.made.isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pump();
+      }
+      await _working(tester);
+    }
+
+    testWidgets('shows its first frame with Play over it, at its own shape '
+        'and no wider than the text, having read only the frame; Play plays '
+        'it in place, under it the time and timeline, and a click pauses', (
+      tester,
+    ) async {
+      final frame = await png(tester, 640, 360);
+      final harness = Harness(snapshot(layout: beside('text', _doc)));
+      harness.backend.files[_doc] = text(
+        _doc,
+        '![The demo](demo.mp4)\n',
+        mime: 'text/markdown',
+      );
+      harness.backend.files[clip] = video;
+      harness.backend.stills[clip] = FileContent(
+        path: clip,
+        mime: 'image/jpeg',
+        size: Int64(frame.length),
+        data: frame,
+        sha256: 'm1',
+        preview: FilePreview.FILE_PREVIEW_MADE,
+        originalPixelWidth: 1920,
+        originalPixelHeight: 1080,
+      );
+      await harness.show(tester, size: const Size(1400, 900));
+      await _working(tester);
+
+      final asked = reads(harness);
+      expect(asked, hasLength(1));
+      expect(asked.single.still, isTrue);
+      expect(asked.single.previewWidth, greaterThan(0));
+      final shown = tester.getSize(find.byType(Image));
+      expect(shown.width / shown.height, closeTo(16 / 9, 0.02));
+      expect(
+        shown.width,
+        lessThanOrEqualTo(tester.getSize(find.byType(MarkdownVideo)).width),
+      );
+      expect(find.bySemanticsLabel('Play The demo'), findsOneWidget);
+      expect(find.byType(VideoControls), findsNothing);
+
+      await tester.tap(find.byType(Image));
+      await playing(tester);
+      expect(reads(harness).length, greaterThan(1));
+      expect(FakePlayback.made, hasLength(1));
+      expect(FakePlayback.made.single.state.value.playing, isTrue);
+      expect(find.byType(VideoControls), findsOneWidget);
+      expect(find.byType(Timeline), findsOneWidget);
+      // Played here: the document's pane still shows only it.
+      final layouts = [
+        for (final message in harness.backend.sent)
+          if (message.hasSetLayout()) message.setLayout,
+      ];
+      expect(layouts, isEmpty);
+
+      await tester.tap(find.byType(MarkdownVideo), warnIfMissed: false);
+      await tester.pump();
+      expect(FakePlayback.made.single.state.value.playing, isFalse);
+    });
+
+    testWidgets('on Windows, which has no player of its own, it shows its '
+        'first frame, and a click opens it in its own pane rather than '
+        'playing it here', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final frame = await png(tester, 640, 360);
+      final harness = Harness(snapshot(layout: beside('text', _doc)));
+      harness.backend.files[_doc] = text(
+        _doc,
+        '![The demo](demo.mp4)\n',
+        mime: 'text/markdown',
+      );
+      harness.backend.files[clip] = video;
+      harness.backend.stills[clip] = FileContent(
+        path: clip,
+        mime: 'image/jpeg',
+        size: Int64(frame.length),
+        data: frame,
+        sha256: 'm1',
+        preview: FilePreview.FILE_PREVIEW_MADE,
+        originalPixelWidth: 1920,
+        originalPixelHeight: 1080,
+      );
+      await harness.show(tester, size: const Size(1400, 900));
+      await _working(tester);
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.bySemanticsLabel('Open The demo'), findsOneWidget);
+      await tester.tap(find.byType(Image));
+      await _working(tester);
+      expect(FakePlayback.made, isEmpty);
+      expect(reads(harness), hasLength(1));
+      final opened = harness.backend.sent.lastWhere((m) => m.hasSetLayout());
+      expect(opened.setLayout.toString(), contains(clip));
+    });
+
+    testWidgets('from a Claktory that makes no frames, a card with Play from '
+        'its first bytes; Open at its corner opens it in its own pane', (
+      tester,
+    ) async {
+      final harness = await _show(
+        tester,
+        '![The demo](demo.mp4)\n',
+        files: {clip: video},
+      );
+      expect(reads(harness).map((r) => r.maxBytes.toInt()), [64]);
+      expect(find.text('The demo'), findsOneWidget);
+      expect(find.byType(Image), findsNothing);
+      await tester.tap(find.bySemanticsLabel('Open'));
+      await tester.pump();
+      final layouts = [
+        for (final message in harness.backend.sent)
+          if (message.hasSetLayout()) message.setLayout,
+      ];
+      expect(
+        layouts.last.root.toString(),
+        allOf(contains(clip), contains('video')),
+      );
+      expect(FakePlayback.made, isEmpty);
+    });
+
+    testWidgets('on an iPhone it fits the screen, a tap plays it in place '
+        "with the phone's controls, and Open opens it over the document", (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final frame = await png(tester, 640, 360);
+      final harness = Harness(snapshot(layout: beside('text', _doc)));
+      harness.backend.files[_doc] = text(
+        _doc,
+        '# Kit\n\n![The demo](demo.mp4)\n',
+        mime: 'text/markdown',
+      );
+      harness.backend.files[clip] = video;
+      harness.backend.stills[clip] = FileContent(
+        path: clip,
+        mime: 'image/jpeg',
+        size: Int64(frame.length),
+        data: frame,
+        sha256: 'm1',
+        preview: FilePreview.FILE_PREVIEW_MADE,
+        originalPixelWidth: 1920,
+        originalPixelHeight: 1080,
+      );
+      tester.view.padding = const FakeViewPadding(top: 59, bottom: 34);
+      await harness.show(tester, size: const Size(393, 852));
+      await pumpFrames(tester);
+      await tester.tap(find.bySemanticsLabel(RegExp('^More options for ')));
+      await pumpFrames(tester);
+      await tester.tap(find.text('notes.md').last);
+      await pumpFrames(tester);
+      await _working(tester);
+      final still = find.byType(Image);
+      expect(still, findsOneWidget);
+      expect(tester.getSize(still).width, lessThanOrEqualTo(393));
+      expect(tester.getSize(still).width, greaterThan(300));
+
+      await tester.tap(still);
+      await playing(tester);
+      expect(FakePlayback.made.single.state.value.playing, isTrue);
+      expect(find.byType(Timeline), findsOneWidget);
+      expect(harness.backend.sent.where((m) => m.hasSetLayout()), isEmpty);
+
+      await tester.tap(find.bySemanticsLabel('Open'));
+      await pumpFrames(tester);
+      await _working(tester);
+      // A page over the document, not a pane in its place.
+      expect(find.byType(VideoViewer), findsOneWidget);
+      expect(harness.backend.sent.where((m) => m.hasSetLayout()), isEmpty);
+    });
+
+    testWidgets('one the Claktory could not make a frame of still plays', (
+      tester,
+    ) async {
+      final harness = Harness(snapshot(layout: beside('text', _doc)));
+      harness.backend.files[_doc] = text(
+        _doc,
+        '![](demo.mp4)\n',
+        mime: 'text/markdown',
+      );
+      harness.backend.files[clip] = video;
+      harness.backend.stills[clip] = FileContent(
+        path: clip,
+        size: Int64(movie.length),
+        sha256: 'm1',
+        preview: FilePreview.FILE_PREVIEW_UNAVAILABLE,
+      );
+      await harness.show(tester, size: const Size(1400, 900));
+      await _working(tester);
+      expect(find.text('demo.mp4'), findsOneWidget);
+      await tester.tap(find.text('demo.mp4'));
+      await playing(tester);
+      expect(FakePlayback.made.single.state.value.playing, isTrue);
+    });
   });
 
   testWidgets('a missing video says so under its words', (tester) async {

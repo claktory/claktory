@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::home::Home;
+use crate::programs::Program;
 use crate::move_bundle::{self, Checkout, Folder, Manifest, Remote, Requires, Skipped, Source, Task, Writer};
 use crate::uploads::available as free_space;
 
@@ -303,8 +304,7 @@ fn out_path(place: &Place, options: &Options) -> Result<PathBuf, Refused> {
     if !parent.is_dir() {
         return Err(refuse(format!("There's no folder {} to put the bundle in.", parent.display())));
     }
-    let probe = parent.join(format!(".claktory-export-{}", std::process::id()));
-    if File::create(&probe).and_then(|_| std::fs::remove_file(&probe)).is_err() {
+    if crate::factory::fresh_partial(&parent.join(".claktory-export")).and_then(|(probe, _)| std::fs::remove_file(probe)).is_err() {
         return Err(refuse(format!("The bundle can't be written in {}. Choose another place with --out.", parent.display())));
     }
     let real_parent = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
@@ -336,7 +336,7 @@ fn precheck(place: &Place, options: &Options, plan: &Plan, out: &Path) -> Result
         }
     }
     let gits = plan.folders.iter().filter(|folder| folder.folder.kind == "git").count() + plan.checkouts.len();
-    if gits > 0 && !git_works() {
+    if gits > 0 && !git_works(&export_git(place)?) {
         return Err(refuse("git isn't installed on this computer, and the projects' folders need it. Install git and try again."));
     }
     let estimate = plan.content_bytes();
@@ -395,9 +395,18 @@ fn write_checked(place: &Place, options: &Options, plan: Plan, out: &Path) -> Re
         let _ = std::fs::remove_dir_all(&staging);
     };
     let (passphrase, key) = move_bundle::new_passphrase();
+    // Made new, after whatever was at their names (a link that would carry
+    // the bundle elsewhere) is gone.
+    cleanup();
     let written = (|| -> Result<(Manifest, Vec<String>), String> {
-        std::fs::create_dir_all(&staging).map_err(|error| format!("{}: {error}", staging.display()))?;
-        let file = File::create(&partial).map_err(|error| format!("{}: {error}", partial.display()))?;
+        std::fs::create_dir_all(parent)
+            .and_then(|()| std::fs::create_dir(&staging))
+            .map_err(|error| format!("{}: {error}", staging.display()))?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+            .map_err(|error| format!("{}: {error}", partial.display()))?;
         let mut writer = Writer::new(io::BufWriter::new(file), &key).map_err(|error| error.to_string())?;
         let (manifest, warnings) = write(place, options, plan, &mut writer, &staging)?;
         let file = writer.finish().map_err(|error| error.to_string())?;
@@ -475,17 +484,18 @@ pub(crate) fn stage(place: &Place, export_id: &str, is_final: bool, plan: &Plan,
     let mut checkout_records: Vec<Checkout> = checkouts.iter().map(|checkout| checkout.checkout.clone()).collect();
     // Git bundles and patches first, so their sizes are known.
     let mut staged: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let run = export_git(place).map_err(|refused| refused.reason)?;
     for (n, (folder, planned)) in folders.iter_mut().zip(&plan.folders).enumerate() {
         if folder.kind != "git" || folder.head.is_empty() {
             continue;
         }
         let root = &planned.root;
         let bundle = staging.join(format!("folder-{n}.bundle"));
-        git(root, &["bundle".as_ref(), "create".as_ref(), bundle.as_os_str(), "--all".as_ref()])?;
+        git(root, &["bundle".as_ref(), "create".as_ref(), bundle.as_os_str(), "--all".as_ref()], &run)?;
         staged.insert(format!("folders/{n}/repo.bundle"), bundle);
         folder.bundle = Some(format!("folders/{n}/repo.bundle"));
         let patch = staging.join(format!("folder-{n}.patch"));
-        if stage_patch(root, &patch)? {
+        if stage_patch(root, &patch, &run)? {
             staged.insert(format!("folders/{n}/changes.patch"), patch);
             folder.patch = Some(format!("folders/{n}/changes.patch"));
         }
@@ -493,7 +503,7 @@ pub(crate) fn stage(place: &Place, export_id: &str, is_final: bool, plan: &Plan,
     for checkout in &mut checkout_records {
         let dir = format!("checkouts/{}/{}", checkout.agent, checkout.name);
         let patch = staging.join(format!("checkout-{}-{}.patch", checkout.agent, checkout.name));
-        if stage_patch(Path::new(&checkout.tree), &patch)? {
+        if stage_patch(Path::new(&checkout.tree), &patch, &run)? {
             staged.insert(format!("{dir}/changes.patch"), patch);
             checkout.patch = Some(format!("{dir}/changes.patch"));
         }
@@ -510,6 +520,10 @@ pub(crate) fn stage(place: &Place, export_id: &str, is_final: bool, plan: &Plan,
                     sqlite += 1;
                     let copy = staging.join(format!("database-{sqlite}.sqlite"));
                     snapshot(&entry.source, &copy)?;
+                    // A seat leaves only by being handed back (`crate::seats`).
+                    if entry.source.ends_with("vault/vault.db") {
+                        crate::vault::held_seats::leave_out(&copy)?;
+                    }
                     set_mode(&copy, mode_of(&entry.source).unwrap_or(0o600));
                     ItemKind::File { source: copy, live: false }
                 }
@@ -692,7 +706,8 @@ pub(crate) fn plan(place: &Place, options: &Options) -> Result<Plan, Refused> {
         })?;
     let mut warnings = Vec::new();
     let skip: Vec<PathBuf> = options.skip.iter().map(|path| absolute(path)).collect();
-    let (folders, skipped) = plan_folders(place, &config, &skip, &mut warnings);
+    let run = export_git(place)?;
+    let (folders, skipped) = plan_folders(place, &config, &skip, &mut warnings, &run);
     let roots: Vec<PathBuf> = folders.iter().map(|folder| folder.root.clone()).collect();
     let mut home_entries = Vec::new();
     walk(home, "home", &mut home_entries, &mut warnings, &|relative, name, is_dir| {
@@ -717,7 +732,7 @@ pub(crate) fn plan(place: &Place, options: &Options) -> Result<Plan, Refused> {
         }
         !(relative.starts_with("workspace/") && is_dir && BUILD_OUTPUT.contains(&name))
     });
-    let checkouts = plan_checkouts(place, &mut warnings);
+    let checkouts = plan_checkouts(place, &mut warnings, &run);
     let tasks = running_tasks(&place.home);
     Ok(Plan { home: home_entries, folders, skipped, checkouts, tasks, warnings })
 }
@@ -811,6 +826,7 @@ fn plan_folders(
     config: &serde_json::Value,
     skip: &[PathBuf],
     warnings: &mut Vec<String>,
+    run: &Program,
 ) -> (Vec<FolderPlan>, Vec<Skipped>) {
     let home = place.home.root();
     let real_home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
@@ -849,7 +865,7 @@ fn plan_folders(
             skip_it("an agent's checkout, which goes with its agent", &mut skipped);
             continue;
         }
-        let (root, git) = match git_top(&path) {
+        let (root, git) = match git_top(&path, run) {
             // A repository around Claktory's folder is carried as plain folders.
             Some(top) if !real_home.starts_with(top.canonicalize().unwrap_or_else(|_| top.clone())) => (top, true),
             _ => (path.clone(), false),
@@ -885,18 +901,18 @@ fn plan_folders(
         let mut entries = Vec::new();
         let (mut git_bytes, mut tracked_bytes) = (0, 0);
         if git {
-            folder.head = git_out(&root, &["rev-parse", "-q", "--verify", "HEAD"]).unwrap_or_default();
-            folder.branch = git_out(&root, &["symbolic-ref", "--short", "-q", "HEAD"]).unwrap_or_default();
-            folder.remotes = remotes(&root);
+            folder.head = git_out(&root, &["rev-parse", "-q", "--verify", "HEAD"], run).unwrap_or_default();
+            folder.branch = git_out(&root, &["symbolic-ref", "--short", "-q", "HEAD"], run).unwrap_or_default();
+            folder.remotes = remotes(&root, run);
             let prefix = format!("folders/{n}/untracked");
             // With no commit yet, what's staged has no history to come from.
             let listed: &[&str] = if folder.head.is_empty() { &["--cached", "--others"] } else { &["--others"] };
-            untracked(&root, listed, &prefix, &mut entries, warnings);
+            untracked(&root, listed, &prefix, &mut entries, warnings, run);
             if !entries.is_empty() {
                 folder.untracked = Some(prefix);
             }
             git_bytes = dir_size(&root.join(".git"));
-            tracked_bytes = tracked_size(&root);
+            tracked_bytes = tracked_size(&root, run);
         } else {
             let prefix = format!("folders/{n}/files");
             walk(&root, &prefix, &mut entries, warnings, &|_, name, is_dir| {
@@ -910,8 +926,8 @@ fn plan_folders(
 }
 
 /// The top folder of the git repository `path` is in, in `path`'s spelling.
-fn git_top(path: &Path) -> Option<PathBuf> {
-    let up = git_out(path, &["rev-parse", "--show-cdup"])?;
+fn git_top(path: &Path, run: &Program) -> Option<PathBuf> {
+    let up = git_out(path, &["rev-parse", "--show-cdup"], run)?;
     let mut top = path.to_path_buf();
     for _ in up.split('/').filter(|part| *part == "..") {
         top.pop();
@@ -919,20 +935,24 @@ fn git_top(path: &Path) -> Option<PathBuf> {
     top.join(".git").exists().then_some(top)
 }
 
-fn remotes(root: &Path) -> Vec<Remote> {
-    let names = git_out(root, &["remote"]).unwrap_or_default();
+fn remotes(root: &Path, run: &Program) -> Vec<Remote> {
+    let names = git_out(root, &["remote"], run).unwrap_or_default();
     names
         .lines()
         .filter(|name| !name.is_empty())
-        .map(|name| Remote { name: name.to_owned(), url: git_out(root, &["remote", "get-url", name]).unwrap_or_default() })
+        .map(|name| Remote { name: name.to_owned(), url: git_out(root, &["remote", "get-url", name], run).unwrap_or_default() })
         .collect()
 }
 
 /// Files git lists in `root` (untracked and not ignored, by default) as entries under `prefix`.
-fn untracked(root: &Path, which: &[&str], prefix: &str, entries: &mut Vec<Entry>, warnings: &mut Vec<String>) {
+fn untracked(root: &Path, which: &[&str], prefix: &str, entries: &mut Vec<Entry>, warnings: &mut Vec<String>, run: &Program) {
     let mut args = vec!["ls-files", "-z", "--exclude-standard"];
     args.extend_from_slice(which);
-    let Ok(output) = git_command(root).args(&args).output() else { return };
+    let Ok(output) = git_run(root, run, |command| {
+        command.args(&args);
+    }) else {
+        return;
+    };
     for name in output.stdout.split(|byte| *byte == 0).filter(|name| !name.is_empty()) {
         let Ok(name) = std::str::from_utf8(name) else {
             warnings.push(format!("a file in {} has a name that isn't UTF-8", root.display()));
@@ -950,8 +970,12 @@ fn untracked(root: &Path, which: &[&str], prefix: &str, entries: &mut Vec<Entry>
 }
 
 /// The size of the files git tracks in `root`.
-fn tracked_size(root: &Path) -> u64 {
-    let Ok(output) = git_command(root).args(["ls-files", "-z"]).output() else { return 0 };
+fn tracked_size(root: &Path, run: &Program) -> u64 {
+    let Ok(output) = git_run(root, run, |command| {
+        command.args(["ls-files", "-z"]);
+    }) else {
+        return 0;
+    };
     output
         .stdout
         .split(|byte| *byte == 0)
@@ -970,7 +994,7 @@ fn dir_size(dir: &Path) -> u64 {
 }
 
 /// Agents' own checkouts, from their records in `<home>/trees`.
-fn plan_checkouts(place: &Place, warnings: &mut Vec<String>) -> Vec<CheckoutPlan> {
+fn plan_checkouts(place: &Place, warnings: &mut Vec<String>, run: &Program) -> Vec<CheckoutPlan> {
     let trees = crate::trees::trees_dir(&place.home);
     let mut checkouts = Vec::new();
     let Ok(agents) = std::fs::read_dir(&trees) else { return checkouts };
@@ -993,14 +1017,14 @@ fn plan_checkouts(place: &Place, warnings: &mut Vec<String>) -> Vec<CheckoutPlan
             let name = tree.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             let prefix = format!("checkouts/{agent_id}/{name}/untracked");
             let mut entries = Vec::new();
-            untracked(&tree, &["--others"], &prefix, &mut entries, warnings);
+            untracked(&tree, &["--others"], &prefix, &mut entries, warnings, run);
             let checkout = Checkout {
                 agent: agent_id.clone(),
                 name,
                 tree: tree.display().to_string(),
                 repo: saved["repo"].as_str().unwrap_or_default().to_owned(),
                 branch: saved["branch"].as_str().unwrap_or_default().to_owned(),
-                head: git_out(&tree, &["rev-parse", "-q", "--verify", "HEAD"]).unwrap_or_default(),
+                head: git_out(&tree, &["rev-parse", "-q", "--verify", "HEAD"], run).unwrap_or_default(),
                 patch: None,
                 untracked: (!entries.is_empty()).then_some(prefix),
             };
@@ -1023,30 +1047,58 @@ fn running_tasks(home: &Home) -> Vec<Task> {
         .unwrap_or_default()
 }
 
+/// git as the export runs it: while this home
+/// contains agents' commands, one only an administrator could have put
+/// there, or else inside the sandbox (`crate::programs`).
+fn export_git(place: &Place) -> Result<Program, Refused> {
+    let containing = crate::sandbox::containing_at(&place.home) || crate::sandbox::contains_at(&place.home);
+    crate::programs::find_as(&place.home, "git", containing).map_err(refuse)
+}
+
 /// The uncommitted changes to tracked files in `root`, into `patch`; false
-/// when there are none.
-fn stage_patch(root: &Path, patch: &Path) -> Result<bool, String> {
+/// when there are none. The files as they are, never through a diff
+/// driver's textconv; outside the sandbox while agents' commands are
+/// contained, never through a filter either (`crate::trees::no_filters`):
+/// an agent may have planted one in the repository.
+fn stage_patch(root: &Path, patch: &Path, run: &Program) -> Result<bool, String> {
     let file = File::create(patch).map_err(|error| format!("{}: {error}", patch.display()))?;
-    let status = git_command(root)
-        .args(["diff", "--binary", "--no-color", "--no-ext-diff", "--full-index", "HEAD"])
-        .stdout(file)
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| format!("git: {error}"))?;
+    let filters = if matches!(run, Program::Trusted(_)) { crate::trees::no_filters(root, run)? } else { Vec::new() };
+    let status = git_run(root, run, |command| {
+        command
+            .envs(filters)
+            // Submodules only as the commit they're at: no git run inside one,
+            // whose own config `no_filters` never read.
+            .args(["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--submodule=short", "--full-index", "HEAD"])
+            .stdout(file);
+    })
+    .map_err(|error| format!("git: {error}"))?;
     if !status.status.success() {
         return Err(format!("git diff in {}: {}", root.display(), String::from_utf8_lossy(&status.stderr).trim()));
     }
     Ok(file_size(patch) > 0)
 }
 
-fn git_command(root: &Path) -> Command {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(root).env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0").stdin(Stdio::null());
-    command
+/// Runs git in `root` as `run` says, with nothing an agent could plant in
+/// the repository's config that runs a program (`crate::trees::SAFE_GIT`),
+/// set up by `build`; its output.
+fn git_run(root: &Path, run: &Program, build: impl FnOnce(&mut Command)) -> io::Result<std::process::Output> {
+    run.output(|command| {
+        command
+            .args(crate::trees::SAFE_GIT)
+            .arg("-C")
+            .arg(root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdin(Stdio::null());
+        build(command);
+    })
 }
 
-fn git(root: &Path, args: &[&std::ffi::OsStr]) -> Result<(), String> {
-    let output = git_command(root).args(args).output().map_err(|error| format!("git: {error}"))?;
+fn git(root: &Path, args: &[&std::ffi::OsStr], run: &Program) -> Result<(), String> {
+    let output = git_run(root, run, |command| {
+        command.args(args);
+    })
+    .map_err(|error| format!("git: {error}"))?;
     if output.status.success() {
         Ok(())
     } else {
@@ -1054,13 +1106,19 @@ fn git(root: &Path, args: &[&std::ffi::OsStr]) -> Result<(), String> {
     }
 }
 
-fn git_out(root: &Path, args: &[&str]) -> Option<String> {
-    let output = git_command(root).args(args).stderr(Stdio::null()).output().ok()?;
+fn git_out(root: &Path, args: &[&str], run: &Program) -> Option<String> {
+    let output = git_run(root, run, |command| {
+        command.args(args).stderr(Stdio::null());
+    })
+    .ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn git_works() -> bool {
-    Command::new("git").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
+fn git_works(run: &Program) -> bool {
+    git_run(Path::new("."), run, |command| {
+        command.env_remove("GIT_DIR").arg("--version").stdout(Stdio::null()).stderr(Stdio::null());
+    })
+    .is_ok_and(|output| output.status.success())
 }
 
 fn available_memory() -> Option<u64> {
@@ -1518,4 +1576,42 @@ pub fn main(dev: bool, args: &[String]) -> ExitCode {
 fn usage() -> ExitCode {
     eprintln!("{USAGE}");
     ExitCode::from(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(dir: &Path, args: &[&str]) {
+        let status = Command::new("git").arg("-C").arg(dir).args(args).stdout(Stdio::null()).status().expect("git");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// While agents' commands are contained, the patch of uncommitted work
+    /// runs no filter or textconv an agent planted in the repository.
+    #[test]
+    fn a_patch_runs_nothing_planted_in_the_repository() {
+        let dir = std::env::temp_dir().join(format!("factory-export-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        run(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "one\n").expect("write");
+        run(&dir, &["add", "a.txt"]);
+        run(&dir, &["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "a"]);
+        std::fs::write(dir.join(".gitattributes"), "a.txt filter=planted diff=planted\n").expect("write");
+        let ran = dir.join("RAN");
+        for (key, what) in [("filter.planted.clean", "clean"), ("filter.planted.process", "process"), ("diff.planted.textconv", "textconv")] {
+            run(&dir, &["config", key, &format!("sh -c 'echo {what} >> {}; cat' --", ran.display())]);
+        }
+        run(&dir, &["config", "filter.planted.required", "true"]);
+        std::fs::write(dir.join("a.txt"), "two\n").expect("write");
+        let patch = dir.join("changes.patch");
+        // Run as a trusted git is (this Mac's may be in a user's Xcode, which
+        // isn't, so the system's stands in).
+        let run = Program::Trusted(crate::programs::trusted_path("git").unwrap_or_else(|| PathBuf::from("/usr/bin/git")));
+        assert!(stage_patch(&dir, &patch, &run).expect("staged"));
+        assert!(!ran.exists(), "ran: {}", std::fs::read_to_string(&ran).unwrap_or_default());
+        assert!(std::fs::read_to_string(&patch).expect("patch").contains("+two"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

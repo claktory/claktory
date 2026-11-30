@@ -207,8 +207,12 @@ pub(crate) fn supervisor_version(program: &Path) -> u32 {
 /// job runs another supervisor, or an older one (by
 /// `update::SUPERVISOR_VERSION`: the release's app is this build's own
 /// factoryd, so it would restart the backend again for nothing when only
-/// the backend changed); Ok(None) when there's nothing to do.
-pub(crate) fn prepare_supervisor(home: &Home, job: &Job) -> Result<Option<NewSupervisor>, String> {
+/// the backend changed); Ok(None) when there's nothing to do. With `team`
+/// (the one that signed this backend), the app must carry its Developer ID
+/// signature with the supervisor's identifier and say it's this version, as
+/// an update's backend must (`update::stage_release`): agents' commands can
+/// write to `releases`, never to `bin` where it's checked.
+pub(crate) fn prepare_supervisor(home: &Home, job: &Job, team: Option<&str>) -> Result<Option<NewSupervisor>, String> {
     let release = release_supervisor(home);
     let program_in = |app: &Path| app.join("Contents/MacOS/factoryd-supervisor");
     if !job.plist.is_file() || !program_in(&release).is_file() {
@@ -239,14 +243,24 @@ pub(crate) fn prepare_supervisor(home: &Home, job: &Job) -> Result<Option<NewSup
     if !copied.success() {
         return Err(format!("ditto couldn't copy {}", release.display()));
     }
-    let signed = Command::new(&job.codesign)
-        .args(["--verify", "--deep", "--strict"])
+    let mut codesign = Command::new(&job.codesign);
+    codesign.args(["--verify", "--deep", "--strict"]);
+    if let Some(team) = team {
+        codesign.arg(crate::channel::identified_requirement(team, crate::update::SUPERVISOR_IDENTIFIER));
+    }
+    let signed = codesign
         .arg(&staged)
         .output()
         .map_err(|error| format!("Can't run codesign: {error}"))?;
     if !signed.status.success() {
         let _ = std::fs::remove_dir_all(&staged);
         return Err(format!("{} isn't signed as it should be: {}", release.display(), String::from_utf8_lossy(&signed.stderr).trim()));
+    }
+    // Signed by the team, it must also be this version's: never an older
+    // genuine supervisor an agent put in `releases`.
+    if team.is_some() && crate::update::program_says(&program_in(&staged), "version").as_deref() != Some(crate::update::VERSION) {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(format!("{} isn't this version's supervisor", release.display()));
     }
     let plist = home.root().join("bin/launch-agent.plist");
     std::fs::copy(&job.plist, &plist).map_err(|error| format!("Can't copy {}: {error}", job.plist.display()))?;
@@ -339,6 +353,8 @@ pub(crate) fn helper(home: &Home, script: &str) -> std::io::Result<Command> {
     use std::os::unix::process::CommandExt;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(home.root().join("bin/launch-agent.log"))?;
     let mut command = Command::new("/bin/sh");
+    // cp, mv, rm and sleep from the system, never a folder of the user's.
+    command.env("PATH", crate::programs::SYSTEM_PATH);
     command.args(["-c", script, "sh"]).stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
     // SAFETY: setsid is async-signal-safe and touches nothing else.
     unsafe {
@@ -393,11 +409,12 @@ pub async fn update(home: Home, port: u16, restarting: impl FnOnce() + Send) {
             break;
         }
     }
+    let team = crate::channel::own_team().await;
     let supervisor = {
         let home = home.clone();
         tokio::task::spawn_blocking(move || {
             let job = Job::for_this_user()?;
-            Some(prepare_supervisor(&home, &job))
+            Some(prepare_supervisor(&home, &job, team.as_deref()))
         })
         .await
     };
@@ -609,7 +626,7 @@ exit 0
             codesign: "/usr/bin/true".into(),
         };
 
-        let new = prepare_supervisor(&home, &job).expect("prepared").expect("something to do");
+        let new = prepare_supervisor(&home, &job, None).expect("prepared").expect("something to do");
         let (_backend, port) = answering();
         switch_within(&home, &job, &new, port, 50).expect("switch");
         wait_for(&home.root().join("bin/launch-agent.log"), "switched");
@@ -624,9 +641,9 @@ exit 0
         assert_eq!(calls.lines().filter(|line| line.starts_with("bootstrap")).count(), 1, "{calls}");
 
         // Once per version, and nothing to do once it runs the release's app.
-        assert_eq!(prepare_supervisor(&home, &job).expect("again"), None);
+        assert_eq!(prepare_supervisor(&home, &job, None).expect("again"), None);
         std::fs::remove_file(supervisor_marker(&home)).expect("forget");
-        assert_eq!(prepare_supervisor(&home, &job).expect("up to date"), None);
+        assert_eq!(prepare_supervisor(&home, &job, None).expect("up to date"), None);
     }
 
     #[test]
@@ -647,7 +664,7 @@ exit 0
             codesign: "/usr/bin/true".into(),
         };
 
-        let new = prepare_supervisor(&home, &job).expect("prepared").expect("a newer app");
+        let new = prepare_supervisor(&home, &job, None).expect("prepared").expect("a newer app");
         // Port 0: nothing ever answers there, whatever else is running.
         switch_within(&home, &job, &new, 0, 5).expect("switch");
         wait_for(&home.root().join("bin/launch-agent.log"), "going back");
@@ -682,16 +699,16 @@ exit 0
             Job { plist, launchctl: PathBuf::from("/nonexistent"), domain: "gui/501".into(), codesign: PathBuf::from("/usr/bin/true") };
 
         answering(crate::update::SUPERVISOR_VERSION);
-        assert_eq!(prepare_supervisor(&home, &job).expect("same"), None);
+        assert_eq!(prepare_supervisor(&home, &job, None).expect("same"), None);
         assert!(!supervisor_marker(&home).exists(), "nothing tried");
         answering(crate::update::SUPERVISOR_VERSION + 1);
-        assert_eq!(prepare_supervisor(&home, &job).expect("newer"), None);
+        assert_eq!(prepare_supervisor(&home, &job, None).expect("newer"), None);
         // An older one, or one from before it that doesn't answer, is replaced.
         answering(crate::update::SUPERVISOR_VERSION - 1);
-        assert!(prepare_supervisor(&home, &job).expect("older").is_some());
+        assert!(prepare_supervisor(&home, &job, None).expect("older").is_some());
         std::fs::remove_file(supervisor_marker(&home)).expect("forget");
         std::fs::write(&installed, "not a program").expect("installed");
-        assert!(prepare_supervisor(&home, &job).expect("silent").is_some());
+        assert!(prepare_supervisor(&home, &job, None).expect("silent").is_some());
     }
 
     #[test]
@@ -707,11 +724,39 @@ exit 0
             domain: "gui/501".into(),
             codesign: "/usr/bin/false".into(),
         };
-        let refused = prepare_supervisor(&home, &job).expect_err("refused");
+        let refused = prepare_supervisor(&home, &job, None).expect_err("refused");
         assert!(refused.contains("isn't signed as it should be"), "{refused}");
         assert!(!home.root().join("bin/Claktory Agents.app.new").exists());
         assert_eq!(std::fs::read(&plist).expect("read"), before);
-        assert_eq!(prepare_supervisor(&home, &job).expect("tried"), None, "tried once for this version");
+        assert_eq!(prepare_supervisor(&home, &job, None).expect("tried"), None, "tried once for this version");
+    }
+
+    /// A backend a Developer ID signed takes only a
+    /// supervisor its own team signed.
+    #[test]
+    fn a_signed_backend_checks_the_supervisor_against_its_team() {
+        let dir = temp();
+        let home = Home::new(dir.join("home"));
+        let plist = old_plist(&dir, &supervisors(&home)[1]);
+        release_app(&home, "new");
+        let said = dir.join("codesign-args");
+        let codesign = dir.join("codesign");
+        std::fs::write(&codesign, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", said.display())).expect("codesign");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&codesign, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let job = Job { plist, launchctl: PathBuf::from("/nonexistent"), domain: "gui/501".into(), codesign };
+        // The stand-in app's program isn't this version's: refused.
+        let refused = prepare_supervisor(&home, &job, Some("AB12CD34EF")).expect_err("not this version's");
+        assert!(refused.contains("isn't this version's supervisor"), "{refused}");
+        assert!(!home.root().join("bin/Claktory Agents.app.new").exists());
+        // One that says it's this version is taken, checked against the team.
+        let program = release_supervisor(&home).join("Contents/MacOS/factoryd-supervisor");
+        std::fs::write(&program, format!("#!/bin/sh\n[ \"$1\" = version ] && echo {}\n", crate::update::VERSION)).expect("program");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::remove_file(supervisor_marker(&home)).expect("forget");
+        prepare_supervisor(&home, &job, Some("AB12CD34EF")).expect("prepared").expect("something to do");
+        let args = std::fs::read_to_string(&said).expect("codesign ran");
+        assert!(args.lines().any(|arg| arg == crate::channel::identified_requirement("AB12CD34EF", "dev.factory.supervisor")), "{args}");
     }
 
     #[test]

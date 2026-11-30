@@ -348,7 +348,16 @@ void main() {
     for (final (name, window, text, shown) in [
       ('13-inch landscape', const Size(1366, 1024), 1.0, true),
       ('11-inch landscape', const Size(1194, 834), 1.0, true),
-      ('11-inch portrait', const Size(834, 1194), 1.0, false),
+      ('11-inch portrait', const Size(834, 1194), 1.0, true),
+      ('Stage Manager, 760 wide', const Size(760, 700), 1.0, true),
+      ('a Split View half of a 13-inch', const Size(678, 1024), 1.0, true),
+      (
+        'the narrowest window short of compact',
+        const Size(620, 1024),
+        1.0,
+        false,
+      ),
+      ('11-inch portrait, larger text', const Size(834, 1194), 1.5, false),
       (
         '13-inch landscape, the largest text',
         const Size(1366, 1024),
@@ -377,5 +386,45 @@ void main() {
         }
       });
     }
+
+    test('in one pane\'s room the panel stays beside the conversation '
+        'whichever of the two is read, and a file waits under Panes', () {
+      final three = split(
+        'root',
+        row,
+        [
+          leaf('chat', chatKind),
+          ViewNode(
+            id: 'list',
+            leaf: ViewLeaf(kind: extensionKind, path: 'checklist'),
+          ),
+          ViewNode(
+            id: 'file',
+            leaf: ViewLeaf(kind: 'text', path: '/notes.md'),
+          ),
+        ],
+        const [0.5, 0.25, 0.25],
+      );
+      const room = Size(834, 1100);
+      for (final focused in ['chat', 'list']) {
+        final projection = project(
+          three,
+          tier: WorkbenchTier.focused,
+          room: room,
+          focused: focused,
+        );
+        expect(projection.hidden, ['file']);
+        final at = widths(projection.shown!, room.width);
+        expect(at['chat'], greaterThanOrEqualTo(360));
+        expect(at['list'], greaterThanOrEqualTo(280));
+      }
+      final reading = project(
+        three,
+        tier: WorkbenchTier.focused,
+        room: room,
+        focused: 'file',
+      );
+      expect(reading.hidden, ['chat', 'list']);
+    });
   });
 }

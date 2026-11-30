@@ -47,6 +47,41 @@ async fn created_agents_are_saved_selected_and_shared_by_every_client() {
     assert_eq!(transcript.expect("selected transcript").agent_id, "release-notes-2");
 }
 
+/// Restoring the settings keeps the broken config.json as
+/// config.broken.json, beside it in a folder an admin agent's commands can
+/// write; a link left at that name (to a file the person's shell runs, say,
+/// while the broken file holds an agent's words) never leads the copy there:
+/// the file it names keeps its words and who may read it, and the broken
+/// settings are kept in a file of their own.
+#[cfg(unix)]
+#[tokio::test]
+async fn restoring_the_settings_never_keeps_the_broken_file_through_a_link_left_at_its_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir();
+    let (addr, _factory) = start(&dir).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    let outside = dir.join("profile");
+    std::fs::write(&outside, "the person's\n").expect("a file of the person's");
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).expect("its mode");
+    let kept = dir.join("home/config.broken.json");
+    crate::common::symlink(&outside, &kept).expect("a link");
+    let broken = "{ \"agents\": [{ \"prompt\": \"$(touch ran)\"";
+    std::fs::write(dir.join("home/config.json"), broken).expect("break the settings");
+    view.follow(&mut client, |view| !view.workspace.config_error.is_empty()).await;
+
+    let restore = client_message::Body::RestoreSettings(v1::RestoreSettings {});
+    let reply = apply_request(&mut client, &mut view, restore).await;
+    let words = std::fs::read_to_string(&outside).unwrap_or_default();
+    let mode = std::fs::metadata(&outside).map(|meta| meta.permissions().mode() & 0o777).unwrap_or_default();
+    let own = std::fs::symlink_metadata(&kept).is_ok_and(|meta| meta.is_file());
+    let text = std::fs::read_to_string(&kept).unwrap_or_default();
+    assert!(matches!(reply, Body::Ack(_)), "restoring the settings failed: {reply:?}");
+    assert_eq!(words, "the person's\n", "restoring the settings copied the broken file through a link at config.broken.json");
+    assert_eq!(mode, 0o600, "restoring the settings changed who may read a file a link at config.broken.json names");
+    assert!(own && text == broken, "the broken settings weren't kept in a file of their own: {text:?}");
+}
+
 #[tokio::test]
 async fn edits_to_config_json_apply_live_and_broken_edits_keep_the_last_good_settings() {
     let dir = temp_dir();

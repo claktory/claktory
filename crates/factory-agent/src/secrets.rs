@@ -18,6 +18,9 @@ use zeroize::Zeroizing;
 use crate::stream::BoxFuture;
 use crate::types::{AssistantMessage, AssistantPart, Message, ToolResult, ToolResultPart, UserContent, UserPart};
 
+mod codes;
+pub use codes::{CodeKind, CodeSeen, OnCode};
+
 /// Values this many bytes long or more are hidden wherever they appear.
 pub const MIN_REDACTED: usize = 8;
 
@@ -62,7 +65,7 @@ pub fn command_environment(
 ) -> std::io::Result<Vec<(String, Zeroizing<String>)>> {
     use std::io::Write;
     #[cfg(unix)]
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     let mut environment = Vec::with_capacity(variables.len());
     let mut made = false;
     for (index, variable) in variables.iter().enumerate() {
@@ -81,8 +84,10 @@ pub fn command_environment(
         let safe = !variable.variable.is_empty() && variable.variable.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
         let name = if safe { variable.variable.clone() } else { format!("secret-{index}") };
         let path = dir.join(name);
+        // Made from the folder it's in, never through a link a command left
+        // in place of a folder on the way since it was made.
         #[cfg(unix)]
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        let mut file = crate::own_files::OwnFolder::new(dir.parent().unwrap_or(dir)).create_new(&path, 0o600)?;
         #[cfg(windows)]
         let mut file = crate::windows::private::create_new(&path)?;
         file.write_all(&variable.bytes())?;
@@ -235,6 +240,15 @@ pub struct Redactor {
     /// ("[secret A/B]" then "x…" makes "]x…"): what it hides is checked
     /// again (`RECHECKS`).
     recheck: bool,
+    /// Whether it hides every code in one of Claktory's shapes (`codes`).
+    shapes: bool,
+    /// The live codes it hides wherever they appear, as values are.
+    codes: Arc<Vec<(CodeKind, Zeroizing<String>)>>,
+    /// Which code each live code's replacement stands for, by where the
+    /// replacement is kept: each live code has one of its own.
+    code_marks: Arc<hashbrown::HashMap<usize, usize>>,
+    /// What it tells of each code it hides.
+    on_code: Option<OnCode>,
 }
 
 impl fmt::Debug for Redactor {
@@ -245,6 +259,8 @@ impl fmt::Debug for Redactor {
             .field("long", &self.pieces.forms.len())
             .field("plain", &self.plain.forms.len())
             .field("partial", &self.partial)
+            .field("shapes", &self.shapes)
+            .field("codes", &self.codes.len())
             .finish()
     }
 }
@@ -287,6 +303,8 @@ struct Span<'r> {
     /// into it the part goes, and where in the text the part ends (its
     /// `end` is the text's).
     follow: Option<Follow>,
+    /// The code it hides, when it's one.
+    code: Option<CodeSeen>,
 }
 
 /// Where a long form's part stopped inside the form (`Span::follow`).
@@ -368,7 +386,7 @@ impl Pieces {
                     to += next(to);
                 }
                 let follow = (to < form.len()).then_some(Follow { form: id, to, at: end });
-                let span = Span { start, end, replacement, follow };
+                let span = Span { start, end, replacement, follow, code: None };
                 if best.as_ref().is_none_or(|((best, _, _), _)| end - start > best.end - best.start) {
                     best = Some(((span, from == 0, to == form.len()), id));
                 }
@@ -460,7 +478,7 @@ impl Plain {
                 if plain.word && !(bounds(ahead) && bounds(bytes.get(end).copied())) {
                     continue;
                 }
-                spans.push(Span { start, end, replacement: &plain.replacement, follow: None });
+                spans.push(Span { start, end, replacement: &plain.replacement, follow: None, code: None });
             }
         }
         spans
@@ -511,7 +529,7 @@ impl Redactor {
         }
         let mut values = (*self.values).clone();
         values.extend(new);
-        Redactor { partial: self.partial, ..Redactor::build(values) }
+        self.rebuilt(values, self.codes.clone())
     }
 
     /// This redactor with the values of `secrets` (by name) first, so a
@@ -527,7 +545,33 @@ impl Redactor {
             return self.clone();
         }
         let (first, rest): (Vec<Hidden>, Vec<Hidden>) = self.values.iter().cloned().partition(|(label, _, _)| mine(label));
-        Redactor { partial: self.partial, ..Redactor::build(first.into_iter().chain(rest).collect()) }
+        self.rebuilt(first.into_iter().chain(rest).collect(), self.codes.clone())
+    }
+
+    /// This redactor, also hiding every code in one of the shapes Claktory
+    /// makes them in (`codes`), and `live`, the codes of this Claktory that
+    /// still work, wherever they appear, in every form a value is hidden
+    /// in, instead of the live codes it hid before. Each shows as what
+    /// its kind says (`CodeKind::hidden`).
+    pub fn with_codes(&self, live: &[(CodeKind, Zeroizing<String>)]) -> Redactor {
+        let live: Vec<_> = live.iter().filter(|(_, code)| code.trim().len() >= MIN_REDACTED).cloned().collect();
+        Redactor { shapes: true, ..self.rebuilt((*self.values).clone(), Arc::new(live)) }
+    }
+
+    /// This redactor, telling `hook` of each code it hides (`with_codes`),
+    /// as it hides it.
+    pub fn on_code(self, hook: OnCode) -> Redactor {
+        Redactor { on_code: Some(hook), ..self }
+    }
+
+    /// Built again from `values` and `codes`, as it is otherwise.
+    fn rebuilt(&self, values: Vec<Hidden>, codes: Arc<Vec<(CodeKind, Zeroizing<String>)>>) -> Redactor {
+        Redactor {
+            partial: self.partial,
+            shapes: self.shapes,
+            on_code: self.on_code.clone(),
+            ..Redactor::build_with(values, codes, Search::Automaton)
+        }
     }
 
     /// This redactor, known to lack some values it should hide.
@@ -541,13 +585,13 @@ impl Redactor {
     }
 
     fn build(values: Vec<Hidden>) -> Redactor {
-        Redactor::build_with(values, Search::Automaton)
+        Redactor::build_with(values, Arc::default(), Search::Automaton)
     }
 
     /// `build`, finding the shorter forms with `search`. When the automaton
     /// can't be built, each form is searched for on its own instead: slower,
     /// never hiding less.
-    fn build_with(values: Vec<Hidden>, search: Search) -> Redactor {
+    fn build_with(values: Vec<Hidden>, codes: Arc<Vec<(CodeKind, Zeroizing<String>)>>, search: Search) -> Redactor {
         let mut short: Vec<(Zeroizing<Vec<u8>>, Arc<str>)> = Vec::new();
         let mut tokens: Vec<(Zeroizing<Vec<u8>>, Arc<str>)> = Vec::new();
         let mut pieces = Pieces::default();
@@ -591,6 +635,23 @@ impl Redactor {
                     } else if let Some((body, replacement)) = pieces.add(body, replacement.clone()) {
                         plain.add(body, replacement, false);
                     }
+                }
+            }
+        }
+        // Each live code with a replacement of its own, so what's found
+        // says which it was.
+        let mut code_marks = hashbrown::HashMap::new();
+        for (at, (kind, code)) in codes.iter().enumerate() {
+            let replacement: Arc<str> = kind.hidden().into();
+            for form in forms(code.as_bytes(), true) {
+                if form.len() < MIN_REDACTED || !seen.insert(form.to_vec()) {
+                    continue;
+                }
+                code_marks.insert(replacement.as_ptr() as usize, at);
+                if form.len() < LONG {
+                    short.push((form, replacement.clone()));
+                } else if let Some((form, replacement)) = pieces.add(form, replacement.clone()) {
+                    plain.add(form, replacement, false);
                 }
             }
         }
@@ -652,6 +713,10 @@ impl Redactor {
             longest,
             partial: false,
             recheck,
+            shapes: false,
+            codes,
+            code_marks: Arc::new(code_marks),
+            on_code: None,
         }
     }
 
@@ -664,6 +729,9 @@ impl Redactor {
         use aho_corasick::Anchored;
         use aho_corasick::automaton::Automaton;
         let mut held = if self.pieces.is_empty() { bytes.len() } else { bytes.len().saturating_sub(2 * PIECE) };
+        if self.shapes {
+            held = held.min(codes::undecided(bytes));
+        }
         if !self.plain.is_empty() {
             held = held.min(self.plain.undecided(bytes));
         }
@@ -689,7 +757,7 @@ impl Redactor {
 
     /// Whether it hides anything.
     pub fn is_empty(&self) -> bool {
-        self.automaton.is_none() && self.tokens.is_none() && self.pieces.is_empty() && self.plain.is_empty()
+        self.automaton.is_none() && self.tokens.is_none() && self.pieces.is_empty() && self.plain.is_empty() && !self.shapes
     }
 
     /// What to hide in `bytes`, in order and apart. `text`: `bytes` is
@@ -704,6 +772,7 @@ impl Redactor {
                     end: found.end(),
                     replacement: &self.replacements[found.pattern().as_usize()],
                     follow: None,
+                    code: None,
                 })
                 .collect(),
             None => Vec::new(),
@@ -719,6 +788,7 @@ impl Redactor {
                         end,
                         replacement: &self.token_replacements[found.pattern().as_usize()],
                         follow: None,
+                        code: None,
                     });
                 }
             }
@@ -737,6 +807,21 @@ impl Redactor {
             }
         }
         spans.extend(runs);
+        for span in &mut spans {
+            if let Some(&at) = self.code_marks.get(&(span.replacement.as_ptr() as usize)) {
+                let (kind, code) = &self.codes[at];
+                span.code = Some(CodeSeen { kind: *kind, token: code.clone() });
+            }
+        }
+        if self.shapes {
+            spans.extend(codes::find(bytes).into_iter().map(|found| Span {
+                start: found.start,
+                end: found.end,
+                replacement: found.kind.hidden(),
+                follow: None,
+                code: found.token.map(|token| CodeSeen { kind: found.kind, token }),
+            }));
+        }
         if text {
             for span in &mut spans {
                 while span.start > 0 && bytes[span.start] & 0xC0 == 0x80 {
@@ -752,6 +837,9 @@ impl Redactor {
         for span in spans {
             match merged.last_mut() {
                 Some(last) if span.start < last.end => {
+                    if last.code.is_none() {
+                        last.code = span.code;
+                    }
                     if span.end > last.end {
                         last.end = span.end;
                         last.follow = span.follow;
@@ -811,7 +899,8 @@ impl Redactor {
         }
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
-        for span in spans {
+        for mut span in spans {
+            self.tell(&mut span);
             out.push_str(&text[last..span.start]);
             out.push_str(span.replacement);
             if lines {
@@ -850,13 +939,21 @@ impl Redactor {
         }
         let mut out = Vec::with_capacity(bytes.len());
         let mut last = 0;
-        for span in spans {
+        for mut span in spans {
+            self.tell(&mut span);
             out.extend_from_slice(&bytes[last..span.start]);
             out.extend_from_slice(span.replacement.as_bytes());
             last = span.end;
         }
         out.extend_from_slice(&bytes[last..]);
         Cow::Owned(out)
+    }
+
+    /// Tells the hook (`on_code`) of the code `span` hides, if it hides one.
+    fn tell(&self, span: &mut Span<'_>) {
+        if let (Some(hook), Some(code)) = (&self.on_code, span.code.take()) {
+            hook(code);
+        }
     }
 
     /// The text parts of a tool result, and every string in its details.
@@ -1668,10 +1765,11 @@ impl StreamRedactor {
         let mut out = Vec::new();
         let mut last = 0;
         let mut follow = None;
-        for span in self.redactor.spans(&self.pending, text, self.before) {
+        for mut span in self.redactor.spans(&self.pending, text, self.before) {
             if span.start >= cut {
                 break;
             }
+            self.redactor.tell(&mut span);
             out.extend_from_slice(&self.pending[last..span.start]);
             out.extend_from_slice(span.replacement.as_bytes());
             if let Some(found) = span.follow {
@@ -2187,7 +2285,7 @@ mod tests {
             entry(&variable("AWS", "AWS_SECRET_ACCESS_KEY", KEY)),
             entry(&variable("Bank", "PIN", "123456")),
         ];
-        let (fast, each) = (Redactor::build(values.clone()), Redactor::build_with(values, Search::EachForm));
+        let (fast, each) = (Redactor::build(values.clone()), Redactor::build_with(values, Arc::default(), Search::EachForm));
         assert!(fast.automaton.is_some() && each.automaton.is_none() && each.tokens.is_none());
         let percent = KEY.replace('/', "%2F").replace('+', "%2B");
         let hex: String = KEY.bytes().map(|byte| format!("{byte:02x}")).collect();

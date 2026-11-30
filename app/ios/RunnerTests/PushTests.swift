@@ -143,6 +143,19 @@ struct PushTests {
     #expect(older.target.map(claktory: "e1")["alertId"] as? String == "")
   }
 
+  /// The account page's request: a tap opens Needs you at its card, as the
+  /// app reads "accountApprovalId"; without it a tap only opened the app.
+  @Test func anAccountPageRequestsPushNamesIt() throws {
+    var json = Self.notice(ctr: 1, sentAt: 0)
+    json["kind"] = "needs_you"
+    json["target"] = ["agent": "", "pipe": "", "chat": "", "seq": 0, "account_approval": "ap3"]
+    let notice = try #require(PushOpener.notice(json))
+    #expect(notice.target.accountApproval == "ap3")
+    #expect(notice.target.map(claktory: "e1")["accountApprovalId"] as? String == "ap3")
+    let older = try #require(PushOpener.notice(Self.notice(ctr: 1, sentAt: 0)))
+    #expect(older.target.map(claktory: "e1")["accountApprovalId"] as? String == "")
+  }
+
   /// What waited out quiet hours (#364 O3): a Needs-you push about no one
   /// thing; the app opens Needs you, as it reads "kind".
   @Test func aNeedsYouPushAboutNoOneThingSaysItsKind() throws {

@@ -159,15 +159,24 @@ fn word(state: &DoorState) -> &'static str {
     }
 }
 
-/// Writes the door's state into `door-state` in the home, whole and only
-/// this user's, when it isn't what it says already.
+/// Writes the door's state into `door-state` in the home, and this
+/// Claktory's endpoint into `remote/endpoint` beside its key, each whole
+/// and only this user's, when it isn't what it says already: what whoever
+/// set the org Claktory up reads from the outside, the endpoint from where
+/// agents' commands can't write.
 fn say_state(factory: &Factory) {
-    let path = factory.home.root().join("door-state");
-    let word = word(&state(factory));
-    if std::fs::read_to_string(&path).is_ok_and(|said| said == word) {
+    if let Ok(key) = crate::remote::secret_key(&factory.home) {
+        say(&factory.home.root().join("remote").join("endpoint"), &key.public().to_string(), "its endpoint");
+    }
+    say(&factory.home.root().join("door-state"), word(&state(factory)), "the door's state");
+}
+
+/// Writes `word` into `path`, whole, unless it says it already.
+fn say(path: &std::path::Path, word: &str, what: &str) {
+    if std::fs::read_to_string(path).is_ok_and(|said| said == word) {
         return;
     }
-    let fresh = path.with_file_name(format!(".door-state.{}", std::process::id()));
+    let fresh = path.with_file_name(format!(".{}.{}", path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default(), std::process::id()));
     let _ = std::fs::remove_file(&fresh);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -177,9 +186,9 @@ fn say_state(factory: &Factory) {
         std::io::Write::write_all(&mut file, word.as_bytes())?;
         file.sync_all()
     });
-    if let Err(error) = written.and_then(|()| std::fs::rename(&fresh, &path)) {
+    if let Err(error) = written.and_then(|()| std::fs::rename(&fresh, path)) {
         let _ = std::fs::remove_file(&fresh);
-        tracing::warn!(%error, "could not write the door's state");
+        tracing::warn!(%error, "could not write {what}");
     }
 }
 
@@ -250,6 +259,7 @@ pub fn claim_held_for_tests(factory: &Factory) -> bool {
 /// What's in force changed: the lists go again.
 pub(crate) fn changed(factory: &Factory) {
     factory.org.door.changed.notify_one();
+    super::requests::changed(factory);
 }
 
 struct Row {
@@ -286,6 +296,10 @@ fn lists(factory: &Factory) -> Option<Lists> {
     let here = membership.publisher;
     let mut endpoints: BTreeSet<String> = crate::link::admitted_endpoints(factory).iter().map(Key::hex).collect();
     endpoints.insert(here.hex());
+    // Its hosts reach it through the organization's relays: those its
+    // bootstrap named while they may still join, and those it holds.
+    endpoints.extend(named_hosts(factory));
+    endpoints.extend(factory.computers.host_keys(factory));
     let documents = feed::documents(factory);
     let at_home = Scope::Place(Place::Claktory(here));
     let mut admission = documents
@@ -330,6 +344,15 @@ fn lists(factory: &Factory) -> Option<Lists> {
         places,
         waiting,
     })
+}
+
+/// The hosts the bootstrap named that may still join: one that joined is
+/// listed while it's held, and not once it's removed.
+fn named_hosts(factory: &Factory) -> Vec<String> {
+    let db = factory.store.db();
+    let Ok(mut statement) = db.prepare("SELECT key FROM org_hosts_named WHERE joined IS NULL AND until >= ?1") else { return Vec::new() };
+    let Ok(keys) = statement.query_map([crate::transcript::now_ms() / 1000], |row| row.get::<_, String>(0)) else { return Vec::new() };
+    keys.flatten().collect()
 }
 
 /// Every admitted device's signed places, by its endpoint: None while the
@@ -437,6 +460,8 @@ async fn push(factory: &Arc<Factory>, client: &reqwest::Client, lists: &Lists) -
             if let Err(error) = taken {
                 return Pushed::Failed(error.to_string());
             }
+            // Its notices wait for an admin in Needs you.
+            super::requests::changed(factory);
             if held {
                 // The door has pinned the organization's key: it takes no
                 // claim again, and none is kept.

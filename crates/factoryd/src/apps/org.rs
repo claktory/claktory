@@ -275,10 +275,10 @@ async fn answered(factory: &Arc<Factory>, asked: wire::OrgAsk) -> Result<Answer,
         Ask::DecideDevice(decide) => {
             let driver = writer(driver)?;
             org_only(&spec)?;
-            needs(factory, &spec, &at, &driver, OrgPiece::Devices, Access::Write)?;
-            crate::org::enroll::decide(factory, &decide.id, decide.approve).await?;
-            let subject = format!("{} {}", if decide.approve { "let in" } else { "turned away" }, decide.id);
-            history(factory, &at, &driver, "decide-device", &subject, &[Permission::Org(OrgPiece::Devices, Access::Write)]);
+            given(&spec, OrgPiece::Devices, Access::Write)?;
+            let decider = crate::org::requests::Decider { who: &driver.who, on: driver.device.clone() };
+            decide_device(factory, &driver.who, &decide.id, decide.approve, &decider).await?;
+            history(factory, &at, &driver, "decide-device", &decided_subject(&decide.id, decide.approve), &[DECIDE_DEVICE]);
             let what = if decide.approve { "Let in" } else { "Turned away" };
             note(factory, &driver, &format!("org:device:{}", decide.id), &format!("{what} a device waiting for the organization"));
             Ok(Answer::Decided(wire::OrgNothing {}))
@@ -323,12 +323,124 @@ async fn answered(factory: &Arc<Factory>, asked: wire::OrgAsk) -> Result<Answer,
             tracing::info!(app = %driver.app, driver = %driver.who, "the organization's door has a new grant");
             Ok(Answer::DoorSet(wire::OrgNothing {}))
         }
+        Ask::Pulled(asked) => {
+            let driver = driver.ok_or(Refusal::NoDriver)?;
+            org_only(&spec)?;
+            pulled(factory, &spec, &at, &driver, &asked.topic, &asked.scope)
+        }
         Ask::Release(_) => {
             let driver = driver.ok_or(Refusal::NoDriver)?;
             org_only(&spec)?;
             needs(factory, &spec, &at, &driver, OrgPiece::Updates, Access::Read)?;
             let latest = factory.lock().latest_release.version.clone();
             Ok(if latest.is_empty() { none() } else { Answer::Release(latest) })
+        }
+        Ask::Deploy(asked) => {
+            let driver = writer(driver)?;
+            org_only(&spec)?;
+            needs(factory, &spec, &at, &driver, OrgPiece::Deploy, Access::Write)?;
+            // A deploy lets a new Claktory into the organization (and the
+            // chat Claktory's visitors are the admins): a person's
+            // decision alone, made in a view on their device, never an
+            // agent's or a tool's.
+            let person = feed::membership(factory).is_some_and(|membership| feed::is_a_person(&driver.who, &membership.org));
+            if !person || driver.device.is_none() {
+                return Err(Refusal::NotGranted("only a person deploys the organization's Claktories, from their device".to_owned()));
+            }
+            let role = match wire::OrgDeployRole::try_from(asked.role) {
+                Ok(wire::OrgDeployRole::Member) => claktory_link::deploy::Deploys::Member,
+                Ok(wire::OrgDeployRole::Chat) => claktory_link::deploy::Deploys::Chat,
+                Err(_) => return Err(Refusal::Invalid("That isn't a kind of Claktory: member or chat.".to_owned())),
+            };
+            let id = crate::org::deploy::deploy(factory, &driver.who, &asked.name, &asked.size, &asked.host, role).map_err(|refused| {
+                match refused {
+                    crate::org::deploy::Refused::NotHere => Refusal::NotHere,
+                    crate::org::deploy::Refused::Locked => Refusal::Locked,
+                    crate::org::deploy::Refused::Invalid(why) => Refusal::Invalid(why),
+                }
+            })?;
+            let role_name = crate::org::bootstrap::role_name(role);
+            let subject = format!("{} ({role_name}) on {}", asked.name.trim(), asked.host);
+            history(factory, &at, &driver, "deploy", &subject, &[Permission::Org(OrgPiece::Deploy, Access::Write)]);
+            note(factory, &driver, &format!("org:deploy:{id}"), &format!("Deployed {} for the organization", asked.name.trim()));
+            Ok(Answer::Deploying(id))
+        }
+        Ask::Deploys(_) => {
+            let driver = driver.ok_or(Refusal::NoDriver)?;
+            org_only(&spec)?;
+            needs(factory, &spec, &at, &driver, OrgPiece::Deploy, Access::Read)?;
+            use crate::org::deploy::State;
+            let deploys = crate::org::deploy::deploys(factory)
+                .into_iter()
+                .map(|deploying| wire::OrgDeploying {
+                    id: deploying.id,
+                    name: deploying.name,
+                    host: deploying.host,
+                    role: match deploying.role {
+                        claktory_link::deploy::Deploys::Member => wire::OrgDeployRole::Member,
+                        claktory_link::deploy::Deploys::Chat => wire::OrgDeployRole::Chat,
+                    }
+                    .into(),
+                    state: match deploying.state {
+                        State::Asking => wire::OrgDeployState::Asking,
+                        State::Started => wire::OrgDeployState::Started,
+                        State::Joined => wire::OrgDeployState::Joined,
+                        State::Failed => wire::OrgDeployState::Failed,
+                    }
+                    .into(),
+                    why: deploying.why,
+                    at: deploying.at,
+                })
+                .collect();
+            Ok(Answer::Deploys(wire::OrgDeployList { deploys }))
+        }
+    }
+}
+
+/// What deciding on a waiting device needs, wherever it's decided.
+const DECIDE_DEVICE: Permission = Permission::Org(OrgPiece::Devices, Access::Write);
+
+fn decided_subject(device: &str, approve: bool) -> String {
+    format!("{} {device}", if approve { "let in" } else { "turned away" })
+}
+
+/// A decision on the waiting device `device` (hex) by `who`: the one path
+/// for the org app's decide-device and for Needs you's DecideOrgRequest,
+/// with its one check that `who` holds org.devices.write here, made at the
+/// time. Kept as dealt with for History, with where it was decided.
+pub(crate) async fn decide_device(
+    factory: &Arc<Factory>,
+    who: &Principal,
+    device: &str,
+    approve: bool,
+    decider: &crate::org::requests::Decider<'_>,
+) -> Result<(), Refusal> {
+    let here = crate::link::here(factory).ok_or_else(|| Refusal::Failed("This Claktory has no key yet.".to_owned()))?;
+    if !crate::grants::holds(factory, who, DECIDE_DEVICE, &Place::Claktory(here)) {
+        return Err(Refusal::NotGranted(DECIDE_DEVICE.name()));
+    }
+    let request = crate::org::requests::of_device(factory, device);
+    crate::org::enroll::decide(factory, device, approve).await?;
+    if let Some(request) = request {
+        let outcome = if approve { crate::org::requests::Outcome::Allowed } else { crate::org::requests::Outcome::Denied };
+        crate::org::requests::keep(factory, &request, outcome, decider);
+    }
+    Ok(())
+}
+
+impl Refusal {
+    /// The error a person's request is answered with for it.
+    pub(crate) fn answer(self) -> (v1::ErrorCode, String) {
+        match self {
+            Refusal::NotGranted(_) | Refusal::NoDriver => {
+                let (code, text) = crate::grants::not_granted();
+                (code, text.to_owned())
+            }
+            Refusal::Invalid(why) => (v1::ErrorCode::InvalidRequest, why),
+            Refusal::Stale(_) => (v1::ErrorCode::InvalidRequest, "That changed meanwhile. Try again.".to_owned()),
+            Refusal::NotHere => (v1::ErrorCode::InvalidRequest, "Only the organization's own Claktory does that.".to_owned()),
+            Refusal::Locked => (v1::ErrorCode::VaultLocked, "The vault is locked.".to_owned()),
+            Refusal::Failed(why) => (v1::ErrorCode::Internal, why),
         }
     }
 }
@@ -388,6 +500,11 @@ fn writer(driver: Option<Driver>) -> Result<Driver, Refusal> {
 
 fn org_only(spec: &OrgSpec) -> Result<(), Refusal> {
     if spec.role == OrgRole::Org { Ok(()) } else { Err(Refusal::NotHere) }
+}
+
+/// The app's manifest was given `piece` (`[org] pieces`).
+fn given(spec: &OrgSpec, piece: OrgPiece, access: Access) -> Result<(), Refusal> {
+    if spec.pieces.contains(&piece) { Ok(()) } else { Err(Refusal::NotGranted(Permission::Org(piece, access).name())) }
 }
 
 /// The app was given `piece`, and the driver holds its `access` here.
@@ -458,6 +575,39 @@ fn read(factory: &Factory, spec: &OrgSpec, at: &Places, driver: &Driver, topic: 
         fields.retain(|field, _| readable(field));
     }
     Ok(Answer::Document(wire::OrgDocument { version: document.version, body: body.to_string() }))
+}
+
+/// Where each of the organization's Claktories stands with the latest
+/// `topic` for `scope` (15): read as `read` reads it, and the directory's,
+/// since it names the organization's Claktories.
+fn pulled(factory: &Factory, spec: &OrgSpec, at: &Places, driver: &Driver, topic: &str, scope: &str) -> Result<Answer, Refusal> {
+    let Answer::Document(_) = read(factory, spec, at, driver, topic, scope)? else { return Ok(none()) };
+    needs(factory, spec, at, driver, OrgPiece::Deploy, Access::Read)?;
+    let scope: Scope = scope.parse().map_err(|_| Refusal::Invalid(format!("\"{scope}\" isn't a scope.")))?;
+    let found = feed::documents(factory).into_iter().find(|document| document.topic == topic && document.scope == scope);
+    let Some(document) = found else { return Ok(none()) };
+    let every = feed::EVERY.as_secs();
+    let now = crate::transcript::now_ms() / 1000;
+    let mut claktories: Vec<wire::OrgPulled> = feed::standing(factory, topic, &scope)
+        .into_iter()
+        .map(|standing| wire::OrgPulled {
+            behind: is_behind(standing.holds, document.version, document.iat.max(standing.seen_at), now, every),
+            claktory: standing.claktory,
+            holds: standing.holds,
+            seen_at: standing.seen_at,
+        })
+        .collect();
+    claktories.sort_by(|a, b| a.claktory.cmp(&b.claktory));
+    claktories.dedup_by(|a, b| a.claktory == b.claktory);
+    Ok(Answer::Pulled(wire::OrgPulledList { current: document.version, signed_at: document.iat, every, claktories }))
+}
+
+/// A Claktory holding `holds` of a document at `current` is behind once a
+/// whole pull interval (`every` seconds) has passed `since` (the later of
+/// the document's signing and its last pull) and it still doesn't hold it:
+/// one that's online is nudged and pulls within seconds, so it never shows.
+fn is_behind(holds: u64, current: u64, since: i64, now: i64, every: u64) -> bool {
+    holds < current && now.saturating_sub(since) > i64::try_from(every).unwrap_or(i64::MAX)
 }
 
 fn publish(factory: &Arc<Factory>, spec: &OrgSpec, at: &Places, driver: &Driver, asked: wire::OrgPublish) -> Result<u64, Refusal> {
@@ -573,5 +723,19 @@ mod tests {
         assert_eq!(changed_fields(&before, &after), ["devices", "pipes", "up"]);
         assert!(changed_fields(&before, &before).is_empty());
         assert_eq!(changed_fields(&serde_json::Value::Null, &json!({"outside": true})), ["outside"]);
+    }
+
+    #[test]
+    fn a_claktory_is_behind_once_a_whole_pull_interval_passed_without_the_document() {
+        let signed = 1_800_000_000;
+        assert!(!is_behind(3, 4, signed, signed + 600, 600), "an interval to the second isn't past it");
+        assert!(is_behind(3, 4, signed, signed + 601, 600));
+        assert!(is_behind(0, 4, signed, signed + 601, 600), "never pulled: since the signing");
+        assert!(!is_behind(4, 4, signed, signed + 10_000, 600), "holding it");
+        assert!(!is_behind(5, 4, signed, signed + 10_000, 600), "holding more");
+        // Pulled since the signing without it: counted from that pull.
+        assert!(!is_behind(3, 4, signed + 500, signed + 1000, 600));
+        assert!(is_behind(3, 4, signed + 500, signed + 1101, 600));
+        assert!(!is_behind(3, 4, i64::MAX, 0, 600), "a clock behind a pull's time");
     }
 }

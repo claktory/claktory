@@ -13,7 +13,7 @@
 //! the tool there, and a call says why it can't.
 
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use factory_agent::images::{ImageFailure, ImageRequest};
@@ -215,24 +215,48 @@ fn chosen(size: Option<&str>, quality: Option<&str>) -> String {
 }
 
 /// Saves the image in the agent's folder, `images/<today>/`, under a name
-/// no other image there has.
+/// no other image there has. The folder is opened one name at a time from
+/// Claktory's home, never through a symbolic link, and the image made in
+/// the folder held open, so a link an agent put on the way never sends it
+/// somewhere its commands can't write.
 async fn save(factory: &Factory, agent: &str, extension: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let root = factory.home.root().to_path_buf();
     let dir = factory.home.agent_dir(agent).join("images").join(crate::uploads::today());
+    let extension = extension.to_owned();
+    let bytes = bytes.to_vec();
+    tokio::task::spawn_blocking(move || save_in(&root, &dir, &extension, &bytes))
+        .await
+        .map_err(|error| format!("The image was made, but couldn't be saved: {error}."))?
+}
+
+fn save_in(root: &Path, dir: &Path, extension: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     let failed = |error: std::io::Error| format!("The image was made, but couldn't be saved in {}: {error}.", dir.display());
-    tokio::fs::create_dir_all(&dir).await.map_err(failed)?;
+    #[cfg(unix)]
+    let held = crate::browser_host::downloads::real_folder(root, dir).map_err(|_| {
+        format!("The image was made, but couldn't be saved in {}: a folder on the way is a link, or can't be made.", dir.display())
+    })?;
+    // Windows contains no agent's commands yet: the folder as it is.
+    #[cfg(windows)]
+    let held = {
+        let _ = root;
+        std::fs::create_dir_all(dir).map_err(failed)?;
+        dir.to_path_buf()
+    };
     let stamp = crate::transcript::local_time(crate::transcript::now_ms(), "%H%M%S");
     for count in 1..100 {
         let name = if count == 1 { format!("image-{stamp}.{extension}") } else { format!("image-{stamp}-{count}.{extension}") };
-        let path = dir.join(name);
-        let file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&path).await;
-        let mut file = match file {
+        #[cfg(unix)]
+        let made = crate::browser_host::downloads::create_in(&held, &name);
+        #[cfg(windows)]
+        let made = std::fs::OpenOptions::new().write(true).create_new(true).open(held.join(&name));
+        let mut file = match made {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(failed(error)),
         };
-        tokio::io::AsyncWriteExt::write_all(&mut file, bytes).await.map_err(failed)?;
-        tokio::io::AsyncWriteExt::flush(&mut file).await.map_err(failed)?;
-        return Ok(path);
+        std::io::Write::write_all(&mut file, bytes).map_err(failed)?;
+        std::io::Write::flush(&mut file).map_err(failed)?;
+        return Ok(dir.join(name));
     }
     Err(failed(std::io::Error::other("no free name")))
 }

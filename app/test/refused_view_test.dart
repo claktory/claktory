@@ -266,7 +266,10 @@ void main() {
         null,
       ),
     );
-    await tester.tap(find.text('Copy').first);
+    final copy = find.text('Copy').first;
+    await tester.ensureVisible(copy);
+    await pumpFrames(tester);
+    await tester.tap(copy);
     await pumpFrames(tester);
     expect(copied, [signIn]);
   });

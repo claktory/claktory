@@ -16,7 +16,7 @@ use crate::doc::{self, Gives, Hold, Signed};
 use crate::edit::{self, Failure};
 use crate::tools::PIECES;
 use crate::topics::{Access, Piece, Topic};
-use crate::{CATALOG, Host, Level, Membership, OrgError, Role};
+use crate::{CATALOG, DeployRole, DeployState, Host, Level, Membership, OrgError, Role};
 
 pub const MAIN: &str = "main";
 
@@ -174,6 +174,10 @@ struct Read {
     waiting: Option<Vec<crate::WaitingDevice>>,
     /// Each Claktory's grants, by its endpoint.
     place_grants: BTreeMap<String, Value>,
+    /// The Claktories the latest people hasn't reached yet.
+    people_behind: Vec<Value>,
+    /// The Claktories deployed from here, newest first.
+    deploys: Vec<crate::Deploying>,
 }
 
 fn body(host: &mut impl Host, topic: Topic, scope: &str) -> Option<Value> {
@@ -206,7 +210,70 @@ fn read_all(host: &mut impl Host, membership: Membership) -> Read {
             }
         }
     }
-    Read { membership, access, name, directory, people, admission, org_grants, agents, waiting, place_grants }
+    let people_behind = if access.reads(Piece::People) && access.reads(Piece::Deploy) {
+        not_reached(host, directory.as_ref(), Topic::People, "*", None)
+    } else {
+        Vec::new()
+    };
+    let deploys = if access.reads(Piece::Deploy) { host.deploys().unwrap_or_default() } else { Vec::new() };
+    Read { membership, access, name, directory, people, admission, org_grants, agents, waiting, place_grants, people_behind, deploys }
+}
+
+/// The Claktories the latest `topic` for `scope` hasn't reached yet (only
+/// `only`, if given), as rows of a not-reached list: each named as the
+/// directory lists it, with when it last pulled. Empty when every one has
+/// it, or the driver may not see where they stand.
+fn not_reached(host: &mut impl Host, directory: Option<&Value>, topic: Topic, scope: &str, only: Option<&str>) -> Vec<Value> {
+    let pulled = match host.pulled(topic.name(), scope) {
+        Ok(Some(pulled)) => pulled,
+        Ok(None) | Err(OrgError::NotGranted(_)) => return Vec::new(),
+        Err(error) => {
+            host.log(Level::Warn, &format!("Couldn't read where the Claktories stand with {} for {scope}: {error:?}", topic.name()));
+            return Vec::new();
+        }
+    };
+    let now = i64::try_from(host.now()).unwrap_or(i64::MAX);
+    let places = directory.map(doc::places).unwrap_or_default();
+    pulled
+        .claktories
+        .iter()
+        .filter(|one| one.behind && only.is_none_or(|only| one.claktory == only))
+        .filter_map(|one| {
+            let name = &places.iter().find(|place| place.id == one.claktory)?.name;
+            let when = match one.seen_at {
+                Some(at) => format!("Last checked in {}", ago(now, at)),
+                None => "Hasn't connected yet".to_owned(),
+            };
+            Some(json!({"line": format!("This change hasn't reached {name}"), "when": when}))
+        })
+        .collect()
+}
+
+/// How long ago `at` was, from `now` (unix seconds), as the app's own
+/// ages read: "just now", "5 min ago", "3 h ago", "2 days ago".
+pub(crate) fn ago(now: i64, at: i64) -> String {
+    let seconds = now.saturating_sub(at).max(0);
+    match seconds {
+        0..60 => "just now".to_owned(),
+        60..3600 => format!("{} min ago", seconds / 60),
+        3600..86_400 => format!("{} h ago", seconds / 3600),
+        86_400..172_800 => "1 day ago".to_owned(),
+        _ => format!("{} days ago", seconds / 86_400),
+    }
+}
+
+/// The not-reached list `rows` at /org/`key`, its components named from
+/// `key`, at the end of `group`.
+fn not_reached_list(scene: &mut Scene, key: &str, rows: Vec<Value>, group: &mut Vec<String>) {
+    if rows.is_empty() {
+        return;
+    }
+    scene.org.insert(key.into(), json!(rows));
+    scene.add(text(&format!("{key}_line"), bound("line"), "body"));
+    scene.add(text(&format!("{key}_when"), bound("when"), "caption"));
+    scene.add(column(&format!("{key}_row"), vec![format!("{key}_line"), format!("{key}_when")]));
+    scene.add(template(&format!("{key}_list"), &format!("{key}_row"), &format!("/org/{key}")));
+    group.push(format!("{key}_list"));
 }
 
 // ---- Components ----
@@ -480,6 +547,7 @@ fn people_tab(scene: &mut Scene, open: &View, read: &Read) -> String {
         scene.add(row("p_row", cells));
         scene.add(template("p_list", "p_row", "/org/people"));
         group.push("p_list".into());
+        not_reached_list(scene, "people_behind", read.people_behind.clone(), &mut group);
         scene.note(open, "people", &mut group);
         card(scene, "people", group, &mut children);
 
@@ -694,7 +762,7 @@ fn claktories_tab(host: &mut impl Host, scene: &mut Scene, open: &mut View, read
         let tag = match (place.archived, place.role.as_str()) {
             (true, _) => "Archived",
             (false, "org") => "Organization",
-            (false, "chat") => "Chats",
+            (false, "chat") => "Groups",
             (false, _) => "",
         };
         let entry = json!({"id": place.id, "name": place.name, "line": line.join(" · "), "tag": tag});
@@ -729,20 +797,108 @@ fn claktories_tab(host: &mut impl Host, scene: &mut Scene, open: &mut View, read
         children.push("no_places".into());
     }
     if read.access.writes(Piece::Deploy) {
+        let has_chat = read.directory.as_ref().and_then(crate::chat::place_in).is_some();
         let mut group = vec!["add_h".to_owned(), "add_about".to_owned()];
         scene.add(text("add_h", "Add a Claktory", "heading"));
         scene.add(text("add_about", "Add a Claktory that's already running to this organization, by its name and key. Its key is in its Settings → Devices.", "caption"));
         scene.form.insert("new_name".into(), json!(""));
         scene.form.insert("new_key".into(), json!(""));
+        scene.form.insert("new_chat".into(), json!(false));
         scene.add(json!({"id": "add_name", "component": "TextField", "label": "Name", "value": bound("/form/new_name"), "placeholder": "Sales"}));
         scene.add(json!({"id": "add_key", "component": "TextField", "label": "Key", "value": bound("/form/new_key"), "placeholder": "64 characters, 0–9 and a–f"}));
-        scene.extend(button("add_claktory", "Add", "default", action("add_claktory", json!({"name": bound("/form/new_name"), "key": bound("/form/new_key")}))));
-        group.extend(["add_name".to_owned(), "add_key".to_owned(), "add_claktory".to_owned()]);
+        group.extend(["add_name".to_owned(), "add_key".to_owned()]);
+        if !has_chat {
+            scene.add(json!({"id": "add_chat", "component": "CheckBox", "label": format!("Run {}'s groups on it", read.name),
+                "value": bound("/form/new_chat")}));
+            scene.add(text("add_chat_about", format!("{}'s admins can read every group in it.", read.name), "caption"));
+            group.extend(["add_chat".to_owned(), "add_chat_about".to_owned()]);
+        }
+        scene.extend(button("add_claktory", "Add", "default", action("add_claktory", json!({"name": bound("/form/new_name"), "key": bound("/form/new_key"), "chat": bound("/form/new_chat")}))));
+        group.push("add_claktory".to_owned());
         scene.note(open, "add", &mut group);
         card(scene, "add", group, &mut children);
+        deploy_card(scene, open, read, has_chat, &mut children);
     }
+    deploys_list(host, scene, read, &mut children);
     scene.add(column("claktories_tab", children));
     "claktories_tab".into()
+}
+
+/// Whether a chat Claktory is on its way from here.
+fn chat_on_its_way(read: &Read) -> bool {
+    read.deploys.iter().any(|one| one.role == DeployRole::Chat && matches!(one.state, DeployState::Asking | DeployState::Started))
+}
+
+/// The person starts a new Claktory on one of the organization's hosts.
+fn deploy_card(scene: &mut Scene, open: &View, read: &Read, has_chat: bool, children: &mut Vec<String>) {
+    let mut group = vec!["deploy_h".to_owned(), "deploy_about".to_owned()];
+    scene.add(text("deploy_h", "Start a new Claktory", "heading"));
+    scene.add(text("deploy_about", format!("Starts a new Claktory on one of {}'s hosts. It joins the organization once it's running.", read.name), "caption"));
+    scene.form.insert("deploy_name".into(), json!(""));
+    scene.form.insert("deploy_host".into(), json!(""));
+    scene.form.insert("deploy_size".into(), json!(["standard"]));
+    scene.form.insert("deploy_chat".into(), json!(false));
+    scene.add(json!({"id": "deploy_name", "component": "TextField", "label": "Name", "value": bound("/form/deploy_name"), "placeholder": "Sales"}));
+    scene.add(json!({"id": "deploy_host", "component": "TextField", "label": "Host", "value": bound("/form/deploy_host"), "placeholder": "Its name in Computers"}));
+    let sizes = [("light", "Light"), ("standard", "Standard"), ("large", "Large")].map(|(value, label)| json!({"label": label, "value": value}));
+    scene.add(json!({"id": "deploy_size", "component": "ChoicePicker", "label": "Size", "options": sizes, "value": bound("/form/deploy_size"),
+        "variant": "mutuallyExclusive", "displayStyle": "chips"}));
+    group.extend(["deploy_name".to_owned(), "deploy_host".to_owned(), "deploy_size".to_owned()]);
+    if !has_chat && !chat_on_its_way(read) {
+        scene.add(json!({"id": "deploy_chat", "component": "CheckBox", "label": format!("Run {}'s groups on it", read.name),
+            "value": bound("/form/deploy_chat")}));
+        scene.add(text("deploy_chat_about", format!("{}'s admins can read every group in it.", read.name), "caption"));
+        group.extend(["deploy_chat".to_owned(), "deploy_chat_about".to_owned()]);
+    }
+    let context = json!({"name": bound("/form/deploy_name"), "host": bound("/form/deploy_host"), "size": bound("/form/deploy_size"), "chat": bound("/form/deploy_chat")});
+    scene.extend(button("deploy_claktory", "Start", "default", action("deploy_claktory", context)));
+    group.push("deploy_claktory".to_owned());
+    scene.note(open, "deploy", &mut group);
+    card(scene, "deploy", group, children);
+}
+
+/// The Claktories started from here, and where each is: the ones that
+/// didn't start apart, tagged in red.
+fn deploys_list(host: &mut impl Host, scene: &mut Scene, read: &Read, children: &mut Vec<String>) {
+    if read.deploys.is_empty() {
+        return;
+    }
+    let now = i64::try_from(host.now()).unwrap_or(i64::MAX);
+    let (mut going, mut failed) = (Vec::new(), Vec::new());
+    for one in &read.deploys {
+        let state = match one.state {
+            DeployState::Asking => "Asking its host",
+            DeployState::Started => "Starting",
+            DeployState::Joined => "Joined",
+            DeployState::Failed => "Didn't start",
+        };
+        let mut line = vec![format!("On {}", one.host)];
+        if one.role == DeployRole::Chat {
+            line.push(format!("{}'s groups", read.name));
+        }
+        line.push(ago(now, one.at));
+        if one.state == DeployState::Failed && !one.why.is_empty() {
+            line.push(one.why.clone());
+        }
+        let entry = json!({"id": one.id, "name": one.name, "state": state, "line": line.join(" · ")});
+        if one.state == DeployState::Failed { failed.push(entry) } else { going.push(entry) }
+    }
+    scene.add(text("deploys_h", "Started from here", "heading"));
+    children.push("deploys_h".to_owned());
+    for (list, tone, rows) in [("deploys", "muted", going), ("deploys_failed", "danger", failed)] {
+        if rows.is_empty() {
+            continue;
+        }
+        let row_id = format!("{list}_row");
+        scene.add(text(&format!("{list}_name"), bound("name"), "body"));
+        scene.add(tag(&format!("{list}_state"), bound("state"), tone));
+        scene.add(row(&format!("{list}_head"), vec![format!("{list}_name"), format!("{list}_state")]));
+        scene.add(text(&format!("{list}_line"), bound("line"), "caption"));
+        scene.add(column(&row_id, vec![format!("{list}_head"), format!("{list}_line")]));
+        scene.add(template(&format!("{list}_list"), &row_id, &format!("/org/{list}")));
+        scene.org.insert(list.into(), json!(rows));
+        children.push(format!("{list}_list"));
+    }
 }
 
 /// The owner and visitors of a place, by name.
@@ -864,6 +1020,10 @@ fn claktory_page(host: &mut impl Host, scene: &mut Scene, open: &View, read: &Re
                 group.push("visitor_pick".into());
                 group.push("visitor_add".into());
             }
+        }
+        if !is_org {
+            let rows = not_reached(host, read.directory.as_ref(), Topic::Grants, &scope, Some(&place.id));
+            not_reached_list(scene, "page_behind", rows, &mut group);
         }
         scene.note(open, "page_people", &mut group);
         card(scene, "page_people", group, &mut children);
@@ -1214,12 +1374,27 @@ pub fn act(host: &mut impl Host, open: &mut View, name: &str, context: &Value) {
         }
         "add_claktory" => {
             let key = text("key");
-            let result = edit::change(host, Topic::Directory, "*", |body| doc::add_place(body, &key, &text("name"), &membership.here));
+            let role = if context.get("chat").and_then(Value::as_bool) == Some(true) { "chat" } else { "member" };
+            let mut result = edit::change(host, Topic::Directory, "*", |body| doc::add_place(body, &key, &text("name"), role, &membership.here));
+            // Listing the chat Claktory gives the admins `visitor` there
+            // in the same action: its grants document, built afresh.
+            if role == "chat"
+                && let Ok(listed) = &result
+                && let Some(chat) = crate::chat::place_in(&listed.body)
+            {
+                result = edit::change(host, Topic::Grants, &chat, |body| Ok(body.clone()));
+            }
             if result.is_ok() {
                 open.page = doc::endpoint(&key).ok();
                 open.tab = Tab::Claktories;
             }
             ("add", result.map(drop))
+        }
+        "deploy_claktory" => {
+            let role = if context.get("chat").and_then(Value::as_bool) == Some(true) { DeployRole::Chat } else { DeployRole::Member };
+            let size = picked(context, "size").unwrap_or_else(|| "standard".to_owned());
+            open.tab = Tab::Claktories;
+            ("deploy", host.deploy(&text("name"), &size, &text("host"), role).map(drop).map_err(Failure::Org))
         }
         "edit_agent" => {
             let id = text("agent");

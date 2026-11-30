@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use claktory_link::Key;
+use claktory_link::deploy::Deploys;
+use claktory_link::document::Scope;
+use claktory_link::{Key, Place, Principal};
 use factory_protocol::v1::{self, client_message::Body as ClientRequest};
 use factoryd::Factory;
 use factoryd::config::Config;
@@ -39,6 +41,8 @@ async fn claktory_with(organizations: bool) -> (Arc<Factory>, Key, PathBuf, Sock
     std::fs::write(dir.join("home/config.json"), config.to_json(&dir.join("home")).expect("json")).expect("config");
     let (addr, factory) = start(&dir).await;
     factory.set_tunnel_online_wait(Duration::from_millis(100));
+    // A host's computer contains agents' commands, so joining does.
+    factoryd::sandbox::available_for_test(&factory);
     let (mut client, workspace, _) = Client::connect(addr).await;
     let mut view = View { workspace, ..View::default() };
     let relays = v1::SetRemoteAccess { relays: vec!["http://127.0.0.1:9/".into()], set_relays: true, ..Default::default() };
@@ -77,6 +81,10 @@ fn write(dir: &Path, file: &Value) -> PathBuf {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("0600");
     }
     path
+}
+
+fn admin(org: Key) -> Principal {
+    Principal::org_person("cto@urcompany.com", org).expect("a person")
 }
 
 fn read(path: &Path) -> Value {
@@ -276,7 +284,9 @@ async fn a_member_pulls_first_with_its_deploy_token_which_is_taken_once_and_eras
     factoryd::org::door::wake_for_tests(&org_claktory);
     says(&org_claktory, "none").await;
     let org_addresses = reached(&org_claktory).await;
-    let token = bootstrap::deploy_token_for_tests(&org_claktory, "Ana's Claktory", &["10.0.0.4:7600".to_owned()]).expect("a token");
+    let token =
+        bootstrap::deploy_token_for_tests(&org_claktory, "Ana's Claktory", Deploys::Member, &["10.0.0.4:7600".to_owned()], &admin(org))
+            .expect("a token");
     let member_file = |token: &str| {
         json!({"v": 1, "role": "member", "org": org.b64(), "org_claktory": org_endpoint.hex(),
             "addresses": org_addresses, "relays": [], "deploy_token": token})
@@ -325,12 +335,129 @@ async fn a_member_pulls_first_with_its_deploy_token_which_is_taken_once_and_eras
     // doesn't list it again.
     let mut directory = body(&org_claktory, "directory", "*");
     directory["places"].as_array_mut().unwrap().retain(|place| place["id"] != member_endpoint.hex());
-    feed::publish(&org_claktory, "directory", claktory_link::document::Scope::Everyone, directory.clone()).expect("removed");
+    feed::publish(&org_claktory, "directory", Scope::Everyone, directory.clone()).expect("removed");
     let answer = link::call(&member, org_endpoint, &[], &org_addresses, "feed.deploy", asked.as_bytes()).await.expect("an answer");
     assert_eq!(answer.header.code, "removed");
     assert_eq!(body(&org_claktory, "directory", "*"), directory, "the directory as the admin left it");
-    let forged = factoryd::org::bootstrap::deploy_token_for_tests(&other, "x", &[]);
+    let forged = factoryd::org::bootstrap::deploy_token_for_tests(&other, "x", Deploys::Member, &[], &admin(org));
     assert!(forged.is_err(), "only the organization's own Claktory makes them");
     let listed: Vec<Value> = body(&org_claktory, "directory", "*")["places"].as_array().unwrap().clone();
     assert!(!listed.iter().any(|place| place["id"] == other_endpoint.hex()), "{listed:?}");
+}
+
+/// An organization of two admins whose chat Claktory, deployed from a
+/// token `maker` made, started and was listed.
+struct ChatDeployed {
+    org_claktory: Arc<Factory>,
+    chat_endpoint: Key,
+    admins: Vec<String>,
+}
+
+async fn chat_deployed(maker: &str) -> ChatDeployed {
+    let (org_claktory, org_endpoint, _) = claktory().await;
+    let org = feed::found_for_tests(&org_claktory).expect("founded");
+    let org_addresses = reached(&org_claktory).await;
+    let org_place = format!("claktory:{}", org_endpoint.hex());
+    let admins = ["cto@urcompany.com", "bea@urcompany.com"];
+    let grants: Vec<Value> = admins
+        .iter()
+        .map(|email| json!({"who": Principal::org_person(email, org).unwrap().to_string(), "bundle": "admin", "place": org_place}))
+        .collect();
+    feed::publish(&org_claktory, "grants", Scope::Place(Place::Claktory(org_endpoint)), json!({"grants": grants})).expect("admins");
+    let directory = json!({"name": "Urcompany", "places": [
+        {"id": org_endpoint.hex(), "name": "Urcompany", "role": "org", "addresses": org_addresses, "archived": false}]});
+    feed::publish(&org_claktory, "directory", Scope::Everyone, directory).expect("directory");
+
+    let maker_of = |org: Key| Principal::org_person(maker, org).expect("a person");
+    let token = bootstrap::deploy_token_for_tests(&org_claktory, "Chat", Deploys::Chat, &[], &maker_of(org)).expect("a token");
+    let again = bootstrap::deploy_token_for_tests(&org_claktory, "Chat 2", Deploys::Chat, &[], &maker_of(org));
+    assert!(again.is_err_and(|why| why.contains("groups already run on another Claktory")), "one chat Claktory on its way at a time");
+    let chat_file = json!({"v": 1, "role": "chat", "org": org.b64(), "org_claktory": org_endpoint.hex(),
+        "addresses": org_addresses, "relays": [], "deploy_token": token});
+
+    let (chat, chat_endpoint, dir, addr) = claktory_with(false).await;
+    let path = write(&dir, &chat_file);
+    assert_eq!(bootstrap::check(&path), Ok("chat"));
+    bootstrap::at_start(&chat, Some(path)).await.expect("started from it");
+    let config: Value = serde_json::from_slice(&std::fs::read(chat.home().config_path()).expect("config")).expect("json");
+    assert_eq!((&config["org"]["enabled"], &config["rooms"]["host"]), (&json!(true), &json!(true)), "it hosts the rooms: {config}");
+    assert_eq!(status(&dir, addr).await["org"], json!({"role": "chat"}));
+
+    let mut listed = None;
+    for _ in 0..200 {
+        listed = factoryd::feed::bodies_for_tests(&org_claktory)
+            .into_iter()
+            .find(|(topic, scope, _)| topic == "directory" && scope == "*")
+            .and_then(|(_, _, body)| body["places"].as_array()?.iter().find(|place| place["id"] == chat_endpoint.hex()).cloned());
+        if listed.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(listed.as_ref().map(|place| &place["role"]), Some(&json!("chat")), "listed as the chat Claktory: {listed:?}");
+    let another = bootstrap::deploy_token_for_tests(&org_claktory, "Chat 2", Deploys::Chat, &[], &maker_of(org));
+    assert!(another.is_err_and(|why| why.contains("groups already run on another Claktory")), "at most one chat Claktory");
+
+    let admins = admins.iter().map(|email| Principal::org_person(email, org).unwrap().to_string()).collect();
+    ChatDeployed { org_claktory, chat_endpoint, admins }
+}
+
+/// Who holds `bundle` on the Claktory `at`, as the org Claktory's grants
+/// in force say.
+fn holders(factory: &Factory, at: Key, bundle: &str) -> Vec<String> {
+    let scope = format!("claktory:{}", at.hex());
+    let mut holders: Vec<String> = feed::bodies_for_tests(factory)
+        .into_iter()
+        .filter(|(topic, at, _)| topic == "grants" && *at == scope)
+        .flat_map(|(_, _, body)| body["grants"].as_array().cloned().unwrap_or_default())
+        .filter(|record| record["bundle"] == bundle)
+        .filter_map(|record| record["who"].as_str().map(str::to_owned))
+        .collect();
+    holders.sort();
+    holders
+}
+
+async fn not_due(factory: &Factory) -> bool {
+    for _ in 0..600 {
+        if !factoryd::org::chat::visitors_due_for_tests(factory) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_chat_claktory_hosts_the_rooms_is_listed_once_and_its_visitors_are_the_admins_once_the_org_app_answers() {
+    let ChatDeployed { org_claktory, chat_endpoint, admins, .. } = chat_deployed("cto@urcompany.com").await;
+
+    // No org app here yet: its visitors wait, and are tried again.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(factoryd::org::chat::visitors_due_for_tests(&org_claktory), "still due while the org app can't answer");
+    assert!(holders(&org_claktory, chat_endpoint, "visitor").is_empty());
+
+    let Some((host, manifest, wasm)) = crate::org_apps_e2e::built("org") else {
+        eprintln!("the rest skipped: set CLAKTORY_APPS_HOST_BIN and build apps/org for wasm32-wasip2 to run it");
+        return;
+    };
+    crate::org_apps_e2e::ship(&org_claktory, host, &manifest, &wasm, "org");
+    assert!(not_due(&org_claktory).await, "tried again until the org app built them");
+    let mut wanted = admins.clone();
+    wanted.sort();
+    assert_eq!(holders(&org_claktory, chat_endpoint, "visitor"), wanted, "both admins visit the chat Claktory");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_chat_claktorys_visitors_stop_being_due_once_the_admins_visit_or_its_maker_isnt_an_admin() {
+    let ChatDeployed { org_claktory, chat_endpoint, admins, .. } = chat_deployed("cto@urcompany.com").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(factoryd::org::chat::visitors_due_for_tests(&org_claktory), "due while the org app can't answer");
+    let place = format!("claktory:{}", chat_endpoint.hex());
+    let visitors: Vec<Value> = admins.iter().map(|who| json!({"who": who, "bundle": "visitor", "place": place})).collect();
+    feed::publish(&org_claktory, "grants", Scope::Place(Place::Claktory(chat_endpoint)), json!({"grants": visitors})).expect("visitors");
+    assert!(not_due(&org_claktory).await, "built by another change of grants: nothing left to do");
+
+    let ChatDeployed { org_claktory, chat_endpoint, .. } = chat_deployed("dan@urcompany.com").await;
+    assert!(not_due(&org_claktory).await, "made by someone who isn't an admin: left to an admin");
+    assert!(holders(&org_claktory, chat_endpoint, "visitor").is_empty());
 }

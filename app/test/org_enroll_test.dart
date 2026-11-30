@@ -339,14 +339,20 @@ void main() {
     expect(
       orgLinkFrom(
         'Your acme.com account works at (https://www.claktory.com) or '
-        '"https://acme.claktory.com/join", then https://beta.claktory.com.',
+        '"https://acme.claktory.com/join", then https://globex.claktory.com.',
       ).toString(),
       'https://acme.claktory.com/join',
       reason: 'a plain domain, a reserved name and the brackets passed over',
     );
     expect(
-      orgLinkFrom('Open acme.claktory.com\nthen beta.claktory.com.').toString(),
+      orgLinkFrom('Open acme.claktory.com\nthen globex.claktory.com.')
+          .toString(),
       'https://acme.claktory.com',
+    );
+    expect(
+      orgLinkFrom('Open globex.claktory.com\nthen acme.claktory.com.')
+          .toString(),
+      'https://globex.claktory.com',
     );
     expect(
       orgLinkFrom(

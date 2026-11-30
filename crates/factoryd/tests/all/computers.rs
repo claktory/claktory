@@ -472,6 +472,10 @@ async fn a_computer_on_an_older_version_keeps_working_and_shows_the_line_that_up
     assert_eq!(refused["error"]["error"], "unsupported", "{refused}");
     assert!(refused["error"]["why"].as_str().is_some_and(|why| why.contains("update it")), "{refused}");
 
+    std::fs::write(there.join("workspace/notes.md"), "worker fixture").expect("worker file");
+    let refused = call(&mut client, &mut view, "mei", "read_file", r#"{"path":"notes.md"}"#).await;
+    assert!(refused.contains("Update Claktory on that computer") && !refused.contains("worker fixture"), "{refused}");
+
     // What its worker says of its updating shows on it.
     factoryd::computers::worker_updating_for_test(&factory, "build-box", "v0.1.40", None);
     view.follow(&mut client, |view| computer(view, "build-box").is_some_and(|computer| computer.updating_to == "v0.1.40")).await;
@@ -747,11 +751,18 @@ async fn named_file_tools_read_on_the_owner_without_granting_cross_computer_writ
     let secret_path = worker_folder.join("ranged.txt");
     std::fs::write(&secret_path, format!("before\n{value}\nafter\n")).expect("ranged read fixture");
     let name = format!("build-box:{}", secret_path.display());
-    for (offset, limit, expected) in [(1, 2, "2: [secret"), (3, 2, "4: after")] {
-        let args = serde_json::json!({"path": name, "offset": offset, "limit": limit});
-        let shown = call(&mut client, &mut view, "lin", "read_file", &args.to_string()).await;
-        assert!(shown.contains(expected) && !shown.contains(first) && !shown.contains(second), "range {offset}/{limit}");
+    for agent in ["lin", "mei"] {
+        for (offset, limit, expected) in [(1, 2, "2: [secret"), (3, 2, "4: after")] {
+            let args = serde_json::json!({"path": name, "offset": offset, "limit": limit});
+            let shown = call(&mut client, &mut view, agent, "read_file", &args.to_string()).await;
+            assert!(shown.contains(expected) && !shown.contains(first) && !shown.contains(second), "{agent}, range {offset}/{limit}");
+        }
     }
+    let large = worker_folder.join("large.txt");
+    std::fs::write(&large, "oversized fixture").expect("file");
+    std::fs::OpenOptions::new().write(true).open(&large).expect("open file").set_len(8 * 1024 * 1024 + 1).expect("grow file");
+    let too_large = call(&mut client, &mut view, "mei", "read_file", r#"{"path":"large.txt","limit":1}"#).await;
+    assert!(too_large.contains("Over 8 MiB") && !too_large.contains("oversized fixture"), "{too_large}");
 
     let edited = call(
         &mut client,
@@ -1815,6 +1826,74 @@ async fn an_agent_on_another_computer_has_its_files_read_there() {
     assert_eq!((content.error.as_str(), content.data.as_slice()), ("", b"attached".as_slice()), "read here, with her computer named");
     let kept = holding(&home(&dir).agent_dir("mei"), &copies[0].display().to_string());
     assert!(!kept.is_empty(), "her conversation names the copy there");
+}
+
+/// Mei, made on `computer` (its id).
+async fn made_there(client: &mut Client, view: &mut View, computer: &str) {
+    let create = Request::CreateAgent(v1::CreateAgent {
+        name: "Mei".into(),
+        model: MODEL.into(),
+        effort: "off".into(),
+        computer_id: computer.into(),
+        ..Default::default()
+    });
+    assert!(matches!(apply_request(client, view, create).await, Body::Ack(_)));
+}
+
+/// While Claktory contains agents' commands, a computer that can't contain
+/// them shows why and runs none of an agent's there, and no agent moves
+/// there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_that_cant_contain_commands_runs_none_of_an_agents_while_claktory_contains_them() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    on_this_machine(&mut client, &mut view).await;
+    let (there, _running) = joined(&factory, &mut client, &mut view, &dir, "Build box").await;
+    made_there(&mut client, &mut view, "build-box").await;
+    factoryd::sandbox::worker_namespace_refused_for_test(&there, true);
+
+    factoryd::sandbox::turn_on_for_test(&factory);
+    view.follow(&mut client, |view| {
+        computer(view, "build-box").is_some_and(|computer| computer.problem() == v1::ComputerProblem::NoContainment)
+    })
+    .await;
+    let refused = call(&mut client, &mut view, "mei", "bash", r#"{"command":"touch ran"}"#).await;
+    assert!(refused.contains("Build box can't contain agents' commands"), "{refused}");
+    assert!(!there.join("workspace/ran").exists(), "it ran");
+    let kai = Request::CreateAgent(v1::CreateAgent { name: "Kai".into(), model: MODEL.into(), effort: "off".into(), ..Default::default() });
+    assert!(matches!(apply_request(&mut client, &mut view, kai).await, Body::Ack(_)));
+    let place = Request::PlaceAgent(v1::PlaceAgent { agent_id: "kai".into(), computer_id: "build-box".into() });
+    assert!(
+        matches!(apply_request(&mut client, &mut view, place).await, Body::Error(error) if error.message.contains("can't contain agents' commands"))
+    );
+}
+
+/// Turned on, containment reaches a worker at once: a task of an agent's
+/// that runs there uncontained stops, and the agent hears why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn containment_turned_on_stops_an_agents_uncontained_task_on_another_computer() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    on_this_machine(&mut client, &mut view).await;
+    let (_there, _running) = joined(&factory, &mut client, &mut view, &dir, "Build box").await;
+    made_there(&mut client, &mut view, "build-box").await;
+    let started = call(&mut client, &mut view, "mei", "bash", r#"{"command":"sleep 300","run_in_background":true}"#).await;
+    assert!(started.starts_with("Started task-1"), "{started}");
+    view.follow(&mut client, |view| view.agent("mei").tasks_running == 1).await;
+
+    factoryd::sandbox::turn_on_for_test(&factory);
+    view.follow(&mut client, |view| {
+        events(view).iter().any(|line| line.contains("task-1 finished (stopped by Claktory, which now contains agents' commands"))
+            && idle(view, "mei")
+    })
+    .await;
+    assert_eq!(view.agent("mei").tasks_running, 0);
 }
 
 /// The file a pane of `node` shows, and the computer it's on.

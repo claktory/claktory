@@ -38,9 +38,10 @@ pub(crate) struct Down {
 impl Down {
     /// "its computer, Build box, is offline": for a sentence about the agent.
     pub(crate) fn said(&self) -> String {
-        match self.why {
+        match &self.why {
             Offline::OtherVersion => format!("its computer, {}, runs another version of Claktory until it updates", self.name),
             Offline::Away | Offline::Removed => format!("its computer, {}, is offline", self.name),
+            Offline::NoContainment(_) => format!("its computer, {}, can't contain agents' commands", self.name),
         }
     }
 }

@@ -345,11 +345,12 @@ async fn download(url: &str, to: &Path) -> Result<(), String> {
         have = 0;
     }
     let total = response.content_length().map_or(0, |left| left + have);
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .append(resumed)
-        .truncate(!resumed)
+    let mut options = tokio::fs::OpenOptions::new();
+    options.create(true).write(true).append(resumed).truncate(!resumed);
+    // Never through a link left at its name.
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let mut file = options
         .open(&partial)
         .await
         .map_err(|error| format!("Claktory can't write its download ({error})."))?;

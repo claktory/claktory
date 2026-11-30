@@ -200,7 +200,7 @@ class VideoViewer extends StatefulWidget {
 }
 
 class _VideoViewerState extends State<VideoViewer>
-    with FileLoading<VideoViewer> {
+    with FileLoading<VideoViewer>, VideoLoading<VideoViewer> {
   @override
   String get path => widget.path;
 
@@ -214,34 +214,13 @@ class _VideoViewerState extends State<VideoViewer>
   @override
   String get loadingLabel => 'Loading video…';
 
-  VideoPlayback? _playback;
-
-  /// The copy on this device being played, deleted when the pane closes
-  /// unless it's one this device keeps…
-  File? _copy;
-
-  /// …in this, which keeps it until let go.
-  FileCache? _copyKeptIn;
-
-  /// The copy of the version that stopped part way, carried on from when
-  /// it's read again, and whether it's the preview's;
-  /// deleted with the pane.
-  ({String sha256, File copy, bool preview})? _partial;
-
-  /// The version [_copy] holds, and whether it's the preview's: what a
-  /// show of the same file plays on with.
-  ({String sha256, bool preview})? _playing;
-
-  /// A preview was due, but this Claktory can't make one.
-  var _noPreview = false;
-
-  /// How much of it has come, while it comes.
-  int _received = 0;
-  int _size = 0;
-  String? _problem;
-
-  /// Brings the video again whenever asked to reload.
-  int _generation = 0;
+  @override
+  void started(FileContent first) {
+    final comments = this.comments;
+    if (comments != null && first.sha256.isNotEmpty) {
+      comments.show(kind: 'video', text: '', version: first.sha256);
+    }
+  }
 
   CommentsController? _wired;
 
@@ -269,34 +248,8 @@ class _VideoViewerState extends State<VideoViewer>
   @override
   void dispose() {
     _wired?.removeListener(_commentsChanged);
-    _close();
     _focus.dispose();
     super.dispose();
-  }
-
-  /// The part-way copy is of no use any more: gone.
-  void _dropPartial() {
-    final partial = _partial;
-    _partial = null;
-    if (partial != null && partial.copy.path != _copy?.path) {
-      unawaited(partial.copy.delete().catchError((_) => partial.copy));
-    }
-  }
-
-  void _close() {
-    _dropPartial();
-    unawaited(_playback?.dispose());
-    _playback = null;
-    final copy = _copy;
-    final keptIn = _copyKeptIn;
-    _copy = null;
-    _copyKeptIn = null;
-    _playing = null;
-    if (copy != null && keptIn != null) {
-      keptIn.release(copy);
-    } else if (copy != null) {
-      unawaited(copy.delete().catchError((_) => copy));
-    }
   }
 
   /// The pointer is over the frame (for its Comment button).
@@ -331,6 +284,502 @@ class _VideoViewerState extends State<VideoViewer>
   void _commentsChanged() {
     if (_marking && comments?.composing != null) {
       setState(() => _marking = false);
+    }
+  }
+
+  /// Plays from [moment] (a comment picked), paused there.
+  void _play(Moment moment) {
+    final playback = _playback;
+    if (playback == null) return;
+    unawaited(playback.pause().then((_) => playback.seek(moment.start)));
+  }
+
+  /// Back or on [seconds], as a sound file's ← and → do.
+  void _seekBy(double seconds) {
+    final playback = _playback;
+    final state = _state;
+    if (playback == null || !state.ready) return;
+    unawaited(
+      playback.seek((state.position + seconds).clamp(0.0, state.duration)),
+    );
+  }
+
+  void _toggleMarking() {
+    final comments = this.comments;
+    setState(() {
+      _marking = !_marking;
+      _dragFrom = _dragTo = null;
+    });
+    if (_marking) {
+      unawaited(_playback?.pause());
+      // To begin with, the moment it's paused at.
+      comments?.selection.value = Moment(_state.position);
+    } else if (comments?.selection.value is Moment) {
+      comments?.selection.value = null;
+    }
+  }
+
+  /// The person marked [seconds], or the stretch to [until].
+  void _markTime(double seconds, {double? until}) {
+    final comments = this.comments;
+    if (comments == null) return;
+    final now = comments.selection.value;
+    final region = now is Moment ? now.region : null;
+    final start = until == null || seconds <= until ? seconds : until;
+    final end = until == null ? null : (seconds <= until ? until : seconds);
+    comments.selection.value = Moment(
+      start,
+      end: end != null && end - start >= 0.2 ? end : null,
+      region: region,
+    );
+  }
+
+  /// [moment] as the bar says it: 0:12, or 0:12–0:20.
+  static String _when(Moment moment) {
+    final end = moment.end;
+    return end == null
+        ? formatTime(moment.start)
+        : '${formatTime(moment.start)}–${formatTime(end)}';
+  }
+
+  /// The person dragged across the frame: the part of it the comment is on.
+  void _markRegion(Rect region) {
+    final comments = this.comments;
+    if (comments == null) return;
+    final now = comments.selection.value;
+    comments.selection.value = Moment(
+      now is Moment ? now.start : _state.position,
+      end: now is Moment ? now.end : null,
+      region: Region(region).isEmpty ? null : region,
+    );
+  }
+
+  /// The video's size for its header: the original's, also while its
+  /// preview plays, as an image's; none while a preview
+  /// plays from a Claktory that doesn't say the original's, rather than
+  /// the preview's as if it were the original's.
+  static Size? _shownSize(FileContent? file, PlaybackState state) {
+    if (file != null && file.isPreview) {
+      if (file.originalPixelWidth <= 0 || file.originalPixelHeight <= 0) {
+        return null;
+      }
+      return Size(
+        file.originalPixelWidth.toDouble(),
+        file.originalPixelHeight.toDouble(),
+      );
+    }
+    return state.ready && state.size != Size.zero ? state.size : null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final file = this.file;
+    final state = _state;
+    final phone = isPhoneLayout(context);
+    final comments = file != null && file.sha256.isNotEmpty && state.ready
+        ? this.comments
+        : null;
+    final details = this.details(
+      [
+        if (_shownSize(file, state) case final size?)
+          '${size.width.round()} × ${size.height.round()}',
+        if (state.ready) formatTime(state.duration),
+        if (file != null && file.error.isEmpty)
+          formatBytes(file.isPreview ? file.originalSize : file.size),
+      ].join(' · '),
+    );
+    final controls = <Widget>[
+      if (comments != null) ...[
+        CommentsButton(controller: comments),
+        HeaderTextButton('Comment', _toggleMarking, active: _marking),
+      ],
+      reloadButton(),
+    ];
+    final problem =
+        (_problem == null ? null : ViewerProblem(_problem!, path: path)) ??
+        (state.error == null
+            ? null
+            : ViewerProblem("Claktory can't play this video.", path: path)) ??
+        (file != null && file.error.isNotEmpty ? waiting() : null) ??
+        // The read failed (the connection didn't come back in time): it
+        // says so, and Try again reads it again.
+        // Lost with the connection, it's read again once that's back
+        // (FileLoading): till then it waits, rather than saying it failed.
+        // Given up on after the drop, it says so offline too; lost a
+        // moment before the connection says it's down, it waits all the
+        // same.
+        (failure != null &&
+                (failure == lostWhileReading ||
+                    AppScope.of(context).connected.value &&
+                        !lostWithConnection(failure))
+            ? VideoFailed(text: failure!, path: failurePath, onRetry: reload)
+            : null);
+    final Widget body;
+    if (problem != null) {
+      body = problem;
+    } else if (!state.ready) {
+      body = LoadingProgress(
+        name: path.split(RegExp(r'[/\\]')).last,
+        label: 'Loading video…',
+        received: _received,
+        size: _size,
+        connected: AppScope.of(context).connected,
+        note: _noPreview
+            ? "Full size: this Claktory can't make a smaller copy."
+            : null,
+      );
+    } else if (phone) {
+      // Edge to edge, its controls over its foot (mobile/viewer_chrome):
+      // they fade while it plays, and stay while a comment is placed.
+      body = HoldViewerChrome(
+        when: _marking,
+        child: FadeViewerChrome(
+          when: state.playing && !_marking,
+          child: Stack(
+            children: [
+              Positioned.fill(child: _frame(palette, state, comments)),
+              if (!_marking)
+                Center(
+                  child: _CenterPlay(
+                    playing: state.playing,
+                    onTap: _togglePlaying,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      );
+    } else {
+      body = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: Stack(
+              children: [
+                Positioned.fill(child: _frame(palette, state, comments)),
+                // A preview says so, clear of Comment at the top.
+                if (previewBadge() case final badge?)
+                  Positioned(
+                    left: Space.m,
+                    right: Space.m,
+                    bottom: Space.m,
+                    child: Align(alignment: Alignment.bottomLeft, child: badge),
+                  ),
+                // Comment at the pane's corner, not the frame's: a tall
+                // video in a short pane is a sliver its words can't fit in
+                // . A phone has it in the bar under the video.
+                if (comments != null)
+                  Positioned(
+                    top: Space.m,
+                    right: Space.m,
+                    left: Space.m,
+                    child: Align(
+                      alignment: Alignment.topRight,
+                      child: CommentPick(
+                        picking: _marking,
+                        visible: _hovered || _touch,
+                        hint:
+                            '${_touch ? 'Tap' : 'Click'} the timeline for a '
+                            'moment, drag along it for a stretch, or '
+                            '${_touch ? 'tap' : 'click'} the frame for a spot.',
+                        onToggle: _toggleMarking,
+                      ),
+                    ),
+                  ),
+                // Whether the pointer is over the video, the button
+                // included, for Comment; it takes no clicks.
+                if (comments != null)
+                  Positioned.fill(
+                    child: MouseRegion(
+                      opaque: false,
+                      hitTestBehavior: HitTestBehavior.translucent,
+                      onEnter: (_) => setState(() => _hovered = true),
+                      onExit: (_) => setState(() => _hovered = false),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          _Controls(
+            timelineKey: _timeline,
+            state: state,
+            comments: comments,
+            marking: _marking,
+            onPlay: _togglePlaying,
+            onSeek: (seconds) => _playback?.seek(seconds),
+            onMark: _markTime,
+          ),
+        ],
+      );
+    }
+    // A click on the player itself takes the keys; one in a comment's card
+    // leaves them to its field.
+    final player = Listener(
+      onPointerDown: (_) => _focus.requestFocus(),
+      child: body,
+    );
+    final ready = problem == null && state.ready;
+    return PaneScaffold(
+      share: sharePath,
+      details: details,
+      controls: controls,
+      comments: comments == null ? null : CommentsButton(controller: comments),
+      actions: [PaneAction('Reload', reload), ...sealActions()],
+      notice: sealNotice(),
+      phoneKind: PhoneViewerKind.video,
+      // One row over its foot, as the system's player has it; a preview
+      // says so above it.
+      phoneOverlay: !phone || !ready
+          ? null
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (previewBadge() case final badge?)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      Space.m,
+                      Space.s,
+                      Space.m,
+                      0,
+                    ),
+                    child: Align(alignment: Alignment.centerLeft, child: badge),
+                  ),
+                _Controls(
+                  timelineKey: _timeline,
+                  state: state,
+                  comments: comments,
+                  marking: _marking,
+                  onPlay: _togglePlaying,
+                  onSeek: (seconds) => _playback?.seek(seconds),
+                  onMark: _markTime,
+                  onComment: comments != null && !_marking
+                      ? _toggleMarking
+                      : null,
+                ),
+              ],
+            ),
+      // Placing a comment: how, Cancel and Comment, under the controls.
+      toolbar: comments == null || (phone && !_marking)
+          ? null
+          : ValueListenableBuilder(
+              valueListenable: comments.selection,
+              builder: (context, picked, _) => CommentModeBar(
+                marking: _marking,
+                onToggle: _toggleMarking,
+                // The moment it was paused at to begin with: Comment
+                // twice writes about what's on screen.
+                hint: picked is Moment
+                    ? 'At ${_when(picked)}. Tap the timeline for another '
+                          'moment, or drag across the frame.'
+                    : 'Tap the timeline, or drag across the frame.',
+                action: 'Comment',
+                actionPrimary: true,
+                onAction: picked is Moment ? comments.comment : null,
+              ),
+            ),
+      // Not while a comment or an answer is being typed.
+      body: ViewerKeys(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.space): _togglePlaying,
+          const SingleActivator(LogicalKeyboardKey.arrowLeft): () =>
+              _seekBy(-5),
+          const SingleActivator(LogicalKeyboardKey.arrowRight): () =>
+              _seekBy(5),
+          // Picking a spot, Esc stops it; otherwise it's the page's.
+          if (_marking)
+            const SingleActivator(LogicalKeyboardKey.escape): _toggleMarking,
+        },
+        child: Focus(
+          focusNode: _focus,
+          child: ClipRect(
+            child: ColoredBox(
+              // On a phone, the page's black shows round it.
+              color: phone ? const Color(0x00000000) : palette.canvas,
+              child: comments == null
+                  ? player
+                  : Commented(controller: comments, child: player),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// The frame, fitted to the room left, with the parts of it comments are
+  /// on at this moment outlined, and while marking, a drag across it marks
+  /// one.
+  Widget _frame(
+    Palette palette,
+    PlaybackState state,
+    CommentsController? comments,
+  ) {
+    final size = state.size == Size.zero ? const Size(16, 9) : state.size;
+    // On a phone, edge to edge, and a tap shows or hides its controls (as
+    // the system's player): Play is among them, and in the middle.
+    final phone = isPhoneLayout(context);
+    return Padding(
+      padding: phone ? EdgeInsets.zero : const EdgeInsets.all(Space.l),
+      child: Center(
+        child: AspectRatio(
+          aspectRatio: size.width / size.height,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final box = constraints.biggest;
+              Offset fraction(Offset local) => Offset(
+                (local.dx / box.width).clamp(0.0, 1.0),
+                (local.dy / box.height).clamp(0.0, 1.0),
+              );
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  GestureDetector(
+                    onTap: _marking || phone
+                        ? null
+                        : () {
+                            comments?.letGo();
+                            _togglePlaying();
+                          },
+                    child: _playback?.view() ?? const SizedBox.shrink(),
+                  ),
+                  if (comments != null)
+                    IgnorePointer(
+                      child: CustomPaint(
+                        painter: _FrameRegions(
+                          comments: comments,
+                          at: state.position,
+                          drag: _dragFrom == null || _dragTo == null
+                              ? null
+                              : Rect.fromPoints(_dragFrom!, _dragTo!),
+                          signal: palette.signal,
+                          ring: palette.canvas,
+                          colorOf: (agentId) =>
+                              _agentColor(comments.backend, agentId),
+                        ),
+                      ),
+                    ),
+                  if (_marking)
+                    MouseRegion(
+                      cursor: SystemMouseCursors.precise,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        dragStartBehavior: DragStartBehavior.down,
+                        onTapUp: (details) {
+                          final at = fraction(details.localPosition);
+                          _markRegion(Rect.fromLTWH(at.dx, at.dy, 0, 0));
+                        },
+                        onPanStart: (details) => setState(() {
+                          _dragFrom = fraction(details.localPosition);
+                          _dragTo = _dragFrom;
+                        }),
+                        onPanUpdate: (details) => setState(
+                          () => _dragTo = fraction(details.localPosition),
+                        ),
+                        onPanEnd: (_) {
+                          final from = _dragFrom;
+                          final to = _dragTo;
+                          setState(() => _dragFrom = _dragTo = null);
+                          if (from == null || to == null) return;
+                          final area = Region(Rect.fromPoints(from, to));
+                          // Too small to be an area: the spot it began on.
+                          _markRegion(
+                            area.isEmpty
+                                ? Rect.fromLTWH(from.dx, from.dy, 0, 0)
+                                : area.rect,
+                          );
+                        },
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A video brought from the machine Claktory runs on to a copy on this
+/// device (a chunk at a time, with how far it got; a preview made for
+/// this screen on a link too slow for the original; this device's kept
+/// copy when it's still the file), then opened in the system's player,
+/// paused at its start.
+mixin VideoLoading<T extends StatefulWidget> on FileLoading<T> {
+  VideoPlayback? _playback;
+
+  /// The copy on this device being played, deleted when the pane closes
+  /// unless it's one this device keeps…
+  File? _copy;
+
+  /// …in this, which keeps it until let go.
+  FileCache? _copyKeptIn;
+
+  /// The copy of the version that stopped part way, carried on from when
+  /// it's read again, and whether it's the preview's;
+  /// deleted with the pane.
+  ({String sha256, File copy, bool preview})? _partial;
+
+  /// The version [_copy] holds, and whether it's the preview's: what a
+  /// show of the same file plays on with.
+  ({String sha256, bool preview})? _playing;
+
+  /// A preview was due, but this Claktory can't make one.
+  var _noPreview = false;
+
+  /// How much of it has come, while it comes.
+  int _received = 0;
+  int _size = 0;
+  String? _problem;
+
+  /// Brings the video again whenever asked to reload.
+  int _generation = 0;
+
+  /// The player, once the video is here.
+  VideoPlayback? get playback => _playback;
+
+  /// What the player is doing.
+  PlaybackState get playbackState => _state;
+
+  /// How much of it has come, of how much, while it comes.
+  int get received => _received;
+  int get size => _size;
+
+  /// Why it can't play, when it can't.
+  String? get problem => _problem;
+
+  /// A preview was due, but this Claktory can't make one.
+  bool get noPreview => _noPreview;
+
+  @override
+  void dispose() {
+    _close();
+    super.dispose();
+  }
+
+  /// The part-way copy is of no use any more: gone.
+  void _dropPartial() {
+    final partial = _partial;
+    _partial = null;
+    if (partial != null && partial.copy.path != _copy?.path) {
+      unawaited(partial.copy.delete().catchError((_) => partial.copy));
+    }
+  }
+
+  void _close() {
+    _dropPartial();
+    unawaited(_playback?.dispose());
+    _playback = null;
+    final copy = _copy;
+    final keptIn = _copyKeptIn;
+    _copy = null;
+    _copyKeptIn = null;
+    _playing = null;
+    if (copy != null && keptIn != null) {
+      keptIn.release(copy);
+    } else if (copy != null) {
+      unawaited(copy.delete().catchError((_) => copy));
     }
   }
 
@@ -655,11 +1104,12 @@ class _VideoViewerState extends State<VideoViewer>
     if (was != null && was > 0) await playback.seek(was);
     if (!mounted) return;
     noteShown(first, from: from, bytes: bytes);
-    final comments = this.comments;
-    if (comments != null && first.sha256.isNotEmpty) {
-      comments.show(kind: 'video', text: '', version: first.sha256);
-    }
+    started(first);
   }
+
+  /// [first]'s version is open in the player, paused at its start.
+  @protected
+  void started(FileContent first) {}
 
   void _fail(String problem) {
     if (_replacing) return _originalFailed();
@@ -691,13 +1141,6 @@ class _VideoViewerState extends State<VideoViewer>
 
   PlaybackState get _state => _playback?.state.value ?? const PlaybackState();
 
-  /// Plays from [moment] (a comment picked), paused there.
-  void _play(Moment moment) {
-    final playback = _playback;
-    if (playback == null) return;
-    unawaited(playback.pause().then((_) => playback.seek(moment.start)));
-  }
-
   void _togglePlaying() {
     final playback = _playback;
     if (playback == null) return;
@@ -708,397 +1151,8 @@ class _VideoViewerState extends State<VideoViewer>
     }
   }
 
-  void _toggleMarking() {
-    final comments = this.comments;
-    setState(() {
-      _marking = !_marking;
-      _dragFrom = _dragTo = null;
-    });
-    if (_marking) {
-      unawaited(_playback?.pause());
-      // To begin with, the moment it's paused at.
-      comments?.selection.value = Moment(_state.position);
-    } else if (comments?.selection.value is Moment) {
-      comments?.selection.value = null;
-    }
-  }
-
-  /// The person marked [seconds], or the stretch to [until].
-  void _markTime(double seconds, {double? until}) {
-    final comments = this.comments;
-    if (comments == null) return;
-    final now = comments.selection.value;
-    final region = now is Moment ? now.region : null;
-    final start = until == null || seconds <= until ? seconds : until;
-    final end = until == null ? null : (seconds <= until ? until : seconds);
-    comments.selection.value = Moment(
-      start,
-      end: end != null && end - start >= 0.2 ? end : null,
-      region: region,
-    );
-  }
-
-  /// [moment] as the bar says it: 0:12, or 0:12–0:20.
-  static String _when(Moment moment) {
-    final end = moment.end;
-    return end == null
-        ? formatTime(moment.start)
-        : '${formatTime(moment.start)}–${formatTime(end)}';
-  }
-
-  /// The person dragged across the frame: the part of it the comment is on.
-  void _markRegion(Rect region) {
-    final comments = this.comments;
-    if (comments == null) return;
-    final now = comments.selection.value;
-    comments.selection.value = Moment(
-      now is Moment ? now.start : _state.position,
-      end: now is Moment ? now.end : null,
-      region: Region(region).isEmpty ? null : region,
-    );
-  }
-
-  /// The video's size for its header: the original's, also while its
-  /// preview plays, as an image's; none while a preview
-  /// plays from a Claktory that doesn't say the original's, rather than
-  /// the preview's as if it were the original's.
-  static Size? _shownSize(FileContent? file, PlaybackState state) {
-    if (file != null && file.isPreview) {
-      if (file.originalPixelWidth <= 0 || file.originalPixelHeight <= 0) {
-        return null;
-      }
-      return Size(
-        file.originalPixelWidth.toDouble(),
-        file.originalPixelHeight.toDouble(),
-      );
-    }
-    return state.ready && state.size != Size.zero ? state.size : null;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = Palette.of(context);
-    final file = this.file;
-    final state = _state;
-    final phone = isPhoneLayout(context);
-    final comments = file != null && file.sha256.isNotEmpty && state.ready
-        ? this.comments
-        : null;
-    final details = this.details(
-      [
-        if (_shownSize(file, state) case final size?)
-          '${size.width.round()} × ${size.height.round()}',
-        if (state.ready) formatTime(state.duration),
-        if (file != null && file.error.isEmpty)
-          formatBytes(file.isPreview ? file.originalSize : file.size),
-      ].join(' · '),
-    );
-    final controls = <Widget>[
-      if (comments != null) ...[
-        CommentsButton(controller: comments),
-        HeaderTextButton('Comment', _toggleMarking, active: _marking),
-      ],
-      reloadButton(),
-    ];
-    final problem =
-        (_problem == null ? null : ViewerProblem(_problem!, path: path)) ??
-        (state.error == null
-            ? null
-            : ViewerProblem("Claktory can't play this video.", path: path)) ??
-        (file != null && file.error.isNotEmpty ? waiting() : null) ??
-        // The read failed (the connection didn't come back in time): it
-        // says so, and Try again reads it again.
-        // Lost with the connection, it's read again once that's back
-        // (FileLoading): till then it waits, rather than saying it failed.
-        // Given up on after the drop, it says so offline too; lost a
-        // moment before the connection says it's down, it waits all the
-        // same.
-        (failure != null &&
-                (failure == lostWhileReading ||
-                    AppScope.of(context).connected.value &&
-                        !lostWithConnection(failure))
-            ? _Failed(text: failure!, path: failurePath, onRetry: reload)
-            : null);
-    final Widget body;
-    if (problem != null) {
-      body = problem;
-    } else if (!state.ready) {
-      body = LoadingProgress(
-        name: path.split(RegExp(r'[/\\]')).last,
-        label: 'Loading video…',
-        received: _received,
-        size: _size,
-        connected: AppScope.of(context).connected,
-        note: _noPreview
-            ? "Full size: this Claktory can't make a smaller copy."
-            : null,
-      );
-    } else if (phone) {
-      // Edge to edge, its controls over its foot (mobile/viewer_chrome):
-      // they fade while it plays, and stay while a comment is placed.
-      body = HoldViewerChrome(
-        when: _marking,
-        child: FadeViewerChrome(
-          when: state.playing && !_marking,
-          child: Stack(
-            children: [
-              Positioned.fill(child: _frame(palette, state, comments)),
-              if (!_marking)
-                Center(
-                  child: _CenterPlay(
-                    playing: state.playing,
-                    onTap: _togglePlaying,
-                  ),
-                ),
-            ],
-          ),
-        ),
-      );
-    } else {
-      body = Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Expanded(
-            child: Stack(
-              children: [
-                Positioned.fill(child: _frame(palette, state, comments)),
-                // A preview says so, clear of Comment at the top.
-                if (previewBadge() case final badge?)
-                  Positioned(
-                    left: Space.m,
-                    right: Space.m,
-                    bottom: Space.m,
-                    child: Align(alignment: Alignment.bottomLeft, child: badge),
-                  ),
-                // Comment at the pane's corner, not the frame's: a tall
-                // video in a short pane is a sliver its words can't fit in
-                // . A phone has it in the bar under the video.
-                if (comments != null)
-                  Positioned(
-                    top: Space.m,
-                    right: Space.m,
-                    left: Space.m,
-                    child: Align(
-                      alignment: Alignment.topRight,
-                      child: CommentPick(
-                        picking: _marking,
-                        visible: _hovered || _touch,
-                        hint:
-                            '${_touch ? 'Tap' : 'Click'} the timeline for a '
-                            'moment, drag along it for a stretch, or '
-                            '${_touch ? 'tap' : 'click'} the frame for a spot.',
-                        onToggle: _toggleMarking,
-                      ),
-                    ),
-                  ),
-                // Whether the pointer is over the video, the button
-                // included, for Comment; it takes no clicks.
-                if (comments != null)
-                  Positioned.fill(
-                    child: MouseRegion(
-                      opaque: false,
-                      hitTestBehavior: HitTestBehavior.translucent,
-                      onEnter: (_) => setState(() => _hovered = true),
-                      onExit: (_) => setState(() => _hovered = false),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          _Controls(
-            timelineKey: _timeline,
-            state: state,
-            comments: comments,
-            marking: _marking,
-            onPlay: _togglePlaying,
-            onSeek: (seconds) => _playback?.seek(seconds),
-            onMark: _markTime,
-          ),
-        ],
-      );
-    }
-    // A click on the player itself takes the keys; one in a comment's card
-    // leaves them to its field.
-    final player = Listener(
-      onPointerDown: (_) => _focus.requestFocus(),
-      child: body,
-    );
-    final ready = problem == null && state.ready;
-    return PaneScaffold(
-      share: sharePath,
-      details: details,
-      controls: controls,
-      comments: comments == null ? null : CommentsButton(controller: comments),
-      actions: [PaneAction('Reload', reload), ...sealActions()],
-      notice: sealNotice(),
-      phoneKind: PhoneViewerKind.video,
-      // One row over its foot, as the system's player has it; a preview
-      // says so above it.
-      phoneOverlay: !phone || !ready
-          ? null
-          : Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (previewBadge() case final badge?)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(
-                      Space.m,
-                      Space.s,
-                      Space.m,
-                      0,
-                    ),
-                    child: Align(alignment: Alignment.centerLeft, child: badge),
-                  ),
-                _Controls(
-                  timelineKey: _timeline,
-                  state: state,
-                  comments: comments,
-                  marking: _marking,
-                  onPlay: _togglePlaying,
-                  onSeek: (seconds) => _playback?.seek(seconds),
-                  onMark: _markTime,
-                  onComment: comments != null && !_marking
-                      ? _toggleMarking
-                      : null,
-                ),
-              ],
-            ),
-      // Placing a comment: how, Cancel and Comment, under the controls.
-      toolbar: comments == null || (phone && !_marking)
-          ? null
-          : ValueListenableBuilder(
-              valueListenable: comments.selection,
-              builder: (context, picked, _) => CommentModeBar(
-                marking: _marking,
-                onToggle: _toggleMarking,
-                // The moment it was paused at to begin with: Comment
-                // twice writes about what's on screen.
-                hint: picked is Moment
-                    ? 'At ${_when(picked)}. Tap the timeline for another '
-                          'moment, or drag across the frame.'
-                    : 'Tap the timeline, or drag across the frame.',
-                action: 'Comment',
-                actionPrimary: true,
-                onAction: picked is Moment ? comments.comment : null,
-              ),
-            ),
-      // Not while a comment or an answer is being typed.
-      body: ViewerKeys(
-        bindings: {
-          const SingleActivator(LogicalKeyboardKey.space): _togglePlaying,
-          // Picking a spot, Esc stops it; otherwise it's the page's.
-          if (_marking)
-            const SingleActivator(LogicalKeyboardKey.escape): _toggleMarking,
-        },
-        child: Focus(
-          focusNode: _focus,
-          child: ClipRect(
-            child: ColoredBox(
-              // On a phone, the page's black shows round it.
-              color: phone ? const Color(0x00000000) : palette.canvas,
-              child: comments == null
-                  ? player
-                  : Commented(controller: comments, child: player),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  /// The frame, fitted to the room left, with the parts of it comments are
-  /// on at this moment outlined, and while marking, a drag across it marks
-  /// one.
-  Widget _frame(
-    Palette palette,
-    PlaybackState state,
-    CommentsController? comments,
-  ) {
-    final size = state.size == Size.zero ? const Size(16, 9) : state.size;
-    // On a phone, edge to edge, and a tap shows or hides its controls (as
-    // the system's player): Play is among them, and in the middle.
-    final phone = isPhoneLayout(context);
-    return Padding(
-      padding: phone ? EdgeInsets.zero : const EdgeInsets.all(Space.l),
-      child: Center(
-        child: AspectRatio(
-          aspectRatio: size.width / size.height,
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final box = constraints.biggest;
-              Offset fraction(Offset local) => Offset(
-                (local.dx / box.width).clamp(0.0, 1.0),
-                (local.dy / box.height).clamp(0.0, 1.0),
-              );
-              return Stack(
-                fit: StackFit.expand,
-                children: [
-                  GestureDetector(
-                    onTap: _marking || phone
-                        ? null
-                        : () {
-                            comments?.letGo();
-                            _togglePlaying();
-                          },
-                    child: _playback?.view() ?? const SizedBox.shrink(),
-                  ),
-                  if (comments != null)
-                    IgnorePointer(
-                      child: CustomPaint(
-                        painter: _FrameRegions(
-                          comments: comments,
-                          at: state.position,
-                          drag: _dragFrom == null || _dragTo == null
-                              ? null
-                              : Rect.fromPoints(_dragFrom!, _dragTo!),
-                          signal: palette.signal,
-                          ring: palette.canvas,
-                          colorOf: (agentId) =>
-                              _agentColor(comments.backend, agentId),
-                        ),
-                      ),
-                    ),
-                  if (_marking)
-                    MouseRegion(
-                      cursor: SystemMouseCursors.precise,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        dragStartBehavior: DragStartBehavior.down,
-                        onTapUp: (details) {
-                          final at = fraction(details.localPosition);
-                          _markRegion(Rect.fromLTWH(at.dx, at.dy, 0, 0));
-                        },
-                        onPanStart: (details) => setState(() {
-                          _dragFrom = fraction(details.localPosition);
-                          _dragTo = _dragFrom;
-                        }),
-                        onPanUpdate: (details) => setState(
-                          () => _dragTo = fraction(details.localPosition),
-                        ),
-                        onPanEnd: (_) {
-                          final from = _dragFrom;
-                          final to = _dragTo;
-                          setState(() => _dragFrom = _dragTo = null);
-                          if (from == null || to == null) return;
-                          final area = Region(Rect.fromPoints(from, to));
-                          // Too small to be an area: the spot it began on.
-                          _markRegion(
-                            area.isEmpty
-                                ? Rect.fromLTWH(from.dx, from.dy, 0, 0)
-                                : area.rect,
-                          );
-                        },
-                      ),
-                    ),
-                ],
-              );
-            },
-          ),
-        ),
-      ),
-    );
-  }
+  /// Plays it, or pauses it.
+  void togglePlaying() => _togglePlaying();
 }
 
 Color _agentColor(Backend backend, String agentId) {
@@ -1151,9 +1205,10 @@ class _CenterPlay extends StatelessWidget {
   }
 }
 
-/// The video couldn't be read: why, and Try again.
-class _Failed extends StatelessWidget {
-  const _Failed({
+/// The video (or a sound file) couldn't be read: why, and Try again.
+class VideoFailed extends StatelessWidget {
+  const VideoFailed({
+    super.key,
     required this.text,
     required this.path,
     required this.onRetry,
@@ -1809,4 +1864,37 @@ class _FrameRegions extends CustomPainter {
       old.drag != drag ||
       old.signal != signal ||
       old.ring != ring;
+}
+
+/// Play or pause, the time and the timeline, as the video viewer has them
+/// under its frame: for a video playing elsewhere (in a Markdown file).
+class VideoControls extends StatefulWidget {
+  const VideoControls({
+    super.key,
+    required this.state,
+    required this.onPlay,
+    required this.onSeek,
+  });
+
+  final PlaybackState state;
+  final VoidCallback onPlay;
+  final void Function(double seconds) onSeek;
+
+  @override
+  State<VideoControls> createState() => _VideoControlsState();
+}
+
+class _VideoControlsState extends State<VideoControls> {
+  final _timeline = GlobalKey();
+
+  @override
+  Widget build(BuildContext context) => _Controls(
+    timelineKey: _timeline,
+    state: widget.state,
+    comments: null,
+    marking: false,
+    onPlay: widget.onPlay,
+    onSeek: widget.onSeek,
+    onMark: (_, {until}) {},
+  );
 }

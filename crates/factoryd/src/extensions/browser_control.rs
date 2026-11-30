@@ -106,7 +106,7 @@ impl Extension for BrowserControl {
             super::tool("chrome_session", "Browser session", SESSION, session, super::typed_handler(factory, agent, session_tool)),
             async_tool(factory, agent, "chrome_read", "Read a page", READ, read, |factory, agent, args: ReadArgs| async move {
                 let limit = args.limit.unwrap_or(schema::TEXT_MAX).clamp(1, schema::TEXT_MAX);
-                command(&factory, &agent, &args.session_id, Op::Read { limit }).await
+                command(&factory, &agent, &args.session_id, Op::Read { limit, tail: 0 }).await
             }),
             async_tool(factory, agent, "chrome_act", "Act on a page", ACT, act, |factory, agent, args: ActArgs| async move {
                 let op = args.op()?;

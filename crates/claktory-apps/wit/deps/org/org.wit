@@ -83,6 +83,30 @@ interface org {
     at: option<s64>,
   }
 
+  /// What one of the organization's Claktories last said it holds of a
+  /// document, as it pulled: its endpoint (hex, as the directory lists
+  /// it), the version it holds (0 for none), when it last pulled (Unix
+  /// seconds; none if it never has), and whether it's behind: it doesn't
+  /// hold the version in force, and a whole pull interval has passed since
+  /// the later of that version's signing and its last pull.
+  record pulled-claktory {
+    claktory: string,
+    holds: u64,
+    seen-at: option<s64>,
+    behind: bool,
+  }
+
+  /// The document in force and where each Claktory stands with it: its
+  /// version, when it was signed (Unix seconds), how often a member pulls
+  /// when nothing nudges it (seconds), and every Claktory the directory
+  /// lists that it's for (not archived, not the org Claktory), by endpoint.
+  record pulled-list {
+    current: u64,
+    signed-at: s64,
+    every: u64,
+    claktories: list<pulled-claktory>,
+  }
+
   variant org-error {
     /// Whoever drives this call doesn't hold the permission; says which.
     not-granted(string),
@@ -90,7 +114,7 @@ interface org {
     /// `on-document`) and this writes.
     no-driver,
     /// Not the org Claktory (publish, waiting, decide-device, agents,
-    /// door, set-door-grant, release), or not in an organization.
+    /// door, set-door-grant, release, pulled), or not in an organization.
     not-here,
     /// The vault is locked, so the organization's key can't sign.
     locked,
@@ -150,4 +174,62 @@ interface org {
   /// Org role only. The newest release this Claktory's updater knows
   /// ("v0.1.40"); none if it knows none.
   release: func() -> result<option<string>, org-error>;
+
+  /// Org role only. For the latest `topic` for `scope`, where each of the
+  /// organization's Claktories it's for stands with it. Needs what `read`
+  /// needs for `topic`, and `org.deploy.read`, since it lists the
+  /// organization's Claktories. None when no such document is in force.
+  pulled: func(topic: string, scope: string) -> result<option<pulled-list>, org-error>;
+
+  /// What a deployed Claktory is to be.
+  enum deploy-role {
+    /// One of the organization's Claktories.
+    member,
+    /// The organization's chat Claktory, which hosts its rooms: at most
+    /// one.
+    chat,
+  }
+
+  /// Where a deploy is.
+  enum deploy-state {
+    /// The host was asked to make it, and hasn't answered yet.
+    asking,
+    /// The host made it, and it's starting.
+    started,
+    /// It started and joined the organization: the directory lists it.
+    joined,
+    /// The host didn't make it; `why` says why.
+    failed,
+  }
+
+  /// A Claktory deployed from here: the id `deploy` answered, its name,
+  /// the host it's on (its computer id), what it's to be, where it is,
+  /// the host's words when it failed, and when it was asked (Unix
+  /// seconds).
+  record deploying {
+    id: string,
+    name: string,
+    host: string,
+    role: deploy-role,
+    state: deploy-state,
+    why: string,
+    at: s64,
+  }
+
+  /// Org role only, with `org.deploy.write`. Deploys a new Claktory named
+  /// `name`, of `size` ("light", "standard" or "large"), on `host`, a
+  /// computer joined here as a host, as `role`, and answers the deploy's
+  /// id at once: the host makes it afterwards, and it joins the directory
+  /// once it's started (`deploys` says where it is). What lets it join
+  /// goes to the host alone, never to the app or its driver. `invalid`
+  /// says why it can't be deployed (a name or size that isn't one, a host
+  /// that isn't one or is offline, a chat Claktory while the organization
+  /// has one or one is on its way). Only a person deploys, in a view on
+  /// their device: `not-granted` for an agent's tool call or any call
+  /// no person drives from a device.
+  deploy: func(name: string, size: string, host: string, role: deploy-role) -> result<string, org-error>;
+
+  /// Org role only, with `org.deploy.read`. The Claktories deployed from
+  /// here, newest first.
+  deploys: func() -> result<list<deploying>, org-error>;
 }

@@ -31,7 +31,7 @@ use crate::members::{claktory, person};
 const CATALOG: &str = "https://claktory.com/a2ui/catalog/v1";
 
 /// The real apps host, and the built app `name` (its manifest and wasm).
-fn built(name: &str) -> Option<(PathBuf, String, Vec<u8>)> {
+pub(crate) fn built(name: &str) -> Option<(PathBuf, String, Vec<u8>)> {
     let host = PathBuf::from(std::env::var_os("CLAKTORY_APPS_HOST_BIN")?);
     let app = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../apps").join(name);
     let manifest = std::fs::read_to_string(app.join("manifest.toml")).ok()?;
@@ -41,7 +41,7 @@ fn built(name: &str) -> Option<(PathBuf, String, Vec<u8>)> {
 
 /// Ships the app as one of Claktory's own, signed with a key the test
 /// counts as Claktory's, and runs apps with the real host.
-fn ship(factory: &Arc<Factory>, host: PathBuf, manifest: &str, wasm: &[u8], name: &str) {
+pub(crate) fn ship(factory: &Arc<Factory>, host: PathBuf, manifest: &str, wasm: &[u8], name: &str) {
     let key = SigningKey::from_bytes(&[21; 32]);
     factoryd::apps::trust_key_for_tests(&STANDARD.encode(key.verifying_key().as_bytes()));
     let folder = temp_dir().join("shipped");

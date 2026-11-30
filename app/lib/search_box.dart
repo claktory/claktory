@@ -640,6 +640,11 @@ class _FoundRowState extends State<FoundRow> {
         name: 'App',
         color: glyphColor,
       ),
+      _ when found.kind == FoundKind.needsYou => ExtensionGlyph(
+        icon: found.id == needsYouHistoryPlace ? 'history' : 'inbox',
+        name: found.label,
+        color: glyphColor,
+      ),
       _ => widget.glyph?.call(glyphColor) ?? CogGlyph(color: glyphColor),
     };
     final name = type.body.copyWith(color: palette.text);

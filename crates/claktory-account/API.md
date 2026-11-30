@@ -831,8 +831,12 @@ stands at `GET /account/approval?id=<id>`, looking again every 5 seconds.
 `"action"`: `delete_account`, `remove_claktory` or `remove_device`, with
 `says.name` the Claktory's or device's name ("" for the account), `seen` the
 browser's address, and a `fingerprint` of this request alone. An app that
-knows only `"claktory"` shows nothing of it, and no Claktory rings for it
-(it's in neither `waiting` nor `ended`). It's approved as a computer is, by
+knows only `"claktory"` shows nothing of it. A Claktory rings for it only
+through `web_waiting` (`[{"id", "action"}]`, the action as text and never
+the name, oldest first, while waiting and not run out) in
+`GET /v1/claktories/authorizations` and in the check-in's answer, never in
+`waiting`, `authorizations_waiting` or `ended`, so an older Claktory, whose
+apps know only computers joining, never rings for it. It's approved as a computer is, by
 a device signed in by email itself with a Claktory's word that it's allowed
 there (and on the DM list when that applies), and only then carried out, at
 once; declined or run out, nothing changes. Asking counts 5 an hour per

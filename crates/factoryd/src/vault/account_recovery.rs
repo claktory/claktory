@@ -195,7 +195,7 @@ mod tests {
     ];
 
     fn vault() -> Vault {
-        let dir = std::env::temp_dir().join(format!("vault-account-recovery-{}", crypto::hex(&crypto::random::<8>())));
+        let dir = crate::test_dir::create(&std::env::temp_dir());
         let vault = Vault::open_or_make(dir.join("vault"));
         vault.made_a_day_ago();
         vault.protect_with_account("acct1", "{}", &[7u8; 64]).expect("signed in");

@@ -41,7 +41,7 @@ async fn agents_commands_run_under_the_embedders_sandbox() {
 
     // A background task's shell too.
     let log = dir.join("task.log");
-    let (mut child, _) = factory_agent::tools::bash::spawn_detached(&dir, "cat kept/volume.img", &log, &[], "agent").expect("started");
+    let (mut child, _) = factory_agent::tools::bash::spawn_detached(&dir, "cat kept/volume.img", (&factory_agent::own_files::OwnFolder::new(&dir), &log), &[], "agent", None).expect("started");
     tokio::time::timeout(Duration::from_secs(60), child.wait()).await.expect("ended").expect("waited");
     let logged = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(!logged.contains("cookies") && logged.contains("Operation not permitted"), "{logged}");

@@ -487,8 +487,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_file_is_read_only_as_itself_through_no_link_or_junction() {
-        let dir = std::env::temp_dir().join(format!("import-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_dir::create(&std::env::temp_dir());
         std::fs::create_dir_all(dir.join("real")).expect("dir");
         let dir = dir.canonicalize().expect("canonical");
         let file = dir.join("real").join("key.p12");
@@ -521,8 +520,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_file_is_read_only_as_itself() {
-        let dir = std::env::temp_dir().join(format!("import-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_dir::create(&std::env::temp_dir());
         std::fs::create_dir_all(dir.join("real")).expect("dir");
         let dir = dir.canonicalize().expect("canonical");
         let file = dir.join("real/key.p12");

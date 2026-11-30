@@ -26,14 +26,16 @@ use tokio::io::AsyncReadExt;
 /// How long a request has to be dialled, sent and answered.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
-/// The endpoint an organization identity with [key] dials from: homed on
-/// the organization's [relays] only (none: direct addresses only, as an
-/// organization reached only over its VPN is), each relay shown [ticket]
-/// when the organization's door gave one, looking Claktories up only in
-/// [lookup] ([org_lookup]).
-pub async fn org_endpoint(key: SecretKey, relays: &[RelayUrl], ticket: Option<&str>, lookup: &Lookup) -> anyhow::Result<Endpoint> {
+/// The endpoint the identity with [key] in the organization [org] dials
+/// from: homed on the organization's [relays] only (as its link answer
+/// writes them; none: direct addresses only, as an organization reached
+/// only over its VPN is), each relay shown [ticket] when the
+/// organization's door gave one and the identity's member statement
+/// otherwise ([org_relays]), looking Claktories up only in [lookup]
+/// ([org_lookup]).
+pub async fn org_endpoint(key: SecretKey, org: Key, relays: &[String], ticket: Option<&str>, lookup: &Lookup) -> anyhow::Result<Endpoint> {
     let endpoint = Endpoint::builder(presets::Minimal)
-        .relay_mode(org_relays(relays, ticket))
+        .relay_mode(org_relays(relays, org, ticket))
         .secret_key(key)
         .transport_config(crate::tunnel::device_transport())
         .bind()
@@ -62,21 +64,53 @@ pub fn lookup_url(text: &str) -> anyhow::Result<url::Url> {
     Ok(url)
 }
 
-fn org_relays(relays: &[RelayUrl], ticket: Option<&str>) -> RelayMode {
+/// The organization's relays as iroh takes them. Each connection to one
+/// carries what lets its door through (06 §C): the door's [ticket] while
+/// the device isn't listed yet, and otherwise the identity's statement
+/// that it's [org]'s, signed by its endpoint key over the relay's URL as
+/// the link answer writes it, byte for byte, the organization's key and
+/// the time ([member_statement]).
+fn org_relays(relays: &[String], org: Key, ticket: Option<&str>) -> RelayMode {
+    let relays = relays_as_written(relays);
     if relays.is_empty() {
         return RelayMode::Disabled;
     }
     let map: RelayMap = relays
-        .iter()
-        .map(|url| {
-            let config = RelayConfig::from(url.clone());
+        .into_iter()
+        .map(|(url, written)| {
+            let config = RelayConfig::from(url);
             match ticket {
                 Some(ticket) => config.with_auth_token(ticket),
-                None => config,
+                None => config.with_authorization(door::member_tag(written, &org), member_statement(written.to_owned(), org)),
             }
         })
         .collect();
     RelayMode::Custom(map)
+}
+
+/// The relays among [relays] an organization may use, each once, with the
+/// text that named it first: a relay's URL is read into a normal form, and
+/// a member statement is signed over the text the door was named by. Over
+/// https, or in the clear only to this machine by its address
+/// (`door::org_relay_allowed`, as factoryd takes them).
+pub fn relays_as_written(relays: &[String]) -> Vec<(RelayUrl, &str)> {
+    let mut found: Vec<(RelayUrl, &str)> = Vec::new();
+    for relay in relays {
+        if let Ok(url) = relay.parse::<RelayUrl>()
+            && door::org_relay_allowed(&url)
+            && !found.iter().any(|(seen, _)| *seen == url)
+        {
+            found.push((url, relay));
+        }
+    }
+    found
+}
+
+/// What the identity says when it connects to [relay] (written as its
+/// organization's link answer names it): that it's the organization
+/// [org]'s, signed by its endpoint key at that moment.
+fn member_statement(relay: String, org: Key) -> impl Fn(&SecretKey) -> String + Send + Sync + 'static {
+    move |key| door::member_statement(&signing_key(key), &relay, &org, u64::try_from(now()).unwrap_or_default())
 }
 
 /// The key an identity signs its requests with: its endpoint's own.
@@ -150,7 +184,8 @@ pub struct Ask<'a> {
     pub org: Key,
     /// The Claktory asked.
     pub to: Key,
-    pub relays: &'a [RelayUrl],
+    /// The organization's relays, as its link answer writes them.
+    pub relays: &'a [String],
     pub addresses: &'a [SocketAddr],
     pub lookup: &'a Lookup,
     /// The door's ticket, while the device isn't one of the organization's
@@ -184,11 +219,12 @@ pub async fn request(ask: Ask<'_>) -> Result<Vec<u8>, Failed> {
     let frame = Request::sign(&signing_key(ask.device), &from, creds, &ask.to, ask.method, ask.body, id, now());
     let request_id = serde_json::from_slice::<envelope::RequestHeader>(&frame.header).map(|header| header.id).unwrap_or_default();
 
-    let endpoint = org_endpoint(ask.device.clone(), ask.relays, ask.ticket, ask.lookup).await.map_err(|error| unreachable(&error))?;
+    let endpoint =
+        org_endpoint(ask.device.clone(), ask.org, ask.relays, ask.ticket, ask.lookup).await.map_err(|error| unreachable(&error))?;
     let target = EndpointId::from_bytes(&ask.to.0).map_err(|error| unreachable(&error))?;
     let mut addr = EndpointAddr::new(target);
-    for relay in ask.relays {
-        addr = addr.with_relay_url(relay.clone());
+    for (relay, _) in relays_as_written(ask.relays) {
+        addr = addr.with_relay_url(relay);
     }
     for address in ask.addresses {
         addr = addr.with_ip_addr(*address);
@@ -435,6 +471,73 @@ mod tests {
     }
 
     #[test]
+    fn each_relay_hears_the_identitys_statement_over_its_url_as_written_or_the_doors_ticket() {
+        let device = SecretKey::generate();
+        let org = public(&SigningKey::from_bytes(&[7; 32]));
+        let written = vec![
+            "https://R1.acme.example".to_owned(),
+            "https://r1.acme.example/".to_owned(),
+            "https://r2.acme.example/door/".to_owned(),
+            "not a relay".to_owned(),
+            "ftp://r3.acme.example/".to_owned(),
+            "http://r4.acme.example/".to_owned(),
+        ];
+        let RelayMode::Custom(map) = org_relays(&written, org, None) else { panic!("the organization's relays") };
+        let urls: Vec<RelayUrl> = map.urls();
+        assert_eq!(urls.len(), 2, "each relay once, https only: {urls:?}");
+        for (relay, text) in
+            [("https://r1.acme.example/", "https://R1.acme.example"), ("https://r2.acme.example/door/", "https://r2.acme.example/door/")]
+        {
+            let config = map.get(&relay.parse().unwrap()).expect(relay);
+            assert_eq!(config.auth_token, None);
+            let statement = config.authorization.as_ref().expect("a statement").header_value(&device);
+            let said = door::verify_member_statement(&statement, text, &endpoint_key(&device)).expect("over the relay as first written");
+            assert_eq!(said.org, org);
+            assert!(said.time.abs_diff(now() as u64) <= 5);
+            if relay != text {
+                assert_eq!(door::verify_member_statement(&statement, relay, &endpoint_key(&device)), None, "not over its normal form");
+            }
+        }
+
+        // Made again, the same: a relay map given them again changes nothing.
+        let RelayMode::Custom(again) = org_relays(&written, org, None) else { panic!("the organization's relays") };
+        assert_eq!(map.relays::<Vec<_>>(), again.relays::<Vec<_>>());
+        let RelayMode::Custom(other) = org_relays(&written, Key([8; 32]), None) else { panic!("the organization's relays") };
+        assert_ne!(map.relays::<Vec<_>>(), other.relays::<Vec<_>>(), "another organization's say something else");
+
+        let RelayMode::Custom(map) = org_relays(&written, org, Some("the ticket")) else { panic!("the organization's relays") };
+        for config in map.relays::<Vec<_>>() {
+            assert_eq!(config.auth_token.as_deref(), Some("the ticket"), "the ticket while the device isn't listed");
+            assert!(config.authorization.is_none());
+        }
+        assert!(matches!(org_relays(&["not a relay".to_owned()], org, None), RelayMode::Disabled));
+    }
+
+    #[test]
+    fn an_organizations_relays_are_https_or_on_this_machine_by_its_address() {
+        let written: Vec<String> = [
+            "https://r1.acme.example/",
+            "http://127.0.0.1:7842/",
+            "http://[::1]:7842/",
+            "http://localhost:7842/",
+            "http://127.0.0.1.nip.io/",
+            "http://127.0.0.1@evil.example/",
+            "http://user@127.0.0.1:7842/",
+            "http://[::ffff:127.0.0.1]:7842/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://10.0.0.4/",
+            "http://192.168.1.2/",
+            "http://relay.acme.example/",
+            "http://0.0.0.0/",
+            "http://[::]/",
+        ]
+        .map(str::to_owned)
+        .into();
+        let kept: Vec<&str> = relays_as_written(&written).into_iter().map(|(_, text)| text).collect();
+        assert_eq!(kept, ["https://r1.acme.example/", "http://127.0.0.1:7842/", "http://[::1]:7842/"]);
+    }
+
+    #[test]
     fn a_pass_holds_only_from_its_organization_for_this_device() {
         let org = SigningKey::from_bytes(&[7; 32]);
         let device = SecretKey::generate();
@@ -467,10 +570,10 @@ mod tests {
     #[test]
     fn an_organization_identity_homes_only_on_its_organizations_relays_with_its_ticket() {
         let relay: RelayUrl = "https://relay.acme.example/".parse().unwrap();
-        let RelayMode::Custom(map) = org_relays(std::slice::from_ref(&relay), Some("ticket")) else { panic!("custom") };
+        let RelayMode::Custom(map) = org_relays(&[relay.to_string()], Key([7; 32]), Some("ticket")) else { panic!("custom") };
         assert_eq!(map.urls::<Vec<_>>(), vec![relay.clone()]);
         assert_eq!(map.get(&relay).unwrap().auth_token.as_deref(), Some("ticket"));
-        assert!(matches!(org_relays(&[], None), RelayMode::Disabled), "none: never Claktory's or n0's");
+        assert!(matches!(org_relays(&[], Key([7; 32]), None), RelayMode::Disabled), "none: never Claktory's or n0's");
     }
 
     #[test]

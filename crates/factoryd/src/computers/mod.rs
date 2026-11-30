@@ -25,17 +25,24 @@ pub(crate) mod calls;
 pub(crate) mod cards;
 pub(crate) mod checkouts;
 mod checks;
+pub mod deploy;
+pub(crate) mod egress;
 pub(crate) mod files;
 pub(crate) mod held;
 mod hostkeys;
 pub mod host;
 pub(crate) mod moves;
 pub(crate) mod names;
+mod owned;
 pub(crate) mod ops;
+pub(crate) mod org_create;
+pub mod org_run;
 pub(crate) mod repos;
 pub(crate) mod requests;
 pub(crate) mod resources;
 pub(crate) mod route;
+#[cfg(feature = "test-hooks")]
+pub use resources::set_sample_for_test;
 mod runs;
 pub(crate) mod ssh;
 mod update;
@@ -122,6 +129,8 @@ pub(crate) struct Computers {
     /// Tests: how long a held tool call waits, in ms, in place of
     /// `held::HOLD` (0).
     hold_ms: std::sync::atomic::AtomicU64,
+    /// What each host runs, as it last said (`deploy::list_all`).
+    pub(crate) known: deploy::Known,
 }
 
 #[derive(Default)]
@@ -192,6 +201,7 @@ struct Row {
     root: String,
     added: i64,
     last_seen: i64,
+    heavy_slots: u32,
 }
 
 struct Waiting {
@@ -202,9 +212,23 @@ struct Waiting {
 struct Live {
     connection: Connection,
     disk_free: u64,
+    /// Its version's problem, if any.
     problem: v1::ComputerProblem,
+    /// Whether it can contain its agents' commands, as it last said.
+    containing: wire::Containing,
     /// A host's runtime and disk mode, as it said in its hello.
     runtime: String,
+}
+
+impl Live {
+    /// Its problem now, with home containing agents' commands (`contain`)
+    /// or not: one that can't contain them can't run them then.
+    fn problem(&self, contain: bool) -> v1::ComputerProblem {
+        match self.problem {
+            v1::ComputerProblem::None if contain && !self.containing.able => v1::ComputerProblem::NoContainment,
+            problem => problem,
+        }
+    }
 }
 
 impl Row {
@@ -331,6 +355,7 @@ impl Computers {
     /// The computers for the Workspace.
     pub(crate) fn view(&self, factory: &Factory) -> Vec<v1::Computer> {
         let now = now_ms();
+        let contain = crate::sandbox::on(factory);
         self.with(factory, |state, rows| {
             rows.iter()
                 .map(|row| {
@@ -343,7 +368,7 @@ impl Computers {
                     let (computer_state, problem) = match (row.key.is_empty(), waiting, live) {
                         (true, Some(_), _) => (v1::ComputerState::Joining, v1::ComputerProblem::None),
                         (true, None, _) => (v1::ComputerState::Joining, v1::ComputerProblem::JoinExpired),
-                        (false, _, Some(live)) => (v1::ComputerState::Connected, live.problem),
+                        (false, _, Some(live)) => (v1::ComputerState::Connected, live.problem(contain && !row.is_host())),
                         (false, _, None) => (v1::ComputerState::Offline, v1::ComputerProblem::Unreachable),
                     };
                     v1::Computer {
@@ -379,6 +404,8 @@ impl Computers {
                         updates_itself: said.is_some_and(|said| said.updates),
                         role: role.into(),
                         runtime: live.filter(|_| row.is_host()).map(|live| live.runtime.clone()).unwrap_or_default(),
+                        claktories: if row.is_host() { deploy::shown(factory, &row.id) } else { Vec::new() },
+                        heavy_slots: row.heavy_slots,
                     }
                 })
                 .collect()
@@ -393,12 +420,19 @@ impl Computers {
         let now = now_ms();
         let known =
             self.with(factory, |state, rows| rows.iter().any(|row| row.key == key) || state.joins.values().any(|join| join.expires > now));
-        known || was_removed(factory, key)
+        known || was_removed(factory, key) || named_waiting(factory, key)
     }
 
     /// Whether the tunnel should run for them: while there's any computer.
     pub(crate) fn wants_tunnel(&self, factory: &Factory) -> bool {
         self.with(factory, |_, rows| !rows.is_empty())
+    }
+
+    /// The keys (hex) of the hosts this Claktory holds.
+    pub(crate) fn host_keys(&self, factory: &Factory) -> Vec<String> {
+        self.with(factory, |_, rows| {
+            rows.iter().filter(|row| row.role() == wire::ROLE_HOST && !row.key.is_empty()).map(|row| row.key.clone()).collect()
+        })
     }
 
     /// Whether `key` is a pinned worker's: never let in as a device.
@@ -514,19 +548,73 @@ impl Computers {
         })
     }
 
-    /// The link to `computer`'s worker, while it's connected and runs this
-    /// Claktory's version; why not otherwise.
-    pub(crate) fn link(&self, factory: &Factory, computer: &str) -> Result<Connection, Offline> {
+    /// The link to `computer`'s worker, while it's connected, runs this
+    /// Claktory's version and, while home contains agents' commands, can
+    /// contain them too; why not otherwise. Each request it sends says
+    /// whether home contains them now (`wire::Link`).
+    pub(crate) fn link(&self, factory: &Factory, computer: &str) -> Result<wire::Link, Offline> {
+        self.link_as(factory, computer, true)
+    }
+
+    /// `link` for what starts no agent's command there: the person's own
+    /// command cards (which run uncontained there as here), files read for
+    /// them, attachments copied, the computer's numbers. Whether the worker
+    /// can contain agents' commands doesn't matter to those.
+    pub(crate) fn link_for_person(&self, factory: &Factory, computer: &str) -> Result<wire::Link, Offline> {
+        self.link_as(factory, computer, false)
+    }
+
+    fn link_as(&self, factory: &Factory, computer: &str, agents: bool) -> Result<wire::Link, Offline> {
+        let contain = crate::sandbox::on(factory);
         self.with(factory, |state, rows| {
             if !rows.iter().any(|row| row.id == computer) {
                 return Err(Offline::Removed);
             }
-            match state.live.get(computer) {
-                Some(live) if usable(live.problem) => Ok(live.connection.clone()),
-                Some(_) => Err(Offline::OtherVersion),
-                None => Err(Offline::Away),
+            let Some(live) = state.live.get(computer) else { return Err(Offline::Away) };
+            let refused = || Offline::NoContainment(live.containing.why.clone().unwrap_or_else(|| "it can't contain agents' commands".to_owned()));
+            match live.problem(contain && agents) {
+                v1::ComputerProblem::NoContainment => Err(refused()),
+                // An older worker runs calls until it updates, but never
+                // uncontained ones while home contains them.
+                _ if contain && agents && !live.containing.able => Err(refused()),
+                problem if usable(problem) => Ok(wire::Link::new(live.connection.clone(), contain)),
+                _ => Err(Offline::OtherVersion),
             }
         })
+    }
+
+    /// Tells every connected worker that home contains its agents'
+    /// commands now, or not (`wire::Request::Contain`); each reports
+    /// whether it can then.
+    pub(crate) fn contain_changed(&self, factory: &Factory) {
+        let on = crate::sandbox::on(factory);
+        let links: Vec<(String, Connection)> =
+            self.with(factory, |state, _| state.live.iter().map(|(id, live)| (id.clone(), live.connection.clone())).collect());
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        for (computer, connection) in links {
+            runtime.spawn(async move {
+                let (link, request) = (wire::Link::new(connection, on), wire::Request::Contain { on });
+                let asked = link.ask::<serde_json::Value>(&request, wire::SMALL);
+                if !matches!(tokio::time::timeout(Duration::from_secs(30), asked).await, Ok(Ok(_))) {
+                    tracing::warn!(computer, "a worker didn't answer that containment changed: it hears at its next link");
+                }
+            });
+        }
+    }
+
+    /// What `computer`'s worker on `connection` says of whether it can
+    /// contain commands now.
+    fn containing(&self, factory: &Factory, computer: &str, connection: &Connection, containing: wire::Containing) {
+        let changed = self.with(factory, |state, _| match state.live.get_mut(computer) {
+            Some(live) if live.connection.stable_id() == connection.stable_id() && live.containing != containing => {
+                live.containing = containing;
+                true
+            }
+            _ => false,
+        });
+        if changed {
+            factory.broadcast_workspace(&factory.lock());
+        }
     }
 
     /// The computer `agent` is placed on, and why it can't run its calls
@@ -550,6 +638,11 @@ impl Computers {
     /// The key `computer` joined with; None once it's removed.
     pub(crate) fn key_of(&self, factory: &Factory, computer: &str) -> Option<String> {
         self.with(factory, |_, rows| rows.iter().find(|row| row.id == computer && !row.key.is_empty()).map(|row| row.key.clone()))
+    }
+
+    /// The heavy jobs the person set for `computer`: 0 for automatic.
+    pub(crate) fn heavy_slots(&self, factory: &Factory, computer: &str) -> u32 {
+        self.with(factory, |_, rows| rows.iter().find(|row| row.id == computer).map_or(0, |row| row.heavy_slots))
     }
 
     /// Woken whenever a computer's worker is connected again.
@@ -594,7 +687,7 @@ pub(crate) struct There {
 }
 
 /// Why a computer can't run a call now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Offline {
     /// Not connected now: it may come back.
     Away,
@@ -603,6 +696,8 @@ pub(crate) enum Offline {
     OtherVersion,
     /// Removed meanwhile.
     Removed,
+    /// Home contains agents' commands, and it can't: why, in its words.
+    NoContainment(String),
 }
 
 /// The worker's folder as its hello says, if it's one home can name paths
@@ -623,7 +718,7 @@ fn load(factory: &Factory) -> rusqlite::Result<(Vec<Row>, HashMap<String, String
     let placements =
         statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<HashMap<String, String>>>()?;
     let mut statement =
-        db.prepare("SELECT id, name, key, role, ssh, os, host_name, root, added, last_seen FROM computers ORDER BY added, id")?;
+        db.prepare("SELECT id, name, key, role, ssh, os, host_name, root, added, last_seen, heavy_slots FROM computers ORDER BY added, id")?;
     let rows = statement
         .query_map([], |row| {
             Ok(Row {
@@ -637,6 +732,7 @@ fn load(factory: &Factory) -> rusqlite::Result<(Vec<Row>, HashMap<String, String
                 root: row.get(7)?,
                 added: row.get(8)?,
                 last_seen: row.get(9)?,
+                heavy_slots: row.get(10)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<Row>>>()?;
@@ -849,6 +945,17 @@ pub(crate) fn forget_agent(factory: &Factory, agent: &str) {
 /// RemoveComputer: its key is refused from now on, its agents come home,
 /// and it's forgotten. Its files there stay there.
 pub(crate) fn remove(factory: &Arc<Factory>, id: &str) -> Result<(), RequestError> {
+    remove_closing(factory, id, wire::REMOVED, b"this computer was removed")
+}
+
+/// Lets go of a host handed over to the organization's Claktory: it's
+/// removed here, its key refused from now on, and its link, if still open,
+/// closes without telling it it was removed, so it keeps its new home.
+pub(crate) fn let_go(factory: &Arc<Factory>, id: &str) -> Result<(), RequestError> {
+    remove_closing(factory, id, wire::HANDED_OVER, b"handed over")
+}
+
+fn remove_closing(factory: &Arc<Factory>, id: &str, code: u32, reason: &[u8]) -> Result<(), RequestError> {
     let computers = &factory.computers;
     let removed = computers.with(factory, |state, rows| {
         let Some(at) = rows.iter().position(|row| row.id == id) else {
@@ -878,7 +985,11 @@ pub(crate) fn remove(factory: &Arc<Factory>, id: &str) -> Result<(), RequestErro
     })?;
     let (row, live, placed) = removed;
     if let Some(live) = live {
-        live.connection.close(wire::REMOVED.into(), b"this computer was removed");
+        live.connection.close(code.into(), reason);
+    }
+    if row.role() == wire::ROLE_HOST {
+        // The door lets it through the organization's relays no more.
+        crate::org::door::changed(factory);
     }
     calls::computer_gone(factory, &row.id);
     ssh::forget(factory, &row.id);
@@ -891,6 +1002,36 @@ pub(crate) fn remove(factory: &Arc<Factory>, id: &str) -> Result<(), RequestErro
         }
     }
     tracing::info!(computer = %row.id, "a computer was removed: its key is refused from now on");
+    factory.broadcast_workspace(&factory.lock());
+    Ok(())
+}
+
+/// SetComputerHeavySlots: how many heavy jobs the agents placed on a
+/// computer run there at once, 0 for its own automatic count. Its worker
+/// hears it now when it's connected, and with every tool call.
+pub(crate) fn set_heavy_slots(factory: &Factory, id: &str, slots: u32) -> Result<(), RequestError> {
+    if slots > crate::heavy::MOST_SLOTS {
+        return Err(RequestError::Computer(format!("Builds at once is a whole number from 1 to {}, or 0 for automatic.", crate::heavy::MOST_SLOTS)));
+    }
+    factory.computers.with(factory, |_, rows| {
+        let Some(row) = rows.iter_mut().find(|row| row.id == id) else {
+            return Err(RequestError::Computer(format!("There's no computer \"{id}\".")));
+        };
+        let kept = factory.store.db().execute("UPDATE computers SET heavy_slots = ?2 WHERE id = ?1", params![id, slots]);
+        kept.map_err(|error| RequestError::Computer(format!("Claktory couldn't keep the computer's heavy jobs: {error}")))?;
+        row.heavy_slots = slots;
+        Ok(())
+    })?;
+    if let Ok(connection) = factory.computers.link_for_person(factory, id) {
+        let computer = id.to_owned();
+        tokio::spawn(async move {
+            let told = connection.ask::<serde_json::Value>(&wire::Request::HeavySlots { slots }, 1024).await;
+            if let Err(why) = told {
+                tracing::info!(computer, why, "a computer's worker didn't take its heavy jobs now: it hears them with its next tool call");
+            }
+        });
+    }
+    tracing::info!(computer = id, slots, "a computer's heavy jobs were set");
     factory.broadcast_workspace(&factory.lock());
     Ok(())
 }
@@ -955,11 +1096,14 @@ pub(crate) async fn serve(connection: Connection, factory: Weak<Factory>) {
             break;
         }
         match report {
-            wire::Report::Status { disk_free } => strong.computers.with(&strong, |state, _| {
-                if let Some(live) = state.live.get_mut(&computer) {
-                    live.disk_free = disk_free;
-                }
-            }),
+            wire::Report::Status { disk_free, containing } => {
+                strong.computers.with(&strong, |state, _| {
+                    if let Some(live) = state.live.get_mut(&computer) {
+                        live.disk_free = disk_free;
+                    }
+                });
+                strong.computers.containing(&strong, &computer, &connection, containing);
+            }
             wire::Report::TaskFinished { agent, finished } => calls::task_finished(&strong, &computer, &agent, finished),
             wire::Report::Updating { version } => updating(&strong, &computer, &version, None),
             wire::Report::UpdateFailed { version, why } => updating(&strong, &computer, &version, Some(&why)),
@@ -1034,6 +1178,7 @@ fn welcome(factory: &Arc<Factory>, key: &str, hello: &wire::Hello, connection: &
         );
     }
     let now = now_ms();
+    let contain = crate::sandbox::on(factory);
     let reported_now = (reported(&hello.os), reported(&hello.host_name), hello.root.chars().take(1024).collect::<String>());
     let runtime: String = reported(&hello.runtime).chars().take(NAME_MOST).collect();
     let joined = factory.computers.with(factory, |state, rows| {
@@ -1054,6 +1199,29 @@ fn welcome(factory: &Arc<Factory>, key: &str, hello: &wire::Hello, connection: &
                 rows[at].key = key.to_owned();
                 rows[at].role = rows[at].role().to_owned();
                 at
+            }
+            // A host the organization's bootstrap named by this key, taken on
+            // once, within its time.
+            (None, None) if hello.role == wire::ROLE_HOST && named_host(factory, key) => {
+                let name = match reported(&hello.host_name) {
+                    name if name.is_empty() => "Host".to_owned(),
+                    name => name,
+                };
+                let id = new_id(&name, rows);
+                let kept = factory.store.db().execute(
+                    "INSERT INTO computers (id, name, role, key, added) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![id, name, wire::ROLE_HOST, key, now],
+                );
+                if let Err(error) = kept {
+                    tracing::error!(%error, "could not keep a host the bootstrap named");
+                    // Not taken on after all: its next hello may be, within its time.
+                    let _ = factory.store.db().execute("UPDATE org_hosts_named SET joined = NULL WHERE key = ?1", [key]);
+                    return Err(Turned::Code(None));
+                }
+                tracing::info!(computer = %id, "a host the organization's bootstrap named joined");
+                crate::org::door::changed(factory);
+                rows.push(Row { id, name, key: key.to_owned(), role: wire::ROLE_HOST.to_owned(), added: now, ..Row::default() });
+                rows.len() - 1
             }
             (None, None) => return Err(Turned::Code(None)),
         };
@@ -1077,9 +1245,14 @@ fn welcome(factory: &Arc<Factory>, key: &str, hello: &wire::Hello, connection: &
             version if crate::update::newer(crate::update::VERSION, version) => v1::ComputerProblem::OlderVersion,
             _ => v1::ComputerProblem::NewerVersion,
         };
-        if let Some(before) =
-            state.live.insert(row.id.clone(), Live { connection: connection.clone(), disk_free: hello.disk_free, problem, runtime: runtime.clone() })
-        {
+        let live = Live {
+            connection: connection.clone(),
+            disk_free: hello.disk_free,
+            problem,
+            containing: hello.containing.clone(),
+            runtime: runtime.clone(),
+        };
+        if let Some(before) = state.live.insert(row.id.clone(), live) {
             before.connection.close(0u32.into(), b"connected again");
         }
         if problem == v1::ComputerProblem::None {
@@ -1109,7 +1282,7 @@ fn welcome(factory: &Arc<Factory>, key: &str, hello: &wire::Hello, connection: &
                 came_back(factory, &row.id);
             }
             let update_to = (hello.version != crate::update::VERSION).then(|| crate::update::VERSION.to_owned());
-            wire::Welcome::Joined { computer: row.id, name: row.name, version: crate::update::VERSION.to_owned(), update_to }
+            wire::Welcome::Joined { computer: row.id, name: row.name, version: crate::update::VERSION.to_owned(), update_to, contain }
         }
         Err(Turned::Code(tried)) => {
             if let Some(row) = tried {
@@ -1133,6 +1306,26 @@ fn welcome(factory: &Arc<Factory>, key: &str, hello: &wire::Hello, connection: &
             )
         }
     }
+}
+
+/// Whether `key` (hex) is a host this organization's bootstrap named that
+/// may still be taken on: let through to say its hello.
+fn named_waiting(factory: &Factory, key: &str) -> bool {
+    factory
+        .store
+        .db()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM org_hosts_named WHERE key = ?1 AND joined IS NULL AND until >= ?2)",
+            params![key, now_ms() / 1000],
+            |row| row.get(0),
+        )
+        .unwrap_or(false)
+}
+
+/// Whether `key` (hex) is a host this organization's bootstrap named, not
+/// taken on yet: taken on now if so.
+fn named_host(factory: &Factory, key: &str) -> bool {
+    claktory_link::Key::from_hex(key).is_some_and(|key| crate::org::bootstrap::take_named_host(factory, &key))
 }
 
 /// Why a worker's hello isn't let in.
@@ -1166,8 +1359,7 @@ fn tell_tried(factory: &Factory, row: &Row) {
 
 /// Whether a worker's link answers within `within`.
 pub(crate) async fn answers(connection: &Connection, within: Duration) -> bool {
-    let asked = wire::ask::<serde_json::Value>(connection, &wire::Request::Ping, 1024);
-    matches!(tokio::time::timeout(within, asked).await, Ok(Ok(_)))
+    matches!(tokio::time::timeout(within, wire::ping(connection)).await, Ok(Ok(())))
 }
 
 /// Tells the person, once a computer, that its key connected from two

@@ -237,7 +237,9 @@ async fn cards_decided_together_stay_on_one_page_and_search_folds_any_case() {
     assert_eq!(titles(&list(&mut client, "CITTÀ", 0, 0).await), ["Città da visitare"]);
     assert_eq!(titles(&list(&mut client, "BUILDER", 0, 1).await), ["Third", "Second", "First"]);
 
-    // A question /clear closed unseen was never the person's to dismiss.
+    // A question /clear closed unseen was never the person's to dismiss,
+    // nor its agent's to take back: it shows withdrawn, saying why in
+    // Claktory's words, so the person sees it was asked.
     db.execute(
         "INSERT INTO asks (agent, title, body, wants_text, created, state, answer) VALUES ('builder', 'Left waiting', '', 0, ?1, 'pending', '')",
         params![now],
@@ -247,7 +249,23 @@ async fn cards_decided_together_stay_on_one_page_and_search_folds_any_case() {
     assert!(matches!(client.request(client_message::Body::RunCommand(clear)).await.body, Body::Ack(_)));
     let state: String = db.query_row("SELECT state FROM asks WHERE title = 'Left waiting'", [], |row| row.get(0)).expect("its state");
     assert_eq!(state, "cleared");
-    assert!(titles(&list(&mut client, "", 0, 0).await).iter().all(|title| *title != "Left waiting"));
+    // And one a version before this closed so, not saying why.
+    db.execute(
+        "INSERT INTO asks (agent, title, body, wants_text, created, state, answer, decided) VALUES ('builder', 'Closed before', '', 0, ?1, 'cleared', '', ?2)",
+        params![now - 120_000, now - 90_000],
+    )
+    .expect("an ask cleared before");
+    let history = list(&mut client, "", 0, 0).await;
+    let record = |title: &str| history.records.iter().find(|record| record.title == title).unwrap_or_else(|| panic!("{title} listed"));
+    let left = record("Left waiting");
+    assert_eq!((left.outcome(), left.kind()), (Outcome::Withdrawn, Kind::Question));
+    assert_eq!(left.closed_reason, "Builder's conversation was cleared.");
+    assert_eq!((left.agent_reason.as_str(), left.agent_name.as_str()), ("", "Builder"));
+    let before = record("Closed before");
+    assert_eq!(before.outcome(), Outcome::Withdrawn);
+    assert_eq!(before.closed_reason, "Builder's conversation was cleared or went back to before this was asked.");
+    // Only those: one answered says nothing of it.
+    assert!(history.records.iter().filter(|record| !record.closed_reason.is_empty()).count() == 2);
 }
 
 #[tokio::test]
@@ -289,6 +307,8 @@ async fn rivets_app_grants_are_named_by_app_and_agent_never_by_its_reason() {
         rows,
         [
             (Kind::AppGrant, Outcome::Denied, "Give Città access to calendar", "builder", ""),
+            // Closed unseen: withdrawn, never the person's decline.
+            (Kind::AppGrant, Outcome::Withdrawn, "Give Città access to Direct messages", "builder", ""),
             (Kind::AppGrant, Outcome::Failed, "Give gone access to Direct messages", "builder", ""),
             (Kind::AppGrant, Outcome::Denied, "Give Città access to Direct messages", "builder", ""),
             (Kind::AppGrant, Outcome::Approved, "Give Città access to Direct messages", "builder", "Only the launch thread."),
@@ -296,10 +316,10 @@ async fn rivets_app_grants_are_named_by_app_and_agent_never_by_its_reason() {
     );
     assert!(!format!("{all:?}").contains("MARKER"), "Rivet's reason is never shown");
     // Found by the agent it was for, the app, the comment or the reason.
-    assert_eq!(list(&mut client, "CITTÀ", 0, 0).await.records.len(), 3);
-    assert_eq!(list(&mut client, "direct", 0, 0).await.records.len(), 3);
+    assert_eq!(list(&mut client, "CITTÀ", 0, 0).await.records.len(), 4);
+    assert_eq!(list(&mut client, "direct", 0, 0).await.records.len(), 4);
     assert_eq!(list(&mut client, "launch", 0, 0).await.records.len(), 1);
-    assert_eq!(list(&mut client, "marker", 0, 0).await.records.len(), 4);
+    assert_eq!(list(&mut client, "marker", 0, 0).await.records.len(), 5);
 }
 
 /// History says a card's own outcome: the step a
@@ -404,4 +424,40 @@ async fn history_says_where_a_procedure_ended_and_how_a_secret_was_given() {
     assert_eq!(secret("Dismissed"), (Outcome::Dismissed, Secret::Unspecified, "", "", false));
     // Every other card says nothing of steps or secrets.
     assert_eq!((record("Gave").step, record("All done").secret_outcome()), (0, Secret::Unspecified));
+}
+
+#[tokio::test]
+async fn every_card_clear_closes_unseen_shows_withdrawn_saying_why() {
+    let dir = temp_dir();
+    let (addr, _factory) = start(&dir).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Builder", "")).await;
+
+    // One of each card /clear closes, waiting, as Claktory keeps them.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("now").as_millis() as i64;
+    let db = rusqlite::Connection::open(home_of(addr).db_path()).expect("factory.db");
+    let waiting = [
+        "INSERT INTO provider_requests (id, agent, kind, provider, asked, card, state, created) VALUES ('p1', 'builder', 1, 'openai', '', X'', 'pending', ?1)",
+        "INSERT INTO update_requests (id, agent, version, card, state, created) VALUES ('u1', 'builder', '9.9.9', X'', 'pending', ?1)",
+        "INSERT INTO computer_requests (id, agent, kind, card, state, created) VALUES ('c1', 'builder', 'add', X'', 'pending', ?1)",
+        "INSERT INTO app_access_proposals (id, agent, app, version, key, incarnations, card, digest, state, created) VALUES ('a1', 'builder', 'charts', '1', '', '', X'', '', 'pending', ?1)",
+        "INSERT INTO app_grant_proposals (id, agent, grantee, incarnation, app, scopes, resources, expires, reason, state, created) VALUES ('g1', 'builder', 'builder', '', 'dms', '[]', '[]', 0, 'For the launch', 'pending', ?1)",
+        "INSERT INTO org_create_requests (id, agent, servers, path, card, state, created) VALUES ('o1', 'builder', '[]', '', X'', 'pending', ?1)",
+    ];
+    for insert in waiting {
+        db.execute(insert, params![now]).unwrap_or_else(|error| panic!("{insert}: {error}"));
+    }
+    let clear = v1::RunCommand { agent_id: "builder".into(), name: "clear".into(), args: String::new() };
+    assert!(matches!(client.request(client_message::Body::RunCommand(clear)).await.body, Body::Ack(_)));
+
+    let history = list(&mut client, "", 0, 0).await;
+    let kinds = [Kind::ProviderRequest, Kind::UpdateRequest, Kind::ComputerRequest, Kind::AppAccess, Kind::AppGrant, Kind::OrgCreateRequest];
+    for kind in kinds {
+        let record = history.records.iter().find(|record| record.kind() == kind).unwrap_or_else(|| panic!("{kind:?} listed: {history:?}"));
+        assert_eq!(record.outcome(), Outcome::Withdrawn, "{kind:?}");
+        assert_eq!(record.closed_reason, "Builder's conversation was cleared.", "{kind:?}");
+        assert_eq!(record.agent_reason, "", "{kind:?}: the words why are Claktory's");
+    }
 }

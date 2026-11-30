@@ -87,6 +87,17 @@ String mimeOf(String name) {
         'html': 'text/html',
         'zip': 'application/zip',
         'm4a': 'audio/mp4',
+        'aac': 'audio/aac',
+        'mp3': 'audio/mpeg',
+        'wav': 'audio/wav',
+        'flac': 'audio/flac',
+        'ogg': 'audio/ogg',
+        'opus': 'audio/ogg',
+        'oga': 'audio/ogg',
+        'm4b': 'audio/mp4',
+        'aif': 'audio/aiff',
+        'aiff': 'audio/aiff',
+        'caf': 'audio/x-caf',
       }[name.substring(dot + 1).toLowerCase()] ??
       '';
 }

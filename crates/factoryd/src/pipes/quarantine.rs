@@ -225,7 +225,7 @@ pub(crate) fn set(factory: &Arc<Factory>, pipe: &str, ids: Vec<String>) {
                 factory,
                 pipe,
                 format!(
-                    "{} is no longer limited to this pipe: it can run commands, reach your files and use secrets on this computer.",
+                    "{} is no longer limited to this pipe and can run commands, reach your files and use secrets on this computer.",
                     name(id)
                 ),
             );
@@ -253,12 +253,12 @@ pub(crate) fn kept(factory: &Arc<Factory>, before: &Record, lift: &[String]) {
         line(
             factory,
             &record.id,
-            format!("{} left the pipe and stays limited until you lift it here or clear its conversation.", factory.agent_name(id)),
+            format!("{name} left the pipe and stays limited until you lift the limit here or clear {name}'s conversation.", name = factory.agent_name(id)),
         );
     }
     for id in &lifted {
         released(factory, id, &record, &person);
-        line(factory, &record.id, format!("You let {} go: it's no longer limited by this pipe.", factory.agent_name(id)));
+        line(factory, &record.id, format!("You let {name} go: {name} is no longer limited by this pipe.", name = factory.agent_name(id)));
     }
 }
 
@@ -267,7 +267,7 @@ pub(crate) fn kept(factory: &Arc<Factory>, before: &Record, lift: &[String]) {
 pub(crate) fn cleared(factory: &Factory, agent: &str) {
     for record in factory.pipes.all().into_iter().filter(|record| record.kept_limited.iter().any(|id| id == agent)) {
         change(factory, &record.id, |record| record.kept_limited.retain(|id| id != agent));
-        line(factory, &record.id, format!("{}'s conversation was cleared: it's no longer limited by this pipe.", factory.agent_name(agent)));
+        line(factory, &record.id, format!("{name}'s conversation was cleared, so {name} is no longer limited by this pipe.", name = factory.agent_name(agent)));
     }
 }
 

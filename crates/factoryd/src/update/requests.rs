@@ -395,11 +395,12 @@ pub(crate) fn pending_of(store: &Store, agent: &str) -> bool {
 }
 
 /// The agent's conversation was cleared: its waiting cards can't be seen
-/// any more, so they close as 'cleared' (shown as declined), without
+/// any more, so they close as 'cleared' (shown as declined; Needs
+/// you's history lists them withdrawn, saying why from `closed`), without
 /// telling it.
 pub(crate) fn cleared(store: &Store, agent: &str) -> rusqlite::Result<()> {
     store.db().execute(
-        "UPDATE update_requests SET state = 'cleared', decided = ?2 WHERE agent = ?1 AND state = 'pending'",
+        "UPDATE update_requests SET state = 'cleared', decided = ?2, closed = 'cleared' WHERE agent = ?1 AND state = 'pending'",
         params![agent, now_ms()],
     )?;
     Ok(())
@@ -409,7 +410,7 @@ pub(crate) fn cleared(store: &Store, agent: &str) -> rusqlite::Result<()> {
 /// its cards made since then close as /clear's do.
 pub(crate) fn cleared_since(store: &Store, agent: &str, since: i64) -> rusqlite::Result<()> {
     store.db().execute(
-        "UPDATE update_requests SET state = 'cleared', decided = ?3 WHERE agent = ?1 AND state = 'pending' AND created >= ?2",
+        "UPDATE update_requests SET state = 'cleared', decided = ?3, closed = 'went_back' WHERE agent = ?1 AND state = 'pending' AND created >= ?2",
         params![agent, since, now_ms()],
     )?;
     Ok(())

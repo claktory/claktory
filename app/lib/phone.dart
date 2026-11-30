@@ -37,6 +37,7 @@ import 'mobile/viewer_chrome.dart' show ViewerScreen;
 import 'mobile/back.dart'
     show BackHandle, CallbackBackToken, PageTarget, PhoneBack;
 import 'mobile/drawer.dart';
+import 'mobile/org_home.dart' show PhoneOrgHome, phoneOrgOnly;
 import 'mobile/scroll_foot.dart' show ScrollAboveFoot;
 import 'mobile/extension_list.dart';
 import 'mobile/header.dart';
@@ -70,8 +71,10 @@ import 'mobile/org_join.dart' show PhoneOrgJoin, linkFailureText;
 import 'org/join_words.dart' show breakingAtDots;
 import 'org/enroll.dart' show Enrollment, LinkFailure, lookUpOrg, orgLinkFrom;
 import 'org/identity.dart' show LinkAnswer, OrgIdentity, OrgState;
+import 'org/join_link.dart' show isBareJoinLink;
 import 'org/identities.dart' show OrgIdentities;
-import 'org/join_view.dart' show OrgWaitingPage, deviceEnrollment;
+import 'org/join_view.dart'
+    show OrgInPage, OrgWaitingPage, deviceEnrollment, orgHasNothing;
 import 'pinned_agents.dart' show togglePin;
 import 'pasted_code.dart';
 import 'app_views/app_view.dart' show ChromeNamesApp;
@@ -1785,6 +1788,10 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
 
   void _openJoin(Uri link) {
     if (!mounted) return;
+    if (isBareJoinLink(link)) {
+      setState(_toLinkForm);
+      return;
+    }
     setState(() {
       _waitingFor = null;
       _joining = link;
@@ -1798,6 +1805,19 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
   }
 
   void _openLinkForm() => setState(() => _linkForm = true);
+
+  /// Join an organization's form, empty: a join link with no organization
+  /// in it (claktory.com/join) was tapped.
+  void _toLinkForm() {
+    _waitingFor = null;
+    _joining = null;
+    _joinScanned = null;
+    _joinAnswer = null;
+    _formLookingUp = null;
+    _linkFormFailed = null;
+    _link.clear();
+    _linkForm = true;
+  }
 
   void _leaveLinkForm() {
     if (!mounted) return;
@@ -1847,6 +1867,27 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
   bool get _backToStart =>
       _chose && AppScope.scope(context).connections.saved.isEmpty;
 
+  /// The first screen's Back: to its choices, or, opened from the
+  /// organization's page's menu, back to that page.
+  VoidCallback? get _back => _backToStart
+      ? _toStart
+      : _pastOrg
+      ? _backToOrg
+      : null;
+
+  /// Add a Claktory chosen from the page of an organization that's this
+  /// phone's only place ([_orgHome]): the first screen, Back returning
+  /// there.
+  var _pastOrg = false;
+
+  /// [_orgHome] shows: the app's root, which Back leaves.
+  var _atOrgHome = false;
+
+  void _backToOrg() {
+    if (!mounted) return;
+    setState(() => _pastOrg = false);
+  }
+
   void _toStart() {
     if (!mounted) return;
     setState(() {
@@ -1867,7 +1908,10 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     final back = policy.touch && !policy.drawerEdgeSwipe
         ? PhoneBack.maybeOf(context)
         : null;
-    if (back != null && (_joining != null || _waitingFor != null)) {
+    if (_atOrgHome) {
+      _backHandle?.release();
+      _backHandle = null;
+    } else if (back != null && (_joining != null || _waitingFor != null)) {
       _backHandle?.release();
       _backHandle = back.registerNavigation(
         CallbackBackToken(onBack: _leaveJoin),
@@ -1877,9 +1921,10 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
       _backHandle = back.registerNavigation(
         CallbackBackToken(onBack: _leaveLinkForm),
       );
-    } else if (back != null && _backToStart) {
-      _backHandle ??= back.registerNavigation(
-        CallbackBackToken(onBack: _toStart),
+    } else if (back != null && _back != null) {
+      _backHandle?.release();
+      _backHandle = back.registerNavigation(
+        CallbackBackToken(onBack: _back!),
       );
     } else {
       _backHandle?.release();
@@ -1892,7 +1937,9 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _check());
-    if (widget.join case final link?) {
+    if (widget.join case final link? when isBareJoinLink(link)) {
+      _toLinkForm();
+    } else if (widget.join case final link?) {
       _joining = link;
       _joinFromForm = true;
       _link.text = link.toString();
@@ -1909,22 +1956,19 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     if (identical(orgs, _orgs)) return;
     _orgs?.removeListener(_orgsChanged);
     _orgs = orgs..addListener(_orgsChanged);
-    // A phone whose only Claktories are an organization's that hasn't let
-    // it in yet opens where it was left: that organization's waiting page.
-    if (connections.saved.isEmpty && connections.orgPlaces.isEmpty) {
-      _waitingFor ??= orgs.all
-          .where((identity) => identity.state == OrgState.waiting)
-          .firstOrNull;
-    }
   }
 
   /// The organization waited for removed from this phone: back to the
   /// field.
   void _orgsChanged() {
+    if (!mounted) return;
     final waiting = _waitingFor;
-    if (mounted && waiting != null && _orgs?.of(waiting.org) == null) {
+    if (waiting != null && _orgs?.of(waiting.org) == null) {
       _leaveJoin();
+      return;
     }
+    // An organization's page may show here, or go ([PhoneOrgHome]).
+    setState(() {});
   }
 
   @override
@@ -2088,11 +2132,18 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
         ),
         Expanded(
           child: waiting != null
-              ? OrgWaitingPage(
-                  key: ValueKey('org-waiting:${waiting.org}'),
-                  identity: waiting,
-                  enrollment: widget.orgEnrollment ?? phoneOrgEnrollment,
-                )
+              ? switch (_orgs?.of(waiting.org) ?? waiting) {
+                  final live when live.state == OrgState.waiting =>
+                    OrgWaitingPage(
+                      key: ValueKey('org-waiting:${waiting.org}'),
+                      identity: live,
+                      enrollment: widget.orgEnrollment ?? phoneOrgEnrollment,
+                    ),
+                  final live => OrgInPage(
+                    key: ValueKey('org-in:${waiting.org}'),
+                    identity: live,
+                  ),
+                }
               : PhoneOrgJoin(
                   key: ValueKey(link),
                   link: link!,
@@ -2115,9 +2166,13 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
                   }),
                   joined: (identity) => setState(() {
                     _joining = null;
-                    // In: its Claktories show where the organization opens
-                    // ([OrgIdentities.opened]); waiting: this page says so.
-                    _waitingFor = identity.state == OrgState.waiting
+                    _pastOrg = false;
+                    // Given a Claktory: it shows where the organization
+                    // opens ([OrgIdentities.opened]). Waiting, or let in
+                    // with none yet: this page says so (or, its only
+                    // place, [PhoneOrgHome]).
+                    final orgs = _orgs;
+                    _waitingFor = orgs != null && orgHasNothing(orgs, identity)
                         ? identity
                         : null;
                   }),
@@ -2132,6 +2187,22 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    final only = _pastOrg || _joining != null || _linkForm
+        ? null
+        : phoneOrgOnly(AppScope.scope(context).connections);
+    _atOrgHome = only != null;
+    if (only != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncBack());
+      return PhoneOrgHome(
+        key: ValueKey('org-home:${only.org}'),
+        identity: only,
+        enrollment: widget.orgEnrollment ?? phoneOrgEnrollment,
+        onAdd: () => setState(() {
+          _pastOrg = true;
+          _waitingFor = null;
+        }),
+      );
+    }
     if (_joining != null || _waitingFor != null) return _join(context);
     if (_linkForm) return _linkFormPage(context);
     final palette = Palette.of(context);
@@ -2387,7 +2458,8 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
   /// and the eye expect it, as a navigation bar's, however the screen's
   /// own words sit below it.
   Widget _withBack(Widget screen) {
-    if (!_backToStart) return screen;
+    final back = _back;
+    if (back == null) return screen;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -2398,7 +2470,7 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
           ),
           child: Align(
             alignment: AlignmentDirectional.centerStart,
-            child: _BackButton(onBack: _toStart),
+            child: _BackButton(onBack: back),
           ),
         ),
         Expanded(child: screen),

@@ -4,11 +4,17 @@
 // a line opens the item in its agent's checklist.
 import 'package:factory_app/focus_mode.dart' show setFocusMode;
 import 'package:factory_app/inbox.dart';
+import 'package:factory_app/mobile/drawer.dart'
+    show PhoneDrawerHost, PhoneDrawerHostState;
 import 'package:factory_app/needs_you_unasked.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
+import 'package:factory_app/waiting.dart' show NeedsYouMark;
 import 'package:fixnum/fixnum.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'package:factory_app/needs_you_history.dart' show NeedsYouHistoryList;
 
 import 'harness.dart';
 
@@ -61,19 +67,15 @@ void main() {
     expect(needsYouCount(_workspace()), 0);
   });
 
-  testWidgets('on the Needs you page with nothing to answer: folded under '
-      '"Nothing is waiting", a click unfolds the items, and one opens in its '
-      "agent's checklist", (tester) async {
+  testWidgets('on the Needs you page with nothing to answer: under '
+      '"Nothing is waiting", unfolded as the only thing there, and one opens '
+      "in its agent's checklist", (tester) async {
     final harness = Harness(_workspace());
     await harness.show(tester, home: const NeedsYouList());
     await settle(tester);
     expect(find.text('Nothing is waiting for your answer.'), findsOneWidget);
     expect(find.text('Also waiting for you · 2'), findsOneWidget);
     expect(find.text(unaskedNote), findsOneWidget);
-    expect(find.text('Approve the App Store screenshots'), findsNothing);
-
-    await tester.tap(find.text('Also waiting for you · 2'));
-    await settle(tester);
     expect(find.text('Choose the 1.5 launch date'), findsOneWidget);
     expect(find.text("June's #7 · waiting 1 day"), findsOneWidget);
     expect(
@@ -98,6 +100,63 @@ void main() {
     ]);
   });
 
+  testWidgets('under a request, folded until clicked', (tester) async {
+    final harness = Harness(
+      _workspace()
+        ..remote = RemoteAccess(
+          pendingDevices: [PendingDevice(deviceId: 'd1', name: 'Studio')],
+        ),
+    );
+    await harness.show(tester, home: const NeedsYouList());
+    await settle(tester);
+    expect(find.text('Also waiting for you · 2'), findsOneWidget);
+    expect(find.text('Choose the 1.5 launch date'), findsNothing);
+    await tester.tap(find.text('Also waiting for you · 2'));
+    await settle(tester);
+    expect(find.text('Choose the 1.5 launch date'), findsOneWidget);
+  });
+
+  for (final platform in [TargetPlatform.macOS, TargetPlatform.android]) {
+    testWidgets('with only items no one asked about, the sidebar (on '
+        '${platform.name}, a drawer) still has Needs you, with no badge; '
+        'with neither, the row stays, quiet, and opens on History', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = platform;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final harness = Harness(_workspace());
+      final phone = platform == TargetPlatform.android;
+      await harness.show(
+        tester,
+        size: phone ? const Size(390, 844) : const Size(1200, 800),
+      );
+      await settle(tester);
+      if (phone) {
+        tester
+            .state<PhoneDrawerHostState>(find.byType(PhoneDrawerHost))
+            .openDrawer();
+        await pumpFrames(tester);
+      }
+      final row = find.byKey(const ValueKey('needs-you'));
+      expect(row, findsOneWidget);
+      expect(
+        find.descendant(of: row, matching: find.byType(NeedsYouMark)),
+        findsNothing,
+      );
+
+      await harness.apply(tester, _workspace()..unaskedItems.clear());
+      await settle(tester);
+      expect(row, findsOneWidget);
+      expect(
+        find.descendant(of: row, matching: find.byType(NeedsYouMark)),
+        findsNothing,
+      );
+      await tester.tap(row);
+      await settle(tester);
+      expect(find.byType(NeedsYouHistoryList), findsOneWidget);
+    });
+  }
+
   testWidgets('none: no fold', (tester) async {
     final harness = Harness(_workspace()..unaskedItems.clear());
     await harness.show(tester, home: const NeedsYouList());
@@ -114,8 +173,6 @@ void main() {
     setFocusMode(harness.backend, true);
     await settle(tester);
     expect(find.text('Also waiting for you · 2'), findsOneWidget);
-    await tester.tap(find.text('Also waiting for you · 2'));
-    await settle(tester);
     await tester.tap(find.text('Choose the 1.5 launch date'));
     await settle(tester);
     final opened = panelOpened(harness.backend.sent);

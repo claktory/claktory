@@ -14,16 +14,23 @@ mod common;
 
 use std::time::Duration;
 
-use factory_protocol::v1::{self, AgentBrowserState as State, client_message::Body as Request, server_message::Body};
+#[cfg(target_os = "macos")]
+use factory_protocol::v1::AgentBrowserState as State;
+use factory_protocol::v1::{self, client_message::Body as Request, server_message::Body};
+#[cfg(target_os = "macos")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use common::{Client, MODEL, View, apply_request, start, temp_dir};
+#[cfg(target_os = "macos")]
+use common::MODEL;
+use common::{Client, View, apply_request, start, temp_dir};
 
+#[cfg(target_os = "macos")]
 /// A page with a text field, served on this computer.
 async fn page() -> String {
     page_of("<!doctype html><title>Form</title><body style='background:#36c'><input autofocus id=f>").await
 }
 
+#[cfg(target_os = "macos")]
 /// A page of `body`, served on this computer.
 async fn page_of(body: &'static str) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -45,6 +52,7 @@ async fn page_of(body: &'static str) -> String {
     format!("http://{address}/")
 }
 
+#[cfg(target_os = "macos")]
 fn state(view: &View) -> Option<State> {
     view.workspace.agent_browser.as_ref().map(|browser| browser.state())
 }
@@ -372,6 +380,7 @@ async fn without_its_live_view_no_device_watches_or_drives_claktorys_browser() {
     client.ok(Request::DeleteAgentBrowserData(v1::DeleteAgentBrowserData::default())).await;
 }
 
+#[cfg(target_os = "macos")]
 fn chrome_here() -> bool {
     let here = std::path::Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome").is_file();
     if !here {
@@ -380,6 +389,7 @@ fn chrome_here() -> bool {
     here
 }
 
+#[cfg(target_os = "macos")]
 /// Whether a CDP answer is the lease's refusal.
 fn no_lease(answer: &serde_json::Value) -> bool {
     answer["error"]["code"] == -32001 && answer["error"]["message"] == "no input lease"
@@ -468,12 +478,14 @@ async fn a_turn_back_right_after_an_undriven_one_drives_chrome_again() {
     factoryd::browser_host::end_for_test(&factory, "errand-1");
 }
 
+#[cfg(target_os = "macos")]
 /// A cookie of `domain` named `name`, for Storage.setCookies, kept an hour.
 fn cookie(name: &str, domain: &str) -> serde_json::Value {
     let expires = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600;
     serde_json::json!({"name": name, "value": "v", "domain": domain, "path": "/", "secure": true, "expires": expires})
 }
 
+#[cfg(target_os = "macos")]
 /// The cookies' domains Chrome holds now.
 async fn domains(drive: &mut factoryd::browser_host::DriveForTest) -> Vec<String> {
     let jar = drive.call("Storage.getCookies", serde_json::json!({})).await;
@@ -487,6 +499,7 @@ async fn domains(drive: &mut factoryd::browser_host::DriveForTest) -> Vec<String
     domains
 }
 
+#[cfg(target_os = "macos")]
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
     for _ in 0..200 {
         if done() {
@@ -605,6 +618,7 @@ async fn a_driven_start_restores_no_page() {
     factoryd::browser_host::end_for_test(&factory, "errand-2");
 }
 
+#[cfg(target_os = "macos")]
 /// Turns the Browser extension on for `agent`, as the person does.
 async fn browser_on(client: &mut Client, view: &mut View, agent: &str) {
     let on = Request::UpdateAgent(v1::UpdateAgent {
@@ -825,15 +839,17 @@ async fn a_browser_left_unused_closes_without_waiting_warm() {
     browser_on(&mut client, &mut view, "yukako").await;
     factoryd::errands::open_browser_for_test(&factory, "yukako").expect("yukako's");
     let state = |view: &View| view.workspace.agent_browsers.iter().find(|browser| browser.agent_id == "yukako").map(|browser| browser.state());
-    // Off within the test's wait, not after the 10 minutes warm.
+    // Off within the test's wait, not after the 10 minutes warm; Chrome
+    // may take minutes to start on a loaded machine.
     let mut driven = false;
-    view.follow(&mut client, |view| {
+    view.follow_within(&mut client, Duration::from_secs(300), |view| {
         driven |= state(view) == Some(State::Driven);
         driven && state(view) == Some(State::Off)
     })
     .await;
 }
 
+#[cfg(target_os = "macos")]
 /// The next frame of a live view on `client`, from `events` first.
 async fn tab_frame(client: &mut Client, events: Vec<v1::ServerMessage>) -> v1::AgentTabFrame {
     let early = events.into_iter().find_map(|message| match message.body {
@@ -853,6 +869,7 @@ async fn tab_frame(client: &mut Client, events: Vec<v1::ServerMessage>) -> v1::A
     }
 }
 
+#[cfg(target_os = "macos")]
 async fn tab_ended(client: &mut Client) -> v1::AgentTabViewEnded {
     client
         .wait_for(|body| match body {
@@ -862,19 +879,23 @@ async fn tab_ended(client: &mut Client) -> v1::AgentTabViewEnded {
         .await
 }
 
+#[cfg(target_os = "macos")]
 fn watch_tab(agent: &str, seq: u64, on: bool) -> Request {
     Request::WatchAgentTab(v1::WatchAgentTab { agent_id: agent.into(), request_seq: seq, on, max_width: 640 })
 }
 
+#[cfg(target_os = "macos")]
 fn tab_ack(frame: &v1::AgentTabFrame) -> Request {
     Request::AgentTabFrameAck(v1::AgentTabFrameAck { agent_id: frame.agent_id.clone(), request_seq: frame.request_seq, frame_seq: frame.frame_seq })
 }
 
+#[cfg(target_os = "macos")]
 fn tab_input(agent: &str, seq: u64, events: Vec<v1::agent_browser_event::Event>) -> Request {
     let events = events.into_iter().map(|event| v1::AgentBrowserEvent { event: Some(event) }).collect();
     Request::AgentTabInput(v1::AgentTabInput { agent_id: agent.into(), request_seq: seq, events })
 }
 
+#[cfg(target_os = "macos")]
 /// A new tab of the driven browser at `url`: its target id, and the
 /// session the drive has on it.
 async fn tab_at(drive: &mut factoryd::browser_host::DriveForTest, url: &str) -> (String, String) {

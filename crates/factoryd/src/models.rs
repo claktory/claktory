@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use factory_agent::auth::AuthInteraction;
-use factory_agent::credentials::CredentialBacking;
+use factory_agent::credentials::{Account, Credential, CredentialBacking};
 use factory_agent::providers::models::Notes;
 use factory_agent::{Error, Model, StreamFn};
 use factory_protocol::v1;
@@ -41,6 +41,56 @@ pub trait Models: Send + Sync {
     /// Forgets the stored credential of one of its accounts; an empty
     /// `account`, all of them.
     fn logout<'a>(&'a self, provider: &'a str, account: &'a str) -> BoxFuture<'a, Result<(), Error>>;
+    /// The ids of a provider's accounts kept in the sign-ins, those that
+    /// can be signed out, as read now: an error when they can't be read
+    /// (locked, say), never an empty list in its place.
+    fn stored_accounts<'a>(&'a self, provider: &'a str) -> BoxFuture<'a, Result<Vec<String>, Error>> {
+        Box::pin(async move {
+            let listed = self.providers().await.into_iter().find(|listed| listed.id == provider);
+            let stored = listed.map(|listed| listed.accounts.into_iter().filter(|account| account.can_sign_out).map(|account| account.id));
+            Ok(stored.map(Iterator::collect).unwrap_or_default())
+        })
+    }
+    /// Takes one of a provider's accounts out of the sign-ins, credential
+    /// and all, without ending it at the provider (an organization's seat,
+    /// `crate::seats`): None when there's no such account.
+    fn take_account<'a>(&'a self, provider: &'a str, account: &'a str) -> BoxFuture<'a, Result<Option<Account>, Error>> {
+        let _ = (provider, account);
+        Box::pin(async { Ok(None) })
+    }
+    /// Adds `account`, credential and all, after a provider's accounts (a
+    /// seat handed to this Claktory, `crate::seats`).
+    fn put_account<'a>(&'a self, provider: &'a str, account: Account) -> BoxFuture<'a, Result<(), Error>> {
+        let _ = (provider, account);
+        Box::pin(async { Err(Error::Other("this provider takes no accounts".into())) })
+    }
+    /// Holds exactly what `held` says out of use, in place of what was
+    /// held: no call to the provider goes with a held account, which is
+    /// still listed and can be signed out (`crate::sign_in_origins`).
+    fn hold_accounts(&self, held: factory_agent::providers::models::Hold) {
+        let _ = held;
+    }
+    /// Runs `then` while nothing else changes a provider's accounts (a
+    /// refresh under way finishes first), and keeps them without `account`
+    /// (a seat going back, `crate::seats`).
+    fn set_aside<'a>(&'a self, provider: &'a str, account: &'a str, then: Box<dyn FnOnce() + Send>) -> BoxFuture<'a, Result<(), Error>> {
+        let _ = (provider, account);
+        then();
+        Box::pin(async { Ok(()) })
+    }
+    /// Refreshes `credential`, a sign-in to `provider` kept outside the
+    /// sign-ins (a seat), at the provider now: the new one.
+    fn refresh_held<'a>(&'a self, provider: &'a str, credential: Credential) -> BoxFuture<'a, Result<Credential, Error>> {
+        let _ = (provider, credential);
+        Box::pin(async { Err(Error::Other("this provider can't refresh a sign-in".into())) })
+    }
+    /// Who `credential`, a sign-in to `provider` kept outside the sign-ins
+    /// (a seat), is, as signing in reads it: the provider's key for it
+    /// ("" when that fails).
+    fn identify_held<'a>(&'a self, provider: &'a str, credential: &'a Credential) -> BoxFuture<'a, String> {
+        let _ = (provider, credential);
+        Box::pin(async { String::new() })
+    }
     /// Moves one of a provider's accounts to `position` in the order
     /// requests try them.
     fn move_account<'a>(&'a self, provider: &'a str, account: &'a str, position: usize) -> BoxFuture<'a, Result<(), Error>> {
@@ -339,6 +389,9 @@ impl Models for Registry {
                         fable_exhausted_until: i64::try_from(account.fable_exhausted_until).unwrap_or(0),
                         fable_in_use: account.fable_in_use,
                         signed_in_email: account.email,
+                        // Filled in by `crate::sign_in_origins::shown`.
+                        added_by: String::new(),
+                        assigned: false,
                     });
                 }
                 providers.push(v1::Provider {
@@ -393,6 +446,37 @@ impl Models for Registry {
 
     fn move_account<'a>(&'a self, provider: &'a str, account: &'a str, position: usize) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(Registry::move_account(self, provider, account, position))
+    }
+
+    fn stored_accounts<'a>(&'a self, provider: &'a str) -> BoxFuture<'a, Result<Vec<String>, Error>> {
+        Box::pin(async move {
+            let accounts = Registry::accounts(self, provider).await?;
+            Ok(accounts.into_iter().filter(|account| account.stored).map(|account| account.id).collect())
+        })
+    }
+
+    fn take_account<'a>(&'a self, provider: &'a str, account: &'a str) -> BoxFuture<'a, Result<Option<Account>, Error>> {
+        Box::pin(Registry::take_account(self, provider, account))
+    }
+
+    fn put_account<'a>(&'a self, provider: &'a str, account: Account) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(Registry::put_account(self, provider, account))
+    }
+
+    fn set_aside<'a>(&'a self, provider: &'a str, account: &'a str, then: Box<dyn FnOnce() + Send>) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(Registry::set_aside(self, provider, account, then))
+    }
+
+    fn hold_accounts(&self, held: factory_agent::providers::models::Hold) {
+        Registry::hold_accounts(self, held);
+    }
+
+    fn refresh_held<'a>(&'a self, provider: &'a str, credential: Credential) -> BoxFuture<'a, Result<Credential, Error>> {
+        Box::pin(Registry::refresh_held(self, provider, credential))
+    }
+
+    fn identify_held<'a>(&'a self, provider: &'a str, credential: &'a Credential) -> BoxFuture<'a, String> {
+        Box::pin(async move { Registry::identify_held(self, provider, credential).await.key })
     }
 
     fn update_account<'a>(

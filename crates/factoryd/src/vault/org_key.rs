@@ -79,7 +79,7 @@ mod tests {
 
     #[test]
     fn the_organizations_key_is_made_once_kept_sealed_and_its_own() {
-        let dir = std::env::temp_dir().join(format!("vault-org-key-{}", crypto::hex(&crypto::random::<8>())));
+        let dir = crate::test_dir::create(&std::env::temp_dir());
         let vault = Vault::open_or_make(dir.join("vault"));
         let first = vault.organization_key().expect("made");
         assert_eq!(vault.organization_key().expect("kept").to_bytes(), first.to_bytes());

@@ -88,6 +88,38 @@ fn network() -> Option<Network> {
     NETWORK.get()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
+/// Tests: Claktories every test's worker finds without asking anyone,
+/// beside the network `set_network_for_test` set.
+static FOUND: OnceLock<iroh::address_lookup::MemoryLookup> = OnceLock::new();
+
+/// Tests: workers find the Claktory at `at` (its endpoint and addresses).
+#[doc(hidden)]
+pub fn find_for_test(at: EndpointAddr) {
+    FOUND.get_or_init(iroh::address_lookup::MemoryLookup::new).add_endpoint_info(at);
+}
+
+/// Tests: folders whose worker's next move stops once it's welcomed, before
+/// it keeps its new home, as a worker killed there would.
+#[cfg(feature = "test-hooks")]
+static STOPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Tests: `dir`'s worker's next move stops once it's welcomed, before it
+/// keeps its new home.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn stop_next_move_for_test(dir: &Path) {
+    STOPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+}
+
+/// Whether `dir`'s move stops here, once.
+#[cfg(feature = "test-hooks")]
+fn stops(dir: &Path) -> bool {
+    let mut stops = STOPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = stops.len();
+    stops.retain(|stop| stop != dir);
+    stops.len() != before
+}
+
 /// `factoryd worker [--join]`.
 pub fn main(args: &[String]) -> ExitCode {
     let (join, trying) = match args {
@@ -194,13 +226,14 @@ pub async fn join(dir: &Path, code: &str) -> Result<String, String> {
     let endpoint = bind(key, &home).await?;
     let join = wire::Join { computer: code.c, token: code.t };
     let joined = connect(&endpoint, &home, dir, Some(&join), false, "").await;
-    if let Ok((connection, ..)) = &joined {
-        connection.close(0u32.into(), b"joined");
+    if let Ok(joined) = &joined {
+        joined.connection.close(0u32.into(), b"joined");
     }
     endpoint.close().await;
     let name = match joined {
-        Ok((_, name, _)) => name,
+        Ok(joined) => joined.name,
         Err(Ended::Refused(why)) => return Err(why),
+        Err(Ended::Removed) => return Err(REMOVED.to_owned()),
         Err(Ended::Failed(why)) => return Err(format!("Couldn't reach Claktory to join: {why}")),
     };
     let text = serde_json::to_vec_pretty(&home).map_err(|error| error.to_string())?;
@@ -221,11 +254,22 @@ pub async fn run(dir: &Path) -> Result<std::convert::Infallible, String> {
 /// it again on the new release.
 #[doc(hidden)]
 pub async fn run_until(dir: &Path, stop: impl Future<Output = ()>) -> Result<(), String> {
+    // Its agents' commands run as the same user beside it: none of them
+    // reads its memory or lists what it has open, as at home.
+    crate::vault::memory::harden();
     let dir = &ready(dir)?;
+    // What its agents' contained commands find first for the person's
+    // programs (`sandbox::stand_ins`), as Claktory writes them at home.
+    #[cfg(unix)]
+    if let Err(why) = crate::sandbox::write_stand_ins(dir) {
+        tracing::warn!(%why, "the programs that stand in for the person's in contained commands weren't written");
+    }
     let key = key(dir)?;
     let home = home_at(dir)?;
     let here = super::runs::Here::new(dir, home.host());
-    if !home.host() {
+    if home.host() {
+        tokio::spawn(super::deploy::resume(dir.to_path_buf()));
+    } else {
         here.resume();
     }
     let mut stop = std::pin::pin!(stop);
@@ -238,6 +282,10 @@ pub async fn run_until(dir: &Path, stop: impl Future<Output = ()>) -> Result<(),
         let _ = tokio::time::timeout(CLOSE_WITHIN, endpoint.close()).await;
         let (version, release) = match stayed {
             None => return Ok(()),
+            Some(Stayed::Moved) => {
+                tracing::info!("moved to another home: starting again with it");
+                return Ok(());
+            }
             Some(Stayed::Ended(why)) => return Err(why),
             Some(Stayed::Update(version, release)) => (version, release),
         };
@@ -281,9 +329,13 @@ async fn trial(dir: &Path) -> Result<(), String> {
     let home = home_at(dir)?;
     let endpoint = bind(key(dir)?, &home).await?;
     let connected = match tokio::time::timeout(TRIAL_CONNECT, connect(&endpoint, &home, dir, None, true, "")).await {
-        Ok(Ok((connection, ..))) => {
-            connection.close(0u32.into(), b"tried");
+        Ok(Ok(joined)) => {
+            joined.connection.close(0u32.into(), b"tried");
             Ok(())
+        }
+        Ok(Err(Ended::Removed)) => {
+            let _ = std::fs::remove_file(dir.join("home.json"));
+            Err(REMOVED.to_owned())
         }
         Ok(Err(Ended::Refused(why) | Ended::Failed(why))) => Err(why),
         Err(_) => Err("Claktory didn't answer in time.".to_owned()),
@@ -302,6 +354,8 @@ const CALLS_END_WITHIN: Duration = Duration::from_secs(5 * 60);
 enum Stayed {
     /// Home won't have this computer: why.
     Ended(String),
+    /// It moved to another home, kept in its folder now.
+    Moved,
     /// Home is on a newer version, fetched and checked in this folder.
     Update(String, PathBuf),
 }
@@ -334,9 +388,13 @@ async fn stay(endpoint: &Endpoint, home: &HomeAt, dir: &Path, here: &Arc<super::
     let runtime = if home.host() { super::host::detect().await } else { String::new() };
     let mut backoff = Duration::from_secs(1);
     loop {
+        if here.has_moved() {
+            return Stayed::Moved;
+        }
         match connect(endpoint, home, dir, None, false, &runtime).await {
-            Ok((connection, _, update_to)) => {
+            Ok(Joined { connection, update_to, contain, .. }) => {
                 backoff = Duration::from_secs(1);
+                here.set_contain(contain);
                 if let Some(version) = super::update::to_take(dir, update_to.as_deref()) {
                     here.report(wire::Report::Updating { version: version.clone() });
                     let fetched = tokio::select! {
@@ -363,6 +421,9 @@ async fn stay(endpoint: &Endpoint, home: &HomeAt, dir: &Path, here: &Arc<super::
                 } else {
                     super::runs::keep(&connection, here).await;
                 }
+                if here.has_moved() {
+                    return Stayed::Moved;
+                }
                 if let Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) = connection.close_reason()
                     && close.error_code == wire::REMOVED.into()
                 {
@@ -373,6 +434,10 @@ async fn stay(endpoint: &Endpoint, home: &HomeAt, dir: &Path, here: &Arc<super::
                 tracing::info!("the link to home ended: connecting again");
             }
             Err(Ended::Refused(why)) => return Stayed::Ended(why),
+            Err(Ended::Removed) => {
+                let _ = std::fs::remove_file(dir.join("home.json"));
+                return Stayed::Ended(REMOVED.to_owned());
+            }
             Err(Ended::Failed(why)) => tracing::info!(why, "couldn't reach home: trying again"),
         }
         tokio::time::sleep(backoff).await;
@@ -410,7 +475,11 @@ async fn bind(key: SecretKey, home: &HomeAt) -> Result<Endpoint, String> {
     let builder = match network() {
         Some((relays, lookup)) => {
             let relays: Vec<RelayUrl> = relays.iter().filter_map(|relay| relay.parse().ok()).collect();
-            lookup(Endpoint::builder(presets::Minimal)).relay_mode(RelayMode::Custom(relays.into_iter().collect()))
+            let builder = lookup(Endpoint::builder(presets::Minimal)).relay_mode(RelayMode::Custom(relays.into_iter().collect()));
+            match FOUND.get() {
+                Some(found) => builder.address_lookup(found.clone()),
+                None => builder,
+            }
         }
         None => {
             let named: Vec<RelayUrl> = home.relays.iter().filter_map(|relay| relay.parse().ok()).collect();
@@ -432,12 +501,25 @@ fn finding(builder: Builder, pkarr: PkarrResolverBuilder, dns: DnsAddressLookupB
 enum Ended {
     /// Home won't have it: stop.
     Refused(String),
+    /// Home removed this computer: it forgets where home is, and stops.
+    Removed,
     /// Not reached now: try again.
     Failed(String),
 }
 
-/// Dials home and says hello: the link, the computer's name, and the
-/// version home asks it to update to.
+/// In at home, as its hello's answer said.
+struct Joined {
+    connection: Connection,
+    /// The computer it is there, and its name.
+    computer: String,
+    name: String,
+    /// The version home asks it to update to.
+    update_to: Option<String>,
+    /// Whether home contains its agents' commands.
+    contain: bool,
+}
+
+/// Dials home and says hello.
 async fn connect(
     endpoint: &Endpoint,
     home: &HomeAt,
@@ -445,7 +527,7 @@ async fn connect(
     join: Option<&wire::Join>,
     trial: bool,
     runtime: &str,
-) -> Result<(Connection, String, Option<String>), Ended> {
+) -> Result<Joined, Ended> {
     let failed = |error: &dyn std::fmt::Display| Ended::Failed(error.to_string());
     let id: EndpointId = home.endpoint.parse().map_err(|_| Ended::Refused("Where home is was kept damaged: join again.".to_owned()))?;
     let mut addr = EndpointAddr::new(id);
@@ -491,6 +573,10 @@ async fn connect(
             Ended::Failed(error.to_string())
         }
     };
+    let containing = {
+        let dir = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || super::runs::containing(&dir)).await.unwrap_or_default()
+    };
     let (mut send, mut receive) = connection.open_bi().await.map_err(|error| failed(&error))?;
     let (version, updates) = says(dir);
     let hello = wire::Hello {
@@ -502,6 +588,7 @@ async fn connect(
         disk_free: crate::uploads::available(dir).unwrap_or(0),
         runtime: runtime.to_owned(),
         join: join.cloned(),
+        containing,
         updates,
         trial,
         // One from before workers updated themselves is from before these
@@ -513,15 +600,65 @@ async fn connect(
     let _ = send.finish();
     let welcome: wire::Welcome = wire::read(&mut receive, 16 * 1024).await.map_err(|error| failed(&error))?;
     match welcome {
-        wire::Welcome::Joined { name, update_to, .. } => Ok((connection, super::reported(&name), update_to)),
-        wire::Welcome::Refused { why, removed } => {
-            if removed {
-                let _ = std::fs::remove_file(dir.join("home.json"));
-                return Err(Ended::Refused(REMOVED.to_owned()));
-            }
-            Err(Ended::Refused(why))
-        }
+        wire::Welcome::Joined { computer, name, update_to, contain, .. } => Ok(Joined { connection, computer, name: super::reported(&name), update_to, contain }),
+        wire::Welcome::Refused { removed: true, .. } => Err(Ended::Removed),
+        wire::Welcome::Refused { why, .. } => Err(Ended::Refused(why)),
     }
+}
+
+/// The most relays a new home is named with.
+const RELAYS_MOST: usize = 8;
+
+/// `deploy::Op::Rehome` on a host: its home becomes the Claktory at
+/// `endpoint`, once a hello there with this host's own key is welcomed;
+/// only then is the new home kept, in one write. A hello that isn't
+/// welcomed changes nothing.
+pub(super) async fn rehome(dir: &Path, endpoint: &str, relays: &[String]) -> super::deploy::Done {
+    match moved_to(dir, endpoint, relays).await {
+        Ok(()) => super::deploy::Done::Ok,
+        Err(why) => super::deploy::Done::Refused(why),
+    }
+}
+
+async fn moved_to(dir: &Path, endpoint: &str, relays: &[String]) -> Result<(), String> {
+    let old = home_at(dir)?;
+    if !old.host() {
+        return Err("Only a host moves to another home.".to_owned());
+    }
+    let id: EndpointId = endpoint.parse().map_err(|_| "That isn't a Claktory's endpoint.".to_owned())?;
+    if id.to_string() != endpoint {
+        return Err("That isn't a Claktory's endpoint.".to_owned());
+    }
+    if endpoint == old.endpoint {
+        return Err("This host's home is that Claktory already.".to_owned());
+    }
+    if relays.len() > RELAYS_MOST || relays.iter().any(|relay| !relay.starts_with("https://") || relay.parse::<RelayUrl>().is_err()) {
+        return Err("A new home's relays are https addresses.".to_owned());
+    }
+    let mut new = HomeAt { endpoint: endpoint.to_owned(), computer: String::new(), relays: relays.to_vec(), addresses: Vec::new(), role: old.role.clone() };
+    let runtime = super::host::detect().await;
+    let bound = bind(key(dir)?, &new).await?;
+    let tried = tokio::time::timeout(TRIAL_CONNECT, connect(&bound, &new, dir, None, true, &runtime)).await;
+    let joined = match tried {
+        Ok(Ok(joined)) => {
+            joined.connection.close(0u32.into(), b"tried");
+            Ok(joined)
+        }
+        Ok(Err(Ended::Refused(why))) => Err(format!("The new home didn't take this host: {why}")),
+        Ok(Err(Ended::Removed)) => Err("The new home turned this host away.".to_owned()),
+        Ok(Err(Ended::Failed(why))) => Err(format!("The new home couldn't be reached: {why}")),
+        Err(_) => Err("The new home didn't answer in time.".to_owned()),
+    };
+    let _ = tokio::time::timeout(CLOSE_WITHIN, bound.close()).await;
+    new.computer = joined?.computer;
+    #[cfg(feature = "test-hooks")]
+    if stops(dir) {
+        return Err("Stopped before keeping the new home.".to_owned());
+    }
+    let text = serde_json::to_vec_pretty(&new).map_err(|error| error.to_string())?;
+    crate::remote::write_private(&dir.join("home.json"), &text).map_err(|error| format!("The new home couldn't be kept: {error}"))?;
+    tracing::info!(home = endpoint, "this host's home is another Claktory now");
+    Ok(())
 }
 
 fn os() -> String {

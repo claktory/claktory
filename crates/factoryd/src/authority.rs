@@ -22,7 +22,7 @@
 //! digits left out (`strip_workspace`), and sends only what `tool_allowed`
 //! names; everything else is refused with PERSON_ONLY before it's handled.
 
-#[cfg_attr(windows, allow(unused_imports))]
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -171,6 +171,7 @@ pub(crate) fn strip_workspace_for(workspace: &mut v1::Workspace, authority: Auth
     }
     if let Some(account) = &mut workspace.account {
         account.authorizations_waiting.clear();
+        account.page_approvals_waiting.clear();
     }
     if let Some(remote) = &mut workspace.remote {
         for device in &mut remote.pending_devices {
@@ -240,6 +241,11 @@ pub fn class(body: &Body) -> Class {
         // same-user agent could otherwise press it. Turning it off, and
         // every other change, is as any UpdateAgent.
         Body::UpdateAgent(update) if crate::errands::turns_browser_on(update) => Class::Person,
+        // What Claktory does for an agent outside its containment is the
+        // person's to give and to take back.
+        Body::UpdateAgent(update) if crate::capabilities::is_change(update) => Class::Person,
+        // So is giving an agent Docker.
+        Body::UpdateAgent(update) if crate::extensions::docker::turns_on(update) => Class::Person,
         // Where agents run, and so where their secrets go, is the person's
         // alone (`crate::computers`).
         Body::CreateAgent(create) if !create.computer_id.is_empty() => Class::Person,
@@ -247,11 +253,15 @@ pub fn class(body: &Body) -> Class {
         | Body::RemoveComputer(_)
         | Body::PlaceAgent(_)
         | Body::JoinComputerOverSsh(_)
-        | Body::DecideComputerRequest(_) => Class::Person,
+        | Body::DecideComputerRequest(_)
+        | Body::DecideOrgCreate(_) => Class::Person,
         Body::Hello(_)
         | Body::CancelMove(_)
         | Body::AccountAuthorize(_)
-        | Body::RequestAddDevice(_) => Class::Tool,
+        | Body::RequestAddDevice(_)
+        // An agent's command asks Claktory to run Homebrew for it: whose
+        // command and what it may run are the broker's own checks.
+        | Body::BrokerRun(_) => Class::Tool,
         Body::CreateProject(_)
         | Body::CreateAgent(_)
         | Body::UpdateAgent(_)
@@ -297,6 +307,8 @@ pub fn class(body: &Body) -> Class {
         | Body::SetShortcut(_)
         | Body::PaymentOpened(_)
         | Body::StopTask(_)
+        | Body::PrioritizeTask(_)
+        | Body::SetComputerHeavySlots(_)
         | Body::ChangeMonitor(_)
         | Body::FetchApp(_)
         | Body::ListFolders(_)
@@ -541,6 +553,7 @@ pub fn class(body: &Body) -> Class {
         | Body::WatchAgentTab(_)
         | Body::AgentTabFrameAck(_)
         | Body::AgentTabInput(_)
+        | Body::SetCommandContainment(_) => Class::Person,
         | Body::SetUpMacBrowser(_)
         | Body::CancelMacBrowserSetup(_)
         | Body::RemoveMacBrowser(_)
@@ -557,6 +570,8 @@ pub fn class(body: &Body) -> Class {
         // A device's own signed request to another Claktory: only a
         // device, through the tunnel, has a key to sign it with.
         Body::LinkRequest(_) | Body::LinkFollow(_) | Body::LinkUnfollow(_) => Class::Person,
+        // An admin's answer on the org Claktory, from their own device.
+        Body::DecideOrgRequest(_) => Class::Person,
         Body::DecideProposal(_) => Class::LocalUnlessPipeGrant,
         Body::AnswerAsk(_) => Class::LocalByCard,
     }
@@ -760,6 +775,16 @@ pub(crate) fn prepare_tool_token(home: &Home) -> std::io::Result<()> {
     let mut token = [0_u8; 32];
     getrandom::fill(&mut token).map_err(std::io::Error::other)?;
     crate::remote::write_private(&path, format!("{}\n", hex(&token)).as_bytes())
+}
+
+/// Gives the tool token a new value, in a new file (turning
+/// containment on): a hard link made to it before keeps only the old one,
+/// which opens nothing any more. It applies at the next Hello, so a command
+/// still running with the old token can't connect again.
+pub(crate) fn rotate_tool_token(home: &Home) -> std::io::Result<()> {
+    let mut token = [0_u8; 32];
+    getrandom::fill(&mut token).map_err(std::io::Error::other)?;
+    crate::remote::write_private(&tool_token_path(home), format!("{}\n", hex(&token)).as_bytes())
 }
 
 /// Whether `token` is this home's tool token, compared in full.
@@ -982,6 +1007,10 @@ pub const VAULT_HOLDS_SECRETS: &str = "This Claktory's vault has secrets of your
 /// keeps a sign-in to a real site.
 pub const REAL_SIGN_IN: &str = "This Claktory has a real sign-in in its browser; a test person can't act here until it's forgotten.";
 
+/// Why the test person is turned away while this Claktory can reach the
+/// person's own Claktory's keys or settings.
+pub const REAL_CLAKTORY_REACHABLE: &str = "This Claktory can read your own Claktory's keys or change its settings, so a test person can't act here. Start it from an agent's command while your Claktory contains them.";
+
 /// Whether `token` is the test person's, on the dev Claktory of a QA build:
 /// None when it isn't; else whether it's let in, or why not while this
 /// Claktory holds something real of the person's (`nothing_real`).
@@ -1017,8 +1046,13 @@ pub fn set_test_person_token_for_test(home: &Path, token: &str) {
 /// Whether the Claktory at `home` holds nothing real of the person's that
 /// the test person could reach through its agents: no secret in its vault
 /// and no sign-in to a real site kept by its browser. Model sign-ins don't
-/// count: agents can't read them, and they're how its agents run.
+/// count: agents can't read them, and they're how its agents run. Nor can
+/// this Claktory reach the person's own (`sandbox::others_reached`): what
+/// it reads or writes for the test person, it would read or write there.
 pub fn nothing_real(home: &Path) -> Result<(), &'static str> {
+    if crate::sandbox::others_reached(&Home::new(home.to_owned())).is_some() {
+        return Err(REAL_CLAKTORY_REACHABLE);
+    }
     if vault_holds_secrets(home) {
         return Err(VAULT_HOLDS_SECRETS);
     }
@@ -1077,7 +1111,7 @@ pub fn socket_path(home: &Home) -> PathBuf {
 }
 
 /// This user's own temporary folder.
-fn user_temp() -> PathBuf {
+pub(crate) fn user_temp() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         let mut buffer = vec![0_u8; 1024];
@@ -1331,7 +1365,11 @@ mod tests {
         let workspace = v1::Workspace {
             login: Some(flow.clone()),
             pipes: vec![v1::Pipe { digits: "1234".into(), ..Default::default() }],
-            account: Some(v1::ClaktoryAccount { authorizations_waiting: vec![Default::default()], ..Default::default() }),
+            account: Some(v1::ClaktoryAccount {
+                authorizations_waiting: vec![Default::default()],
+                page_approvals_waiting: vec![Default::default()],
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let seen = |authority| {
@@ -1340,7 +1378,7 @@ mod tests {
             (
                 workspace.login.map(|login| login.user_code).unwrap_or_default(),
                 workspace.pipes[0].digits.clone(),
-                workspace.account.map_or(0, |account| account.authorizations_waiting.len()),
+                workspace.account.map_or(0, |account| account.authorizations_waiting.len() + account.page_approvals_waiting.len()),
             )
         };
         assert_eq!(seen(Authority::LocalUncontained), ("AB12-CD34".to_owned(), String::new(), 0));
@@ -1468,10 +1506,10 @@ mod tests {
         }
     }
 
-    /// Only the person turns an agent's browser on; turning it off, or any
-    /// other extension on, is any UpdateAgent's.
+    /// Only the person turns an agent's browser or Docker on; turning
+    /// either off, or any other extension on, is any UpdateAgent's.
     #[test]
-    fn turning_an_agents_browser_on_is_the_persons() {
+    fn turning_an_agents_browser_or_docker_on_is_the_persons() {
         let change = |id: &str, enabled: Option<bool>| {
             Body::UpdateAgent(v1::UpdateAgent {
                 extension: Some(v1::ExtensionChange { id: id.into(), enabled, ..Default::default() }),
@@ -1484,6 +1522,8 @@ mod tests {
         assert_eq!(class(&change("browser", Some(false))), ordinary);
         assert_eq!(class(&change("browser", None)), ordinary);
         assert_eq!(class(&change("monitors", Some(true))), ordinary);
+        assert_eq!(class(&change("docker", Some(true))), Class::Person);
+        assert_eq!(class(&change("docker", Some(false))), ordinary);
     }
 
     #[test]
@@ -1670,6 +1710,8 @@ mod tests {
         let settings = |change: Change| {
             Approves::Card(Action::BrowserSettings(Box::new(Asked { change, before: String::new(), incarnation: String::new() })).underlying())
         };
+        let homebrew = crate::capabilities::asking::Whose { agent: "builder".into(), incarnation: "1".into(), casks: true };
+        let docker = crate::extensions::docker::asking::Whose { agent: "builder".into(), incarnation: "1".into() };
         let command = |browser: Option<Whose>, computer: Option<String>| crate::command_cards::Command {
             command: "ls".into(),
             cwd: "/tmp".into(),
@@ -1678,6 +1720,7 @@ mod tests {
             warnings: Vec::new(),
             browser,
             computer,
+            programs: Vec::new(),
         };
         // The Windows app's token sends what `local_may` allows; for these
         // requests that's their class alone.
@@ -1730,6 +1773,9 @@ mod tests {
             (settings(Change::SignOut { agent: "builder".into(), site: "https://shop.example".into() }), true, Err(HANDOFFS)),
             (settings(Change::DeleteData { agent: "builder".into() }), true, Ok(())),
             (settings(Change::RemoveMac), false, Err(BOUNDARY)),
+            (Approves::Card(Action::Homebrew(homebrew).underlying()), false, Err(BOUNDARY)),
+            (Approves::Card(Action::Docker(docker).underlying()), false, Err(BOUNDARY)),
+            (Approves::Card(Action::ContainmentOff.underlying()), false, Err(BOUNDARY)),
         ];
         for (card, windows_may, test_person) in &cards {
             assert_eq!(local_may_approve(card, windows), *windows_may, "the Windows app's token, {card:?}");

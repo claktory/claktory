@@ -296,10 +296,10 @@ void main() {
       findsOneWidget,
     );
 
-    await tester.tap(find.bySemanticsLabel('Back'));
-    await pumpFrames(tester);
-    expect(find.text('Waiting for Acme to allow this iPhone'), findsNothing);
-    expect(find.text('acme.claktory.com'), findsOneWidget);
+    // Acme is this phone's only place now: its page is where the app
+    // starts, with Menu and no Back.
+    expect(find.bySemanticsLabel('Back'), findsNothing);
+    expect(find.bySemanticsLabel('Menu'), findsOneWidget);
   });
 
   testWidgets('let in: kept and opened', (tester) async {
@@ -377,8 +377,9 @@ void main() {
     expect(orgs.all, isEmpty);
   });
 
-  testWidgets("Android's Back on Join, and on the waiting page, returns "
-      'to the field with the link in it', (tester) async {
+  testWidgets("Android's Back on Join returns to the field with the link "
+      "in it; on the waiting page, Acme's the only place, it's Android's "
+      'own, leaving the app', (tester) async {
     await start(tester, android: true);
     await toJoin(tester);
     expect(find.text('Join Acme'), findsOneWidget);
@@ -394,10 +395,9 @@ void main() {
     await tester.tap(find.byType(GoogleSignInButton));
     await pumpFrames(tester);
     expect(find.textContaining('Waiting for Acme'), findsOneWidget);
-    expect(await tester.binding.handlePopRoute(), isTrue);
+    expect(await tester.binding.handlePopRoute(), isFalse);
     await pumpFrames(tester);
-    expect(find.textContaining('Waiting for Acme'), findsNothing);
-    expect(find.text('acme.claktory.com'), findsOneWidget);
+    expect(find.textContaining('Waiting for Acme'), findsOneWidget);
   });
 
   testWidgets("a link that isn't reached comes back to the field saying "
@@ -740,6 +740,21 @@ void main() {
     await pumpFrames(tester);
     expect(find.text('Join Acme'), findsOneWidget);
     expect(link.asked, isEmpty, reason: 'nothing goes on by itself');
+    await tester.tap(find.bySemanticsLabel('Back'));
+    await pumpFrames(tester);
+    expect(find.text('Send me the link'), findsOneWidget);
+  });
+
+  testWidgets('a tapped claktory.com/join, with no organization in it, '
+      'opens Join an organization with the link field empty, looking '
+      'nothing up', (tester) async {
+    await start(tester, pastStart: false);
+    expect(PairScreen.openJoin(Uri.parse('https://claktory.com/join')), isTrue);
+    await pumpFrames(tester);
+    expect(find.text('Paste the link your organization gave you.'), findsOne);
+    expect(lookups, 0);
+    final field = tester.widget<EditableText>(find.byType(EditableText).last);
+    expect(field.controller.text, isEmpty);
     await tester.tap(find.bySemanticsLabel('Back'));
     await pumpFrames(tester);
     expect(find.text('Send me the link'), findsOneWidget);

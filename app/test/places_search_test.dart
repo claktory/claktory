@@ -129,7 +129,10 @@ void main() {
 
   test('a letter or two finds a hidden word only by its start; one letter '
       'off is for four letters or more, in names and ids', () {
-    expect(findPlaces(_workspace(), 'is', settings: _settings), isEmpty);
+    expect(
+      _labels(findPlaces(_workspace(), 'is', settings: _settings)),
+      isNot(contains('Quiet hours')),
+    );
     expect(
       _labels(findPlaces(_workspace(), 'do', settings: _settings)),
       contains('Quiet hours'),

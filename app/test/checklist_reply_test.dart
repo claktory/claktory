@@ -103,13 +103,14 @@ void main() {
     expect(sent.checklistItem, 2);
     expect(sent.checklistAgentId, 'a1');
 
-    // A click beside the field leaves it open; one on the item folds it.
+    // A click beside the field leaves it open; Back goes back to the list.
     await tester.tap(find.text('Sent to Tester.'));
     await settle(tester);
     expect(find.text('Reply about this item'), findsOneWidget);
-    await tester.tap(find.text('Usage circles'));
+    await tester.tap(find.bySemanticsLabel('Back to the checklist'));
     await settle(tester);
     expect(find.text('Reply about this item'), findsNothing);
+    expect(find.text('Someday'), findsOneWidget);
   });
 
   testWidgets('said rather than typed: the mic puts the words in after '

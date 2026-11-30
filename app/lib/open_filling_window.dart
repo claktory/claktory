@@ -19,6 +19,7 @@ const windowKinds = <WindowKind>[
   (kind: 'text', label: 'Text files', fillsByDefault: false),
   (kind: 'image', label: 'Pictures', fillsByDefault: false),
   (kind: 'video', label: 'Videos', fillsByDefault: false),
+  (kind: 'audio', label: 'Sound files', fillsByDefault: false),
   (kind: 'pdf', label: 'PDFs', fillsByDefault: false),
   (kind: appKind, label: 'Apps', fillsByDefault: true),
   (kind: 'files', label: 'Project files', fillsByDefault: false),

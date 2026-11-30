@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 use factory_agent::errors::Error;
 use factory_agent::tools::{Call, Elsewhere, Placed, ToolKind};
@@ -79,7 +79,7 @@ impl Files {
                 let remote = super::calls::Remote { factory: self.factory.clone(), agent: self.agent.clone(), computer: id.clone() };
                 remote.run(Call { args: &args, ..call }).await
             }
-            (true, None) => local(call, &args).await,
+            (true, None) => local(&factory, &self.agent, call, &args).await,
             (false, None) => {
                 let places = {
                     let inner = factory.lock();
@@ -92,7 +92,7 @@ impl Files {
                         denied: factory.file_denials(crate::extensions::enabled(&agent, crate::extensions::browser::ID)),
                     }
                 };
-                local(Call { tool: places, ..call }, &args).await
+                local(&factory, &self.agent, Call { tool: places, ..call }, &args).await
             }
             (false, Some(id)) => {
                 let places = worker_reads(&factory, &agent, id, &address.path)?;
@@ -138,8 +138,12 @@ impl Files {
     }
 }
 
-async fn local(call: Call<'_>, args: &Value) -> Result<ToolResult, Error> {
-    let tool = factory_agent::tools::there(call.tool, None).ok_or_else(|| Error::Other("That isn't a file tool.".into()))?;
+/// A file tool's call on this computer, kept to what `agent`'s commands
+/// may and contained as they are, as its own file tools are here.
+async fn local(factory: &Arc<Factory>, agent: &str, call: Call<'_>, args: &Value) -> Result<ToolResult, Error> {
+    let mut tool = factory_agent::tools::there(call.tool, None, Some(crate::sandbox::contain(factory, agent)))
+        .ok_or_else(|| Error::Other("That isn't a file tool.".into()))?;
+    factory_agent::tools::guarded(std::slice::from_mut(&mut tool), &crate::sandbox::file_guard(factory, agent));
     tool.execute_with(args, call.cancel, call.detach, call.update, call.secrets).await
 }
 

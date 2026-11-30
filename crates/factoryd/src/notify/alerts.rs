@@ -66,6 +66,17 @@ pub(crate) const READ_ON_WINDOWS: &str = "
 ALTER TABLE alerts ADD COLUMN read_on_windows INTEGER NOT NULL DEFAULT 0;
 ";
 
+/// Claktory's own alert that agents' commands stop (`v1::Alert::containment`).
+pub(crate) const CONTAINMENT: &str = "
+ALTER TABLE alerts ADD COLUMN containment INTEGER NOT NULL DEFAULT 0;
+";
+
+/// Claktory's own alert about containment on by default
+/// (`v1::Alert::containment_notice`).
+pub(crate) const CONTAINMENT_NOTICE: &str = "
+ALTER TABLE alerts ADD COLUMN containment_notice INTEGER NOT NULL DEFAULT 0;
+";
+
 /// How long an unread alert takes other agents' alerts about the same thing
 /// into it (`fold`).
 pub(crate) const FOLD_MS: i64 = 30 * 60_000;
@@ -104,7 +115,7 @@ impl Alerts {
 fn load(factory: &Factory) -> rusqlite::Result<Vec<v1::Alert>> {
     let db = factory.store.db();
     let mut statement = db.prepare(
-        "SELECT id, agent, from_name, title, text, urgent, withheld, sent, seq, also_from, device_id, read_on_windows FROM alerts WHERE read IS NULL ORDER BY sent, rowid",
+        "SELECT id, agent, from_name, title, text, urgent, withheld, sent, seq, also_from, device_id, read_on_windows, containment, containment_notice FROM alerts WHERE read IS NULL ORDER BY sent, rowid",
     )?;
     let rows = statement.query_map([], read_alert)?;
     rows.collect()
@@ -124,6 +135,8 @@ fn read_alert(row: &rusqlite::Row<'_>) -> rusqlite::Result<v1::Alert> {
         also_from: names(&row.get::<_, String>(9)?),
         device_id: row.get("device_id")?,
         read_on_windows: row.get("read_on_windows")?,
+        containment: row.get("containment")?,
+        containment_notice: row.get("containment_notice")?,
     })
 }
 
@@ -148,9 +161,12 @@ pub(crate) fn keep(factory: &Factory, mut alert: v1::Alert) -> String {
     if alert.withheld {
         (alert.title, alert.text) = (String::new(), String::new());
     }
+    // Read from factory.db before this one is kept there, so the first
+    // look doesn't find it there and then add it again.
+    let mut waiting = factory.notify.alerts.waiting(factory);
     (alert.title, alert.text) = (factory.redaction.redact(&alert.title), factory.redaction.redact(&alert.text));
     let kept = factory.store.db().execute(
-        "INSERT INTO alerts (id, agent, from_name, title, text, urgent, withheld, sent, seq, device_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO alerts (id, agent, from_name, title, text, urgent, withheld, sent, seq, device_id, containment, containment_notice) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             alert.id,
             alert.agent_id,
@@ -161,16 +177,31 @@ pub(crate) fn keep(factory: &Factory, mut alert: v1::Alert) -> String {
             alert.withheld,
             alert.sent_ms,
             i64::try_from(alert.seq).unwrap_or(i64::MAX),
-            alert.device_id
+            alert.device_id,
+            alert.containment,
+            alert.containment_notice
         ],
     );
     if let Err(error) = kept {
         tracing::error!(%error, id = alert.id, "could not keep an alert: it waits in Needs you until Claktory restarts");
     }
     let id = alert.id.clone();
-    factory.notify.alerts.waiting(factory).get_or_insert_default().push(alert);
+    waiting.get_or_insert_default().push(alert);
+    drop(waiting);
     factory.broadcast_workspace(&factory.lock());
     id
+}
+
+/// The waiting alert that agents' commands stop, if there's one.
+pub(crate) fn waiting_containment(factory: &Factory) -> Option<String> {
+    factory.notify.alerts.waiting(factory).as_deref().unwrap_or_default().iter().find(|alert| alert.containment).map(|alert| alert.id.clone())
+}
+
+/// The waiting alert about containment on by default of kind `notice`, if
+/// there's one.
+pub(crate) fn waiting_notice(factory: &Factory, notice: v1::ContainmentNotice) -> Option<String> {
+    let waiting = factory.notify.alerts.waiting(factory);
+    waiting.as_deref().unwrap_or_default().iter().find(|alert| alert.containment_notice == notice as i32).map(|alert| alert.id.clone())
 }
 
 /// ReadAlerts: the person read `ids` on `device_id` (`device_name`, as its
@@ -248,7 +279,7 @@ pub(crate) struct Read {
 /// `limit`.
 pub(crate) fn between(db: &rusqlite::Connection, since: i64, before: i64, limit: i64) -> rusqlite::Result<Vec<Read>> {
     let mut statement = db.prepare(
-        "SELECT id, agent, from_name, title, text, urgent, withheld, sent, seq, also_from, read, read_device, read_device_name, device_id, read_on_windows FROM alerts
+        "SELECT id, agent, from_name, title, text, urgent, withheld, sent, seq, also_from, read, read_device, read_device_name, device_id, read_on_windows, containment, containment_notice FROM alerts
          WHERE read IS NOT NULL AND read >= ?1 AND read < ?2 ORDER BY read DESC, rowid DESC LIMIT ?3",
     )?;
     let rows = statement.query_map(params![since, before, limit], |row| {

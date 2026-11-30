@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use factory_agent::own_files::{How, OwnFolder};
 use factory_agent::{Event, EventSource, SecretVariable};
 use zeroize::Zeroizing;
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,9 @@ pub(crate) struct State {
     /// Where the monitors stood when clients were last told they changed
     /// (`overview::signal`); None until it first looks.
     signalled: Mutex<Option<u64>>,
+    /// Checks running uncontained, by process group, and whether turning
+    /// containment on stopped them (`contain_running`).
+    uncontained: Mutex<HashMap<u32, bool>>,
 }
 
 impl Default for State {
@@ -83,6 +87,7 @@ impl Default for State {
             live: Mutex::default(),
             processes: Mutex::default(),
             signalled: Mutex::default(),
+            uncontained: Mutex::default(),
         }
     }
 }
@@ -464,6 +469,9 @@ pub(crate) enum CheckRun {
     Failed(String),
     /// Not run, its secrets held from its agent for now (`hold`).
     Held(Hold),
+    /// Stopped as containment turned on: it runs again at once,
+    /// contained.
+    Restarted,
     /// Not run: its agent's computer is offline. Tried again in its time.
     Offline,
 }
@@ -493,7 +501,7 @@ fn check(factory: &Arc<Factory>, monitor: &Monitor, agent: &Agent, now: i64) {
     let there = agent.there.as_ref().map(|there| there.computer.clone());
     tokio::spawn(async move {
         let run = match (secrets.is_empty(), &there) {
-            (true, None) => run_check(&agent_id, &folder, &command, since, &path, &[]).await,
+            (true, None) => run_check(&factory, &agent_id, &folder, &command, since, &path, &[]).await,
             (true, Some(computer)) => crate::computers::calls::check(&factory, computer, &agent_id, &folder, &command, since, &[]).await,
             (false, _) => run_with_secrets(&factory, &agent_id, id, &command, &secrets, own, (&folder, dir), since, there.as_deref()).await,
         };
@@ -615,12 +623,12 @@ async fn run_with_secrets(
         // Its secrets go with the call; nothing of them is written here.
         Some(computer) => crate::computers::calls::check(factory, computer, agent, folder, command, since, &variables).await,
         None => {
-            let files = SecretFiles(dir);
+            let files = SecretFiles(factory.home.agent_files(agent), dir);
             let environment = match files.environment(&variables) {
                 Ok(environment) => environment,
                 Err(error) => return CheckRun::Failed(format!("its secrets' files couldn't be written: {error}")),
             };
-            run_check(agent, folder, command, since, &crate::update::agents_path(&factory.home), &environment).await
+            run_check(factory, agent, folder, command, since, &crate::update::agents_path(&factory.home), &environment).await
         }
     };
     let CheckRun::Ran { code, output } = run else { return run };
@@ -640,24 +648,22 @@ async fn run_with_secrets(
 
 /// A check's folder of file secrets, removed when the run is over, and
 /// before it's made, in case a run before was cut short.
-struct SecretFiles(PathBuf);
+struct SecretFiles(OwnFolder, PathBuf);
 
 impl SecretFiles {
     /// The secrets' variables, file ones as their files' paths.
     fn environment(&self, variables: &[SecretVariable]) -> std::io::Result<Vec<(String, Zeroizing<String>)>> {
         self.remove();
-        factory_agent::secrets::command_environment(variables, &self.0, || {
-            if let Some(parent) = self.0.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            Ok(())
+        factory_agent::secrets::command_environment(variables, &self.1, || match self.1.parent() {
+            Some(parent) => self.0.create_dir_all(parent),
+            None => Ok(()),
         })
     }
 
     fn remove(&self) {
-        match std::fs::remove_dir_all(&self.0) {
+        match std::fs::remove_dir_all(&self.1) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!(dir = %self.0.display(), %error, "could not remove a check's secret files");
+                tracing::warn!(dir = %self.1.display(), %error, "could not remove a check's secret files");
             }
             _ => {}
         }
@@ -675,7 +681,10 @@ impl Drop for SecretFiles {
 /// was set), in seconds since 1970, the agents' PATH (`path`) and
 /// `environment` (its secrets', which win). What asks who you are in it
 /// (sudo…) is stopped, and said in its output (`factory_agent::tools::asking`).
-pub(crate) async fn run_check(
+/// Contained as the agent's commands are: one that must be and
+/// can't be doesn't run.
+async fn run_check(
+    factory: &Factory,
     agent: &str,
     folder: &Path,
     command: &str,
@@ -683,7 +692,55 @@ pub(crate) async fn run_check(
     path: &str,
     environment: &[(String, Zeroizing<String>)],
 ) -> CheckRun {
-    use tokio::io::AsyncReadExt;
+    let contained = match crate::sandbox::contained(factory, agent) {
+        Ok(contained) => contained,
+        Err(why) => return CheckRun::Failed(format!("{}: {why}", factory_agent::sandbox::REFUSED)),
+    };
+    let child = match spawn_check(folder, command, last_fired, path, environment, contained.as_ref()) {
+        Ok(child) => child,
+        Err(run) => return run,
+    };
+    let pid = child.id();
+    if let (None, Some(pid)) = (&contained, pid) {
+        crate::locking::lock(&factory.monitors.uncontained).insert(pid, false);
+    }
+    let run = finish_check(child, pid, agent).await;
+    let stopped = pid.and_then(|pid| crate::locking::lock(&factory.monitors.uncontained).remove(&pid)).unwrap_or(false);
+    if stopped { CheckRun::Restarted } else { run }
+}
+
+/// `run_check` on a computer of its own (the worker's), contained as
+/// `contained` says.
+pub(crate) async fn run_check_with(
+    agent: &str,
+    folder: &Path,
+    command: &str,
+    last_fired: i64,
+    path: &str,
+    environment: &[(String, Zeroizing<String>)],
+    contained: Option<&factory_agent::sandbox::Contained>,
+) -> CheckRun {
+    match spawn_check(folder, command, last_fired, path, environment, contained) {
+        Ok(child) => {
+            let pid = child.id();
+            finish_check(child, pid, agent).await
+        }
+        Err(run) => run,
+    }
+}
+
+fn spawn_check(
+    folder: &Path,
+    command: &str,
+    last_fired: i64,
+    path: &str,
+    environment: &[(String, Zeroizing<String>)],
+    contained: Option<&factory_agent::sandbox::Contained>,
+) -> Result<CheckChild, CheckRun> {
+    #[cfg(windows)]
+    if contained.is_some() {
+        return Err(CheckRun::Failed(format!("{}: Claktory can't contain commands on Windows yet", factory_agent::sandbox::REFUSED)));
+    }
     // Claktory's own Git Bash on Windows, in a job of its own, as agents'
     // commands are (`factory_agent::windows::shell`).
     #[cfg(windows)]
@@ -694,24 +751,33 @@ pub(crate) async fn run_check(
         let environment = shell.environment(std::env::vars_os(), &extra)?;
         shell.spawn_check(folder, command, environment).map(|(child, _)| child)
     });
-    // Under what agents' commands run under (factory_agent::tools::confine).
     #[cfg(unix)]
-    let spawned = factory_agent::tools::confine::command("bash")
-        .args(["--noprofile", "--norc", "-o", "pipefail", "-c", &format!("exec 2>&1\n{command}")])
-        .env("FACTORY_MONITOR_LAST_FIRED", last_fired.to_string())
-        .env("PATH", path)
-        .envs(environment.iter().map(|(name, value)| (name, value.as_str())))
-        .current_dir(folder)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn();
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(error) => return CheckRun::Failed(format!("it couldn't start: {error}")),
-    };
-    let pid = child.id();
+    let script = format!("exec 2>&1\n{command}");
+    #[cfg(unix)]
+    let spawned = factory_agent::sandbox::spawn("bash", contained, |spawning| {
+        spawning
+            .args(["--noprofile", "--norc", "-o", "pipefail", "-c", &script])
+            .env("FACTORY_MONITOR_LAST_FIRED", last_fired.to_string())
+            .env("PATH", path)
+            .envs(environment.iter().map(|(name, value)| (name, value.as_str())))
+            .current_dir(folder)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+    });
+    spawned.map_err(|error| CheckRun::Failed(format!("it couldn't start: {error}")))
+}
+
+/// A check's command: on Windows, in a job of its own.
+#[cfg(unix)]
+type CheckChild = tokio::process::Child;
+#[cfg(windows)]
+type CheckChild = factory_agent::windows::Child;
+
+/// Waits for a check's command, and what it said.
+async fn finish_check(mut child: CheckChild, pid: Option<u32>, agent: &str) -> CheckRun {
+    use tokio::io::AsyncReadExt;
     let guard = pid.map(|pid| factory_agent::tools::asking::Guard::watch(pid, agent, None));
     let Some(stdout) = child.stdout.take() else { return CheckRun::Failed("it has no output".to_owned()) };
     let ran = tokio::time::timeout(CHECK_TIMEOUT, async move {
@@ -779,6 +845,10 @@ fn checked(factory: &Arc<Factory>, agent: &str, id: u32, run: CheckRun) -> rusql
             }
             return save(&factory.store, &monitor, now, "", None, true).map(drop);
         }
+        CheckRun::Restarted => {
+            monitor.next_due = Some(now);
+            return save(&factory.store, &monitor, now, "", None, true).map(drop);
+        }
         CheckRun::Ran { code, output } => (code, output),
     };
     monitor.cursor.failures = 0;
@@ -824,20 +894,15 @@ struct Baseline {
     files: Snapshot,
 }
 
-fn read_baseline(path: &Path) -> Option<Snapshot> {
-    let bytes = std::fs::read(path).ok()?;
+fn read_baseline(own: &OwnFolder, path: &Path) -> Option<Snapshot> {
+    let bytes = own.read(path).ok()?;
     serde_json::from_slice::<Baseline>(&bytes).ok().map(|baseline| baseline.files)
 }
 
-fn write_baseline(path: &Path, files: &Snapshot) {
+fn write_baseline(own: &OwnFolder, path: &Path, files: &Snapshot) {
     let write = || -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         let bytes = serde_json::to_vec(&Baseline { files: files.clone() }).map_err(std::io::Error::other)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(tmp, path)
+        own.replace(path, &bytes, None)
     };
     if let Err(error) = write() {
         tracing::warn!(%error, path = %path.display(), "could not save a files monitor's baseline");
@@ -937,9 +1002,9 @@ async fn files(
             current
         }
     };
-    let path = baseline_path(factory, monitor);
-    let Some(baseline) = read_baseline(&path) else {
-        write_baseline(&path, &current);
+    let (own, path) = (factory.home.agent_files(&monitor.agent), baseline_path(factory, monitor));
+    let Some(baseline) = read_baseline(&own, &path) else {
+        write_baseline(&own, &path, &current);
         return Ok(());
     };
     let quiet = {
@@ -963,7 +1028,7 @@ async fn files(
     if !quiet {
         return Ok(());
     }
-    write_baseline(&path, &current);
+    write_baseline(&own, &path, &current);
     let what = differences(&baseline, &current);
     trigger(factory, monitor, Trigger { cause: "files changed".to_owned(), what, late: None, last: false, by: String::new() }, now)
 }
@@ -989,7 +1054,7 @@ fn watch(
     pattern: Option<&str>,
     now: i64,
 ) -> rusqlite::Result<()> {
-    let log = watch_log(factory, monitor);
+    let (own, log) = (factory.home.agent_files(&monitor.agent), watch_log(factory, monitor));
     let shown = log.display().to_string();
     match monitor.cursor.pid {
         Some(pid) if process_ended(pid, monitor.cursor.started, &log) => {
@@ -1000,11 +1065,19 @@ fn watch(
         Some(_) => {}
         None if monitor.cursor.restart_at.is_none_or(|at| at <= now) => {
             if let Some(dir) = log.parent() {
-                let _ = std::fs::create_dir_all(dir);
+                let _ = own.create_dir_all(dir);
             }
             let processes = factory.monitors.processes();
             let environment = [("PATH".to_owned(), crate::update::agents_path(&factory.home))];
-            match factory_agent::tools::bash::spawn_detached(&agent.folder, command, &log, &environment, &monitor.agent) {
+            // Contained as the agent's commands are.
+            let contained = match crate::sandbox::contained(factory, &monitor.agent) {
+                Ok(contained) => contained,
+                Err(why) => {
+                    let reason = format!("{}: {why}", factory_agent::sandbox::REFUSED);
+                    return end(factory, monitor, Status::Error, &reason, now);
+                }
+            };
+            match factory_agent::tools::bash::spawn_detached(&agent.folder, command, (&own, &log), &environment, &monitor.agent, contained.as_ref()) {
                 Ok((mut child, pid)) => {
                     // Reaped here; whether it runs is read from its group and status file.
                     tokio::spawn(async move {
@@ -1025,12 +1098,13 @@ fn watch(
         }
         None => {}
     }
-    let size = std::fs::metadata(&log).map_or(0, |metadata| metadata.len());
+    let opened = own.open(&log, How::Read);
+    let size = opened.as_ref().ok().and_then(|file| file.metadata().ok()).map_or(0, |metadata| metadata.len());
     if size > MAX_LOG {
         return too_much(factory, monitor, &shown, now);
     }
     let from = read_from(factory, monitor, size);
-    let (lines, read_to) = read_lines(&log, from, size);
+    let (lines, read_to) = opened.map_or_else(|_| (Vec::new(), from), |file| read_lines_in(file, from, size));
     batch(factory, monitor, lines, read_to, pattern, &shown, now)
 }
 
@@ -1172,18 +1246,17 @@ fn batch(
     trigger(factory, monitor, Trigger { cause, what, late: None, last: false, by: String::new() }, now)
 }
 
-/// The whole lines of `log` from byte `from`, at most `READ_CHUNK` bytes,
-/// and where they end.
-pub(crate) fn read_lines(log: &Path, from: u64, size: u64) -> (Vec<String>, u64) {
+/// The whole lines of a log already opened, from byte `from`, at most
+/// `READ_CHUNK` bytes, and where they end.
+pub(crate) fn read_lines_in(mut file: std::fs::File, from: u64, size: u64) -> (Vec<String>, u64) {
     use std::io::{Read, Seek, SeekFrom};
     if size <= from {
         return (Vec::new(), from);
     }
-    let read = || -> std::io::Result<Vec<u8>> {
-        let mut file = std::fs::File::open(log)?;
+    let mut read = || -> std::io::Result<Vec<u8>> {
         file.seek(SeekFrom::Start(from))?;
         let mut bytes = Vec::new();
-        file.take(READ_CHUNK.min(size - from)).read_to_end(&mut bytes)?;
+        (&mut file).take(READ_CHUNK.min(size - from)).read_to_end(&mut bytes)?;
         Ok(bytes)
     };
     let Ok(bytes) = read() else { return (Vec::new(), from) };
@@ -1206,7 +1279,9 @@ pub(super) fn added(factory: &Factory, agent: &str, id: u32) {
     match &monitor.when {
         // On another computer, its first look there is its baseline.
         When::Files { .. } if factory.computers.there(factory, agent).is_some() => {}
-        When::Files { paths, glob } => write_baseline(&baseline_path(factory, &monitor), &snapshot(paths, glob.as_deref())),
+        When::Files { paths, glob } => {
+            write_baseline(&factory.home.agent_files(agent), &baseline_path(factory, &monitor), &snapshot(paths, glob.as_deref()));
+        }
         When::Pipes { pipes, .. } => pipes::baseline(factory, monitor.clone(), pipes),
         _ => {}
     }
@@ -1216,6 +1291,26 @@ pub(super) fn added(factory: &Factory, agent: &str, id: u32) {
 pub(super) fn fire_by_hand(factory: &Arc<Factory>, monitor: &mut Monitor, actor: &str, now: i64) -> rusqlite::Result<()> {
     let by = if actor.is_empty() { factory.lock().config.person().to_owned() } else { actor.to_owned() };
     trigger(factory, monitor, Trigger { cause: format!("fired by {by}"), what: String::new(), late: None, last: false, by: actor.to_owned() }, now)
+}
+
+/// Containment turned on: the checks and watches
+/// running uncontained stop, and run again contained, at once.
+pub(crate) fn contain_running(factory: &Factory) -> rusqlite::Result<()> {
+    for (pid, stopped) in crate::locking::lock(&factory.monitors.uncontained).iter_mut() {
+        *stopped = true;
+        factory_agent::tools::bash::stop_group(*pid);
+    }
+    let _processes = factory.monitors.processes();
+    let now = factory.monitors.now();
+    for mut monitor in query(&factory.store, &Query { active: true, ..Query::default() })? {
+        if !matches!(monitor.when, When::Watch { .. }) || monitor.cursor.pid.is_none() {
+            continue;
+        }
+        stop_process(factory, &monitor);
+        (monitor.cursor.pid, monitor.cursor.restart_at) = (None, None);
+        save(&factory.store, &monitor, now, "", None, true)?;
+    }
+    Ok(())
 }
 
 /// Stops a watch's process, if it has one running (one from before the

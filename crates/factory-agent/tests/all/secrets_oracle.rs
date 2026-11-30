@@ -83,10 +83,12 @@ fn text(result: &ToolResult) -> String {
 
 fn bash(dir: &Path) -> Tool {
     let background = factory_agent::Background {
+        slots: None,
         dir: dir.join("tasks"),
         environment: Vec::new(),
         started: Arc::new(|_| {}),
         finished: Arc::new(|_| {}),
+        contain: None,
     };
     coding_tools(dir, &[], Some(background)).into_iter().find(|tool| tool.spec.name == "bash").expect("bash")
 }

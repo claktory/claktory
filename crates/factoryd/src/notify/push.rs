@@ -546,6 +546,10 @@ pub(crate) fn seal_push(key: &[u8], ctr: u64, now: i64, claktory: &str, badge: u
         if !notify.alert_id.is_empty() {
             payload["target"]["alert"] = serde_json::Value::from(notify.alert_id.clone());
         }
+        // What the account page asks, whose Needs you item a tap opens.
+        if !notify.account_approval_id.is_empty() {
+            payload["target"]["account_approval"] = serde_json::Value::from(notify.account_approval_id.clone());
+        }
         let bytes = serde_json::to_vec(&payload).ok()?;
         if bytes.len() <= BUCKETS[BUCKETS.len() - 1] {
             break bytes;

@@ -364,11 +364,12 @@ async fn download(factory: &Weak<Factory>, path: &Path, artifact: &Artifact, gen
         if !response.status().is_success() {
             return Err(format!("{} answered {}.", host(&artifact.url), response.status()));
         }
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(resumed)
-            .truncate(!resumed)
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create(true).write(true).append(resumed).truncate(!resumed);
+        // Never through a link left at its name.
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW);
+        let mut file = options
             .open(&partial)
             .await
             .map_err(|error| format!("Can't write {}: {error}", partial.display()))?;

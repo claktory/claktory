@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use base64::Engine as _;
 use factory_agent::{AgentEvent, Message, ToolResultPart};
-use factoryd::transcript::Transcript;
+use factoryd::transcript::{Seals, Transcript};
 
 struct Counting;
 
@@ -86,7 +86,7 @@ fn screenshot(n: usize) -> Message {
 /// Reads `IMAGES` screenshots into a conversation in `dir`, saving each as
 /// Claktory does; what it holds after, beyond what it held before.
 async fn read_screenshots(dir: &Path, trial: bool) -> (Transcript, usize) {
-    let mut transcript = Transcript::load(dir.to_owned(), "builder".into()).await.expect("load");
+    let mut transcript = Transcript::load(dir.to_owned(), "builder".into(), Arc::new(Seals::unchecked())).await.expect("load");
     transcript.save_old_form(Arc::new(AtomicBool::new(trial)));
     let before = live();
     for n in 0..IMAGES {
@@ -130,14 +130,14 @@ async fn a_conversations_images_live_in_their_files_not_in_memory() {
 
     // Read back: the files are found, not read.
     let before = live();
-    let read = Transcript::load(dir.clone(), "builder".into()).await.expect("load");
+    let read = Transcript::load(dir.clone(), "builder".into(), Arc::new(Seals::unchecked())).await.expect("load");
     let read_held = live().saturating_sub(before);
     assert_eq!(images(&read), vec![base64 / IMAGES; IMAGES]);
     drop(read);
 
     // The same conversation read back with its images inline, as before.
     let before = live();
-    let inline_read = Transcript::load(inline_dir.clone(), "builder".into()).await.expect("load");
+    let inline_read = Transcript::load(inline_dir.clone(), "builder".into(), Arc::new(Seals::unchecked())).await.expect("load");
     let inline_read_held = live().saturating_sub(before);
     drop(inline_read);
 

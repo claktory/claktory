@@ -15,7 +15,8 @@
 //! (`crate::project_groups`), through the app's own requests.
 //!
 //! The browsers_ tools read and change Claktory's browser
-//! (`super::browsers`).
+//! (`super::browsers`), and settings_containment turns containing agents'
+//! commands on, or asks the person to turn it off (`containment`).
 //!
 //! Only admin agents get the tool, and it checks again when it runs. Where
 //! the push relay sends notifications stays the person's (Settings alone).
@@ -34,6 +35,8 @@ use crate::config::AgentConfig;
 use crate::factory::{AgentChange, Factory, Inner};
 use crate::transcript::now_ms;
 
+pub(crate) mod containment;
+
 pub(crate) const ID: &str = "settings";
 
 static MANIFEST: Manifest = Manifest {
@@ -41,9 +44,9 @@ static MANIFEST: Manifest = Manifest {
     name: "Settings",
     icon: "gauge",
     #[cfg(target_os = "macos")]
-    description: "Lets an admin agent read and change the settings Claktory keeps outside the settings file, as you would in Settings: advanced diagnostics, keeping this Mac awake, notifications, the checklist's intervals, panes, the voice model and the app dock, and how each kind of window opens, and arrange projects into groups. It also reads Claktory's browser, can stop an agent's browser, and asks you before changing the browser's settings.",
+    description: "Lets an admin agent read and change the settings Claktory keeps outside the settings file, as you would in Settings: advanced diagnostics, keeping this Mac awake, notifications, the checklist's intervals, panes, the voice model and the app dock, and how each kind of window opens, and arrange projects into groups. It also reads Claktory's browser, can stop an agent's browser, and asks you before changing the browser's settings, and reads whether agents' commands are contained, can turn that on, and asks you before turning it off.",
     #[cfg(not(target_os = "macos"))]
-    description: "Lets an admin agent read and change the settings Claktory keeps outside the settings file, as you would in Settings: advanced diagnostics, notifications, the checklist's intervals, panes, the voice model and the app dock, and how each kind of window opens, and arrange projects into groups. It also reads Claktory's browser, can stop an agent's browser, and asks you before changing the browser's settings.",
+    description: "Lets an admin agent read and change the settings Claktory keeps outside the settings file, as you would in Settings: advanced diagnostics, notifications, the checklist's intervals, panes, the voice model and the app dock, and how each kind of window opens, and arrange projects into groups. It also reads Claktory's browser, can stop an agent's browser, and asks you before changing the browser's settings, and reads whether agents' commands are contained, can turn that on, and asks you before turning it off.",
     default_enabled: false,
     options: &[],
 };
@@ -57,7 +60,7 @@ const SETTINGS: &str = "Read or change the settings Claktory keeps outside the s
 - max_open_panes: how many panes show keeps open beside a conversation, 1 to 11; 0 for the default.
 - voice_model: install (downloads it: it's large, so ask the person first; the answer says its size) or remove (deletes it; voice messages waiting for it fail).
 - pin_app: the app dock: an installed app's id, pinned true (at position, 0 first; left out, last) or false.
-- open_filling_window: how each kind of window opens by default, by kind: true fills the window, false opens it as a pane beside the conversation, null puts it back to how it opens by default. Only the kinds you give change. Kinds: text, image, video and pdf (files shown), app (every app's views) or app:<app id> (one app's, which comes first), settings, marketplace, changelog (What's new), map, usage, inbox (Needs you), monitors, files (a project's Files) and browser (an agent's browser, watched). It's the settings file's display.open_filling_window.";
+- open_filling_window: how each kind of window opens by default, by kind: true fills the window, false opens it as a pane beside the conversation, null puts it back to how it opens by default. Only the kinds you give change. Kinds: text, image, video, audio and pdf (files shown), app (every app's views) or app:<app id> (one app's, which comes first), settings, marketplace, changelog (What's new), map, usage, inbox (Needs you), monitors, files (a project's Files) and browser (an agent's browser, watched). It's the settings file's display.open_filling_window.";
 
 const PROJECTS_GROUP: &str = "Arrange projects into groups in the sidebar, when the person asks (\"put the shop's projects in a group\"): action create (name, and project to move into it at once; a new group goes first), rename (group, name), delete (group: its projects stay, outside any group), move (project, and group, or \"\" to take it out of its group) or order (group, and before: the group it goes before, or \"\" for last). Groups and projects are named by their name or id; the settings file's project_groups lists the groups in order, each with its projects. A group is arrangement only: messaging, leads, pipes, folders and archiving stay per project, and an archived project keeps its group.";
 
@@ -73,7 +76,7 @@ impl Extension for Settings {
         let person = inner.config.person();
         let awake = if cfg!(target_os = "macos") { " keeping this Mac awake," } else { "" };
         vec![PromptSection::static_text(format!(
-            "## Settings\n\nSome of Settings lives in factory.db, not the settings file: advanced diagnostics,{awake} notifications and each agent's Notify me, the checklist's intervals, the pane limit, the voice model and the app dock. Read and change those with the settings tool, never by editing the settings file or the database; change one only when {person} asks. The tool also sets how each kind of window opens, filling the window or as a pane. Turning advanced diagnostics off deletes everything they kept: only when {person} explicitly asks. Arrange projects into groups in the sidebar with projects_group, when {person} asks.\n{}",
+            "## Settings\n\nSome of Settings lives in factory.db, not the settings file: advanced diagnostics,{awake} notifications and each agent's Notify me, the checklist's intervals, the pane limit, the voice model and the app dock. Read and change those with the settings tool, never by editing the settings file or the database; change one only when {person} asks. The tool also sets how each kind of window opens, filling the window or as a pane. Turning advanced diagnostics off deletes everything they kept: only when {person} explicitly asks. Arrange projects into groups in the sidebar with projects_group, when {person} asks. settings_containment turns Contain agents' commands on, or asks {person} to turn it off on a request only their approval makes; only when {person} asks. account_status says whether this Claktory is signed in to claktory.com and whether its vault is locked and why.\n{}",
             super::browsers::prompt(person)
         ))]
     }
@@ -154,13 +157,23 @@ impl Extension for Settings {
         let mut tools = vec![
             async_tool(factory, agent, "settings", "Settings", SETTINGS, parameters, settings),
             async_tool(factory, agent, "projects_group", "Group projects", PROJECTS_GROUP, group, group_projects),
+            super::factory_tool(
+                factory,
+                agent,
+                super::account_status::TOOL,
+                "Account status",
+                super::account_status::DESCRIPTION,
+                json!({"type": "object", "properties": {}, "additionalProperties": false}),
+                super::account_status::run,
+            ),
         ];
+        tools.extend(containment::tool(factory, agent));
         tools.extend(super::browsers::tools(factory, agent));
         tools
     }
 
     fn owns_tool(&self, name: &str) -> bool {
-        name == ID || name.starts_with("settings_") || name.starts_with("browsers_")
+        name == ID || name.starts_with("settings_") || name.starts_with("browsers_") || name == super::account_status::TOOL
     }
 
     fn admin_default(&self) -> bool {
@@ -563,6 +576,7 @@ fn now(factory: &Factory) -> String {
     } else {
         text.push_str("Keep this Mac awake: not offered (Claktory doesn't run on a Mac)\n");
     }
+    let _ = writeln!(text, "{}", containment::line(factory));
 
     let notify = crate::notify::settings(factory);
     let preview = match notify.preview {

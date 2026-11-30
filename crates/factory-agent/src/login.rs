@@ -204,7 +204,8 @@ impl Drop for EchoOff {
 /// Opens `url` in the default browser where there is a known opener; the URL is printed either way.
 fn open_browser(url: &str) {
     let opener = match std::env::consts::OS {
-        "macos" => "open",
+        // By its full path: factoryd's PATH starts with folders agents' commands can write.
+        "macos" => "/usr/bin/open",
         "linux" => "xdg-open",
         _ => return,
     };

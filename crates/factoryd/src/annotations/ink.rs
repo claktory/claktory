@@ -10,7 +10,7 @@
 //! A thread readdressed while a draft publishes nothing to anyone.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use factory_protocol::v1;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -347,15 +347,16 @@ pub(super) fn publish(
     let context = item.context.clone().unwrap_or_default();
     let blob =
         crate::ink::blob(home, &context.sha256).ok_or_else(|| refused("This comment's picture of the page is gone. Draw it again."))?;
+    let own = home.agent_files(agent);
     let folder = match Path::new(&item.published_context_path).parent() {
-        Some(parent) if !item.published_context_path.is_empty() => parent.to_path_buf(),
+        Some(parent) if !item.published_context_path.is_empty() && parent.starts_with(own.root()) => parent.to_path_buf(),
         _ => home.agent_dir(agent).join("uploads").join(crate::uploads::today()),
     };
-    std::fs::create_dir_all(&folder)?;
+    own.create_dir_all(&folder)?;
     let name = format!("{}-c{comment}", on.thread);
     let image = folder.join(format!("{name}-context.png"));
     let manifest = folder.join(format!("{name}.json"));
-    copy(&blob.path, &image)?;
+    own.replace(&image, &std::fs::read(&blob.path)?, Some(UPLOAD_MODE))?;
     let layer = layer_at(db, &item.ink_layer_id, item.layer_revision)?;
     let mut described = json!({
         "schema_version": 1,
@@ -392,7 +393,7 @@ pub(super) fn publish(
     {
         described["page_1based"] = Value::from(page.page);
     }
-    write(&manifest, &serde_json::to_vec_pretty(&described).unwrap_or_default())?;
+    own.replace(&manifest, &serde_json::to_vec_pretty(&described).unwrap_or_default(), Some(UPLOAD_MODE))?;
     item.published_context_path = image.display().to_string();
     item.published_manifest_path = manifest.display().to_string();
     db.execute(
@@ -402,36 +403,9 @@ pub(super) fn publish(
     Ok(Some(item))
 }
 
-/// Copies `from` to `to` whole or not at all.
-fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
-    let temporary = temporary(to);
-    std::fs::copy(from, &temporary)?;
-    finish(&temporary, to)
-}
-
-fn write(to: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temporary = temporary(to);
-    std::fs::write(&temporary, bytes)?;
-    finish(&temporary, to)
-}
-
-fn temporary(to: &Path) -> PathBuf {
-    let name = to.file_name().map_or_else(|| "item".to_owned(), |name| name.to_string_lossy().into_owned());
-    to.with_file_name(format!(".{name}.claktory-{}", std::process::id()))
-}
-
-fn finish(temporary: &Path, to: &Path) -> std::io::Result<()> {
-    // An ordinary upload's, not the blob's 0600. On Windows it has what the
-    // folder it's written in gives, as an upload does.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(temporary, std::fs::Permissions::from_mode(0o644))?;
-    }
-    std::fs::rename(temporary, to).inspect_err(|_| {
-        let _ = std::fs::remove_file(temporary);
-    })
-}
+/// An ordinary upload's mode, not the blob's 0600. On Windows it has what
+/// the folder it's written in gives, as an upload does.
+const UPLOAD_MODE: u32 = 0o644;
 
 /// How the agent can look at a context image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::common::{Client, LONG_MODEL, Scripted, View, apply_request, create_agent, send_message, start_with, temp_dir};
 use factory_protocol::v1::{self, AgentStatus, client_message, entry::Kind};
 use factoryd::Factory;
-use factoryd::transcript::Transcript;
+use factoryd::transcript::{Seals, Transcript};
 
 fn idle(view: &View, agent: &str) -> bool {
     let agent = view.agent(agent);
@@ -184,7 +184,7 @@ async fn a_quiet_message_waiting_doesn_t_keep_a_conversation_in_memory() {
 #[tokio::test]
 async fn a_notice_keeps_a_conversation_in_memory() {
     let dir = temp_dir();
-    let mut transcript = Transcript::load(dir.clone(), "builder".into()).await.expect("load");
+    let mut transcript = Transcript::load(dir.clone(), "builder".into(), Arc::new(Seals::unchecked())).await.expect("load");
     let hello: factory_agent::Message =
         serde_json::from_value(serde_json::json!({"role": "user", "content": [{"type": "text", "text": "hello"}], "timestamp": 1}))
             .expect("a message");

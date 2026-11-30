@@ -424,6 +424,76 @@ void main() {
     semantics.dispose();
   });
 
+  testWidgets("the checklist's page: More, a finger's size, holds How to "
+      "read the checklist and Add goal…, as its pane's ⋯ does", (tester) async {
+    await phone(tester, 'checklist');
+    final more = find.descendant(
+      of: find.byType(PhoneHeader).last,
+      matching: find.bySemanticsLabel('More'),
+    );
+    expect(tester.getSize(more).height, greaterThanOrEqualTo(44));
+    await tester.tap(more);
+    await pumpFrames(tester);
+    await tester.tap(find.text('How to read the checklist').last);
+    await pumpFrames(tester);
+    expect(find.textContaining('Being worked on now.'), findsOneWidget);
+    await tester.tap(find.bySemanticsLabel('Close').last);
+    await pumpFrames(tester);
+    expect(find.textContaining('Being worked on now.'), findsNothing);
+
+    await tester.tap(more);
+    await pumpFrames(tester);
+    await tester.tap(find.text('Add goal…').last);
+    await pumpFrames(tester);
+    expect(find.text('Add a goal'), findsOneWidget);
+  });
+
+  testWidgets("a lead's checklist page counts its team's in its header "
+      'while it shows them, as its pane does', (tester) async {
+    final harness = await phone(tester, 'checklist');
+    String line() => tester
+        .widgetList<Text>(
+          find.descendant(
+            of: find.byType(PhoneHeader).last,
+            matching: find.textContaining(RegExp(r'^Builder( · .*)?$')),
+          ),
+        )
+        .single
+        .data!;
+    final own = line();
+    expect(own, isNot(contains('9 left')));
+    final led = harness.backend.workspace.workspace.deepCopy();
+    led.agents.firstWhere((agent) => agent.id == 'a2').leadId = 'a1';
+    await harness.apply(tester, led);
+    harness.backend.presentation.value = Presentation(checklistTeam: ['a1']);
+    await pumpFrames(tester);
+    harness.backend.teamCounts.value = {
+      'a1': TeamCounts(
+        waiting: 1,
+        inProgress: 2,
+        blocked: 3,
+        open: 3,
+        doneToday: 4,
+      ),
+    };
+    await pumpFrames(tester);
+    expect(line(), 'Builder · 9 left');
+    harness.backend.presentation.value = Presentation();
+    await pumpFrames(tester);
+    expect(line(), own);
+  });
+
+  testWidgets("Memory's page has no More", (tester) async {
+    await phone(tester, 'memory');
+    expect(
+      find.descendant(
+        of: find.byType(PhoneHeader).last,
+        matching: find.bySemanticsLabel('More'),
+      ),
+      findsNothing,
+    );
+  });
+
   testWidgets("a panel's page goes when the agent's extension is turned "
       'off', (tester) async {
     final harness = await phone(tester, 'checklist');

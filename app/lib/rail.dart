@@ -25,7 +25,7 @@ import 'mobile/back.dart';
 import 'org/identity.dart';
 import 'org/identities.dart' show OrgAsk, OrgIdentities;
 import 'org/join_view.dart'
-    show OrgWaitingPage, orgHasNothing, orgOnly, showOrgWaiting;
+    show OrgInPage, OrgWaitingPage, orgHasNothing, orgOnly, showOrgWaiting;
 import 'org_places.dart' show SignOutOfOrgQuestion;
 import 'mobile/drawer.dart' show PhoneDrawerHost;
 import 'mobile/haptics.dart';
@@ -1200,6 +1200,9 @@ class _RailTile extends StatelessWidget {
       listenable: _Glance.of(claktory),
       builder: (context, _) {
         final glance = _Glance(claktory);
+        // This computer's own, not set up yet: the step that sets it up
+        // asks for attention, never a dot saying it can't connect.
+        final (setupWords, _) = beforeSetUp(context, glance.connection);
         final name = claktoryName(claktory.backend);
         final touch = touchFirst(context);
         void openForm() => unawaited(
@@ -1253,9 +1256,9 @@ class _RailTile extends StatelessWidget {
                         ),
                       ),
                     Text(
-                      glance.line,
+                      setupWords ?? glance.line,
                       style: TextStyles.caption.copyWith(
-                        color: glance.problem != null
+                        color: setupWords == null && glance.problem != null
                             ? palette.danger
                             : palette.textMuted,
                       ),
@@ -1347,6 +1350,7 @@ class _Tile extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final own = claktoryColor(claktory.backend);
+    final (setupWords, _) = beforeSetUp(context, glance.connection);
     final color = !glance.connected
         ? palette.textFaint
         : own ?? (selected || hovered ? palette.text : palette.textMuted);
@@ -1462,7 +1466,10 @@ class _Tile extends StatelessWidget {
               ),
             )
           // Its connection first (can't, or connecting), then its news.
-          else if (glance.problem != null || glance.connecting || glance.unseen)
+          // Not for this computer's own before it's set up: the step that
+          // sets it up is what asks.
+          else if (setupWords == null &&
+              (glance.problem != null || glance.connecting || glance.unseen))
             Positioned(
               right: -3,
               top: -3,
@@ -2227,7 +2234,7 @@ class _PhoneClaktoriesState extends State<PhoneClaktories> {
       // its own once Join is done there.
       _opened = orgs.opened.listen((identity) {
         if (mounted &&
-            identity.state == OrgState.waiting &&
+            orgHasNothing(orgs, identity) &&
             _screen != _PhoneScreen.adding &&
             (_claktories?.all.isNotEmpty ?? false)) {
           _wait(identity);
@@ -2280,12 +2287,30 @@ class _PhoneClaktoriesState extends State<PhoneClaktories> {
     _go(_PhoneScreen.waiting);
   }
 
-  /// The organization waited for was removed from this phone: back to
-  /// where its page was opened. (Let in, its first Claktory shows.)
+  /// The organization whose page shows was removed from this phone: back
+  /// to where its page was opened. Given a Claktory: that shows, in the
+  /// page's place.
   void _orgsChanged() {
     final waited = _waitingOrg;
+    final orgs = _orgs;
     if (!mounted || _screen != _PhoneScreen.waiting || waited == null) return;
-    if (_orgs?.of(waited.org) == null) _go(_waitingFrom);
+    final live = orgs?.of(waited.org);
+    if (live == null) {
+      _go(_waitingFrom);
+    } else if (orgs != null && !orgHasNothing(orgs, live)) {
+      final given = _claktories?.groups
+          .where((group) => group.org?.org == live.org)
+          .expand((group) => group.claktories)
+          .firstOrNull;
+      if (given == null) {
+        setState(() {});
+        return;
+      }
+      _claktories!.select(given);
+      _go(_PhoneScreen.claktory);
+    } else {
+      setState(() {});
+    }
   }
 
   void _returnFromList() {
@@ -2383,11 +2408,18 @@ class _PhoneClaktoriesState extends State<PhoneClaktories> {
                 onTap: () => _go(_waitingFrom),
               ),
               Expanded(
-                child: OrgWaitingPage(
-                  key: ValueKey('org-waiting:${waited.org}'),
-                  identity: _orgs?.of(waited.org) ?? waited,
-                  enrollment: phoneOrgEnrollment,
-                ),
+                child: switch (_orgs?.of(waited.org) ?? waited) {
+                  final live when live.state == OrgState.waiting =>
+                    OrgWaitingPage(
+                      key: ValueKey('org-waiting:${waited.org}'),
+                      identity: live,
+                      enrollment: phoneOrgEnrollment,
+                    ),
+                  final live => OrgInPage(
+                    key: ValueKey('org-in:${waited.org}'),
+                    identity: live,
+                  ),
+                },
               ),
             ],
           ),
@@ -2459,6 +2491,7 @@ class PhoneClaktoryRail extends StatelessWidget {
     final claktories = ClaktoriesScope.of(context);
     if (claktories == null) return const SizedBox.shrink();
     final selected = claktories.selected;
+    final orgs = AppScope.scope(context).connections.orgs;
     Widget tile(Claktory claktory) => _PhoneRailTile(
       key: ValueKey(claktory.key),
       claktory: claktory,
@@ -2475,7 +2508,7 @@ class PhoneClaktoryRail extends StatelessWidget {
         children: [
           for (final group in claktories.groups)
             if (group.org case final org?)
-              if (org.state == OrgState.waiting)
+              if (org.state == OrgState.waiting || _givesNothing(orgs, org))
                 _PhoneOrgGroup(
                   key: ValueKey('org ${org.org}'),
                   children: [
@@ -2578,8 +2611,8 @@ class _PhoneOrgGroup extends StatelessWidget {
 /// read out for its tile and row: its name never alone.
 String _waitingLabel(OrgIdentity identity) {
   final org = identity.answer.shownName;
-  return '$org (${identity.answer.shownDomain}) · Waiting for $org to '
-      'allow this $thisDeviceKind';
+  return '$org (${identity.answer.shownDomain}) · '
+      '${identity.state == OrgState.waiting ? 'Waiting for $org to allow this $thisDeviceKind' : 'No Claktory yet'}';
 }
 
 /// An organization's tile in the drawer's rail while it waits to let this
@@ -2791,6 +2824,7 @@ class ClaktoryList extends StatelessWidget {
     final palette = Palette.of(context);
     final claktories = ClaktoriesScope.of(context)!;
     final selected = claktories.selected;
+    final orgs = AppScope.scope(context).connections.orgs;
     Widget row(Claktory claktory) => _ListRow(
       key: ValueKey(claktory.key),
       claktory: claktory,
@@ -2815,9 +2849,11 @@ class ClaktoryList extends StatelessWidget {
           ),
           for (final group in claktories.groups)
             if (group.org case final org?) ...[
-              if (org.state == OrgState.waiting || group.claktories.isNotEmpty)
+              if (org.state == OrgState.waiting ||
+                  _givesNothing(orgs, org) ||
+                  group.claktories.isNotEmpty)
                 _OrgHeading(org, key: ValueKey('org ${org.org}')),
-              if (org.state == OrgState.waiting)
+              if (org.state == OrgState.waiting || _givesNothing(orgs, org))
                 _WaitingRow(org, onTap: () => onWaiting(org))
               else
                 for (final claktory in group.claktories) row(claktory),
@@ -2951,7 +2987,9 @@ class _WaitingRow extends StatelessWidget {
               const SizedBox(width: Space.m),
               Expanded(
                 child: Text(
-                  'Waiting for $org to allow this $thisDeviceKind',
+                  identity.state == OrgState.waiting
+                      ? 'Waiting for $org to allow this $thisDeviceKind'
+                      : 'No Claktory yet',
                   style: DenseType.body.copyWith(color: palette.textMuted),
                 ),
               ),

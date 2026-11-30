@@ -22,6 +22,8 @@
 //!   published for it (`feed_seen`; a member that kept something asks once
 //!   more at once to say so), so it can tell which haven't had a change, a
 //!   removal say, yet (`behind`).
+//! - **Reports.** After each pull a member sends its org Claktory the
+//!   reports its settings ask for (`feed.up`, `up`): its usage, by hour.
 //! - **In force.** The `directory`, `people` and `grants` documents become
 //!   whom links trust and what callers may do over them (`link::Trust`).
 //!   On the org Claktory too: it has no path of its own.
@@ -46,6 +48,7 @@ use crate::grants::{Bundle, Grant, Permission, What};
 use crate::link::{self, Refusal, Served, Trust};
 
 pub mod settings;
+pub mod up;
 
 pub(crate) const SCHEMA: &str = "
 -- Organizations: the latest document from the organization this Claktory
@@ -105,7 +108,7 @@ const MOST_WAITING: i64 = 100;
 const MOST_WAITING_EACH: i64 = 3;
 
 /// How often a member pulls when nothing nudges it.
-const EVERY: Duration = Duration::from_secs(600);
+pub(crate) const EVERY: Duration = Duration::from_secs(600);
 /// How soon a member's first pull, with its deploy token, is tried again,
 /// the first time and at the most.
 const FIRST_PULL_BACK_OFF: Duration = Duration::from_secs(1);
@@ -128,6 +131,22 @@ pub(crate) struct State {
     /// Whether the membership couldn't be read the last time, so the log
     /// says it once, and its being read again tells the connections.
     unreadable_said: std::sync::atomic::AtomicBool,
+    /// The documents pulled that didn't read here, by topic, scope and
+    /// version, so the log says each once.
+    unread_said: std::sync::Mutex<HashSet<(String, String, u64)>>,
+    /// Why this computer couldn't contain agents' commands as this
+    /// Claktory joined its organization, until they're contained.
+    uncontainable: std::sync::Mutex<Option<String>>,
+    /// Tests: publishes without checking the body, as a newer org
+    /// Claktory's would read to an older member.
+    #[cfg(feature = "test-hooks")]
+    unchecked: std::sync::atomic::AtomicBool,
+    /// Held while a member sends its reports (`up::send`), one round at a
+    /// time.
+    sending_up: tokio::sync::Mutex<()>,
+    /// On the org Claktory: when the usage Claktories reported was last
+    /// swept (`up::sweep_daily`), Unix seconds; 0 before the first.
+    swept_up: std::sync::atomic::AtomicI64,
 }
 
 /// What this Claktory is in its organization.
@@ -327,6 +346,83 @@ pub(crate) fn pinned_as_read(factory: &Factory) -> Option<bool> {
     crate::locking::lock(&factory.feed.pinned).as_ref().map(Option::is_some)
 }
 
+/// Why organization traffic doesn't go in or out of this Claktory now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Out {
+    /// Which organization it belongs to can't be read.
+    Unreadable,
+    /// It's pinned to an organization, and its agents' commands aren't
+    /// contained.
+    Uncontained,
+}
+
+impl Out {
+    /// Why, as the person and a refused caller read it: on a computer that
+    /// couldn't contain agents' commands as it joined, that, and why.
+    pub(crate) fn said(self, factory: &Factory) -> String {
+        match self {
+            Out::Unreadable => "This Claktory can't read which organization it belongs to, so nothing goes to or comes from it.".to_owned(),
+            Out::Uncontained => match crate::locking::lock(&factory.feed.uncontainable).clone() {
+                Some(why) => format!("This Claktory is out of its organization: this computer can't contain its agents' commands. {why}"),
+                None => UNCONTAINED.to_owned(),
+            },
+        }
+    }
+}
+
+/// Why a Claktory pinned to an organization is out of it for now.
+pub const UNCONTAINED: &str = "This Claktory is out of its organization while its agents' commands aren't contained: nothing goes to or comes from the organization until they are.";
+
+/// Whether organization traffic (`crate::link`: its connections, requests,
+/// calls and streamed frames, both ways) goes in and out of this Claktory
+/// now. On one pinned to an organization (`pinned`, in factory.db, whatever
+/// `org.enabled` says), only while its agents' commands are contained
+/// (`crate::sandbox::on`, what the runner contains them by), so nothing an
+/// organization sends reaches a computer where an agent's command runs
+/// uncontained. Asked at each of them, so containment turned off takes it
+/// out at once and turned on brings it back. A Claktory in no organization
+/// has no one to trust (`apply` puts trust in force only on a pinned one),
+/// so the links' own gate keeps it shut.
+pub(crate) fn traffic(factory: &Factory) -> Result<(), Out> {
+    match pinned(factory) {
+        Err(Unreadable) => Err(Out::Unreadable),
+        Ok(Some(_)) if !crate::sandbox::on(factory) => Err(Out::Uncontained),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Containment turned on or off: on a Claktory in an organization, said in
+/// the log, and its links looked at again (`Factory::links_trust_changed`),
+/// so those that may no longer carry anything close at once.
+pub(crate) fn containment_changed(factory: &Factory) {
+    if !matches!(pinned(factory), Ok(Some(_))) {
+        return;
+    }
+    match traffic(factory) {
+        Err(out) => tracing::warn!(why = out.said(factory), "out of the organization"),
+        Ok(()) => {
+            crate::locking::lock(&factory.feed.uncontainable).take();
+            tracing::info!("back in the organization: agents' commands are contained again");
+        }
+    }
+    factory.links_trust_changed();
+}
+
+/// Tests: why Settings says this Claktory is out of its organization ("" while
+/// it's in); None before its documents are in force.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn out_shown_for_tests(factory: &Factory) -> Option<String> {
+    factory.feed.org_here_now(factory).map(|here| here.out)
+}
+
+/// Tests: whether organization traffic goes in and out now, and why not.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn traffic_for_tests(factory: &Factory) -> Result<(), String> {
+    traffic(factory).map_err(|out| out.said(factory))
+}
+
 /// The record of which organization this Claktory belongs to can't be
 /// read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -396,7 +492,8 @@ fn membership_row(factory: &Factory) -> rusqlite::Result<Option<Row>> {
 }
 
 /// Pins this Claktory to `membership`'s organization, once: a Claktory
-/// already pinned stays as it is.
+/// already pinned stays as it is. Its agents' commands are contained from
+/// then on (`crate::sandbox::contain_for_organization`).
 pub(crate) fn pin(factory: &Factory, membership: &Membership) -> Result<(), String> {
     if !enabled(factory) {
         return Err("Organizations are off on this Claktory.".to_owned());
@@ -420,6 +517,10 @@ pub(crate) fn pin(factory: &Factory, membership: &Membership) -> Result<(), Stri
         )
         .map_err(|error| format!("This Claktory already belongs to an organization ({error})."))?;
     *crate::locking::lock(&factory.feed.pinned) = Some(Some(membership.clone()));
+    if let Err(why) = crate::sandbox::contain_for_organization(factory) {
+        tracing::warn!(%why, "this computer can't contain agents' commands, so this Claktory stays out of its organization until it can");
+        *crate::locking::lock(&factory.feed.uncontainable) = Some(why);
+    }
     crate::apps::bundled::place_changed(factory);
     // What was in force before belongs to no organization now: nothing is,
     // until this one's documents are applied.
@@ -428,8 +529,12 @@ pub(crate) fn pin(factory: &Factory, membership: &Membership) -> Result<(), Stri
 }
 
 /// The documents held, each checked against `org` now, with its signed
-/// text; one that doesn't check out is left out, and logged.
+/// text; one that doesn't check out is left out, and logged. On a member,
+/// one of a topic this version knows is left out too unless it reads here
+/// ([reads_here]): a document kept while its topic was unknown, before an
+/// update taught it, comes into force only once checked.
 fn held_texts(factory: &Factory, org: &Key) -> Vec<(Document, String)> {
+    let member = membership(factory).filter(|membership| membership.role == Role::Member);
     let rows: Vec<(String, String, i64, String)> = {
         let db = factory.store.db();
         let read = db.prepare("SELECT topic, scope, version, text FROM feed_docs").and_then(|mut statement| {
@@ -444,9 +549,40 @@ fn held_texts(factory: &Factory, org: &Key) -> Vec<(Document, String)> {
             if document.is_none() {
                 tracing::error!(%topic, %scope, "a document held doesn't check out with the organization's key; it's left out");
             }
-            Some((document?, text))
+            let document = document?;
+            if let Some(member) = &member
+                && !reads_here(factory, member, &document)
+            {
+                return None;
+            }
+            Some((document, text))
         })
         .collect()
+}
+
+/// Whether `document`, signed by the organization, reads on this member:
+/// its topic is one this version doesn't know (kept, never used), or its
+/// body is its topic's as this version reads it and keeps its rules
+/// (`check`, as the org Claktory checked it before signing). The log says
+/// once per topic, scope and version when it doesn't, which needs a newer
+/// Claktory.
+fn reads_here(factory: &Factory, membership: &Membership, document: &Document) -> bool {
+    let why = match check(&document.topic, &document.scope, &document.body, membership.publisher) {
+        Ok(()) | Err(Unread::UnknownTopic) => return true,
+        Err(Unread::Invalid(why)) => why,
+    };
+    let first =
+        crate::locking::lock(&factory.feed.unread_said).insert((document.topic.clone(), document.scope.to_string(), document.version));
+    if first {
+        tracing::warn!(
+            topic = %document.topic,
+            scope = %document.scope,
+            version = document.version,
+            %why,
+            "a document from the organization doesn't read here, so it isn't used: it needs a newer Claktory"
+        );
+    }
+    false
 }
 
 /// The documents held, each checked against `org` now.
@@ -458,6 +594,19 @@ fn held(factory: &Factory, org: &Key) -> Vec<Document> {
 /// key now; none on a Claktory in no organization.
 pub(crate) fn documents(factory: &Factory) -> Vec<Document> {
     membership(factory).map(|membership| held(factory, &membership.org)).unwrap_or_default()
+}
+
+/// The organization's chat Claktory, as the directory in force lists it
+/// (role chat, not archived): None when it lists none, or in no
+/// organization.
+pub(crate) fn chat_claktory(factory: &Factory) -> Option<Key> {
+    documents(factory)
+        .into_iter()
+        .filter(|document| document.topic == "directory" && document.scope == Scope::Everyone)
+        .filter_map(|document| serde_json::from_value::<Directory>(document.body).ok())
+        .flat_map(|directory| directory.places)
+        .find(|place| place.role == ListedRole::Chat && !place.archived)
+        .and_then(|place| Key::from_hex(&place.id))
 }
 
 /// On the org Claktory, keeps `device` waiting for an admin or approval,
@@ -526,6 +675,19 @@ pub fn document_for_tests(factory: &Factory, topic: &str, scope: &Scope) -> Opti
     documents(factory).into_iter().find(|document| document.topic == topic && document.scope == *scope).map(|document| document.body)
 }
 
+/// Tests: publishes `body` as the latest `topic` for `scope` on the org
+/// Claktory without checking it, as a newer Claktory with fields this one
+/// doesn't know would publish it.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn publish_unchecked_for_tests(factory: &Arc<Factory>, topic: &str, scope: Scope, body: serde_json::Value) -> Result<u64, String> {
+    use std::sync::atomic::Ordering;
+    factory.feed.unchecked.store(true, Ordering::Relaxed);
+    let published = publish(factory, topic, scope, body);
+    factory.feed.unchecked.store(false, Ordering::Relaxed);
+    published
+}
+
 /// Tests: the people in force here.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
@@ -547,10 +709,21 @@ pub fn waiting_for_tests(factory: &Factory) -> Vec<(String, String)> {
     statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).and_then(Iterator::collect).unwrap_or_default()
 }
 
-/// Keeps `text` if `org` signed it and it's newer than the one held for
-/// its topic and scope: the document, if kept.
-fn keep(factory: &Factory, org: &Key, text: &str) -> Option<Document> {
-    let document = Document::open(text, org)?;
+/// Keeps `text` if the organization signed it, it reads here and it's
+/// newer than the one held for its topic and scope: the document, if kept.
+///
+/// Reads here ([reads_here]): a topic this version doesn't know is kept,
+/// and not used; one it knows has its body checked as the org Claktory
+/// checked it before signing. One that fails, a newer org Claktory's with
+/// a field this one doesn't know, say, is left out: the one before it
+/// stays in force, what this Claktory says it holds of that topic doesn't
+/// move, so the org Claktory sees it behind. The signature is checked
+/// first; one the organization didn't sign is refused as before.
+fn keep(factory: &Factory, membership: &Membership, text: &str) -> Option<Document> {
+    let document = Document::open(text, &membership.org)?;
+    if !reads_here(factory, membership, &document) {
+        return None;
+    }
     let scope = document.scope.to_string();
     let version = i64::try_from(document.version).ok()?;
     let db = factory.store.db();
@@ -566,21 +739,43 @@ fn keep(factory: &Factory, org: &Key, text: &str) -> Option<Document> {
     (kept > 0).then_some(document)
 }
 
+/// Why a document doesn't read here (`check`).
+#[derive(Debug, PartialEq, Eq)]
+enum Unread {
+    /// Its topic isn't one this version of Claktory reads: a newer one's.
+    UnknownTopic,
+    /// Its body isn't its topic's as this version reads it, or breaks its
+    /// rules: why, for people.
+    Invalid(String),
+}
+
+impl From<String> for Unread {
+    fn from(why: String) -> Self {
+        Unread::Invalid(why)
+    }
+}
+
 /// Whether `body` reads as `topic`'s for `scope`, and keeps its rules:
-/// the error, for people, if not.
-fn check(topic: &str, scope: &Scope, body: &serde_json::Value, publisher: Key) -> Result<(), String> {
+/// why not, if not. The one list of the topics this version reads: any
+/// other is `Unread::UnknownTopic`.
+fn check(topic: &str, scope: &Scope, body: &serde_json::Value, publisher: Key) -> Result<(), Unread> {
     let wrong = |what: &str| format!("That isn't {what}.");
     match topic {
-        "directory" | "people" if *scope != Scope::Everyone => return Err(format!("The {topic} is for every Claktory.")),
+        "directory" | "people" if *scope != Scope::Everyone => return Err(Unread::Invalid(format!("The {topic} is for every Claktory."))),
         "directory" => {
             let directory: Directory = serde_json::from_value(body.clone()).map_err(|_| wrong("a directory"))?;
             if directory.places.iter().any(|place| Key::from_hex(&place.id).is_none_or(|key| !is_endpoint(&key))) {
-                return Err(wrong("a directory: a place's id isn't an endpoint"));
+                return Err(Unread::Invalid(wrong("a directory: a place's id isn't an endpoint")));
             }
             if let Some(lookup) = &directory.lookup
                 && !lookup.parse::<url::Url>().is_ok_and(|url| claktory_lookup::allowed(&url))
             {
-                return Err(format!("The directory's lookup \"{lookup}\" {}.", crate::config::NOT_A_LOOKUP));
+                return Err(Unread::Invalid(format!("The directory's lookup \"{lookup}\" {}.", crate::config::NOT_A_LOOKUP)));
+            }
+            // Every Claktory takes its rooms from the one chat Claktory, and
+            // the org app makes its admins that one's visitors (05, D6-4b).
+            if directory.places.iter().filter(|place| place.role == ListedRole::Chat && !place.archived).count() > 1 {
+                return Err(Unread::Invalid("An organization has one chat Claktory at most.".to_owned()));
             }
         }
         "people" => {
@@ -589,68 +784,71 @@ fn check(topic: &str, scope: &Scope, body: &serde_json::Value, publisher: Key) -
             let mut devices = HashSet::new();
             for person in &people.people {
                 if Principal::org_person(&person.email, Key([0; 32])).is_err() || person.sub.is_empty() {
-                    return Err(wrong("a list of people: each needs an email and the Google account it's pinned to"));
+                    return Err(Unread::Invalid(wrong("a list of people: each needs an email and the Google account it's pinned to")));
                 }
                 if !emails.insert(person.email.to_ascii_lowercase()) {
-                    return Err(format!("{} is listed twice.", person.email));
+                    return Err(Unread::Invalid(format!("{} is listed twice.", person.email)));
                 }
                 for device in &person.devices {
                     let Some(key) = Key::from_hex(&device.key) else {
-                        return Err(wrong("a list of people: a device's key isn't an endpoint"));
+                        return Err(Unread::Invalid(wrong("a list of people: a device's key isn't an endpoint")));
                     };
                     if !devices.insert(key) {
-                        return Err("A device is listed twice: a device is one person's.".to_owned());
+                        return Err(Unread::Invalid("A device is listed twice: a device is one person's.".to_owned()));
                     }
                 }
             }
             for removed in &people.removed {
                 if Principal::org_person(&removed.email, Key([0; 32])).is_err() {
-                    return Err(wrong("a list of people: someone removed needs an email"));
+                    return Err(Unread::Invalid(wrong("a list of people: someone removed needs an email")));
                 }
                 if people.people.iter().any(|person| person.email.eq_ignore_ascii_case(&removed.email)) {
-                    return Err(format!("{} is both in the organization and removed from it.", removed.email));
+                    return Err(Unread::Invalid(format!("{} is both in the organization and removed from it.", removed.email)));
                 }
             }
         }
         "admission" => {
             if *scope != Scope::Place(Place::Claktory(publisher)) {
-                return Err("Admission is the organization's Claktory's alone.".to_owned());
+                return Err(Unread::Invalid("Admission is the organization's Claktory's alone.".to_owned()));
             }
             serde_json::from_value::<crate::org::enroll::Admission>(body.clone()).map_err(|_| wrong("an admission rule"))?;
         }
         "grants" => {
-            let Scope::Place(Place::Claktory(claktory)) = scope else { return Err("Grants are for one Claktory.".to_owned()) };
+            let Scope::Place(Place::Claktory(claktory)) = scope else {
+                return Err(Unread::Invalid("Grants are for one Claktory.".to_owned()));
+            };
             let grants: Grants = serde_json::from_value(body.clone()).map_err(|_| wrong("a list of grants"))?;
             let mut owners = 0;
             let mut admins = 0;
             for record in &grants.grants {
                 let grant = record.grant().ok_or_else(|| wrong("a list of grants: one doesn't read as a grant"))?;
                 if !Place::Claktory(*claktory).covers(&grant.place) {
-                    return Err("A grant is for somewhere else.".to_owned());
+                    return Err(Unread::Invalid("A grant is for somewhere else.".to_owned()));
                 }
                 if grant.what == What::Bundle(Bundle::All) {
-                    return Err("Everything (a personal Claktory's owner) isn't given in an organization.".to_owned());
+                    return Err(Unread::Invalid("Everything (a personal Claktory's owner) isn't given in an organization.".to_owned()));
                 }
                 if grant.what == What::Permission(Permission::Devices) {
-                    return Err(
-                        "Devices aren't given in an organization: a person's devices are the ones the people list names.".to_owned()
-                    );
+                    return Err(Unread::Invalid(
+                        "Devices aren't given in an organization: a person's devices are the ones the people list names.".to_owned(),
+                    ));
                 }
                 if grant.what == What::Bundle(Bundle::Admin) && grant.place != Place::Claktory(publisher) {
-                    return Err("Admins are given on the organization's own Claktory only.".to_owned());
+                    return Err(Unread::Invalid("Admins are given on the organization's own Claktory only.".to_owned()));
                 }
                 owners += usize::from(grant.what == What::Bundle(Bundle::Owner) && grant.place == Place::Claktory(*claktory));
                 admins += usize::from(grant.what == What::Bundle(Bundle::Admin));
             }
             if owners > 1 {
-                return Err("A Claktory has one owner at most.".to_owned());
+                return Err(Unread::Invalid("A Claktory has one owner at most.".to_owned()));
             }
             if *claktory == publisher && admins == 0 {
-                return Err("The organization needs at least one admin.".to_owned());
+                return Err(Unread::Invalid("The organization needs at least one admin.".to_owned()));
             }
         }
-        "settings" | "update" => settings::check(topic, scope, body)?,
-        _ => return Err(format!("Claktory doesn't publish \"{topic}\" yet.")),
+        "settings" | "update" => settings::check(topic, scope, body).map_err(Unread::Invalid)?,
+        "seats" => crate::seats::check(scope, body).map_err(Unread::Invalid)?,
+        _ => return Err(Unread::UnknownTopic),
     }
     Ok(())
 }
@@ -720,7 +918,22 @@ pub fn publish_by(
     if claktory_link::signed::public(&key) != membership.org {
         return Err(Refused::Failed("This vault doesn't hold the organization's key.".to_owned()));
     }
-    check(topic, &scope, &body, membership.publisher).map_err(Refused::Invalid)?;
+    #[cfg(feature = "test-hooks")]
+    let checked = !factory.feed.unchecked.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "test-hooks"))]
+    let checked = true;
+    if checked {
+        check(topic, &scope, &body, membership.publisher).map_err(|unread| {
+            Refused::Invalid(match unread {
+                Unread::UnknownTopic => format!("Claktory doesn't publish \"{topic}\" yet."),
+                Unread::Invalid(why) => why,
+            })
+        })?;
+        // A seat is one this Claktory holds, in one place's document at most.
+        if topic == "seats" {
+            crate::seats::org::publishable(factory, &scope, &body).map_err(Refused::Invalid)?;
+        }
+    }
     let mut body = body;
     let version = {
         let db = factory.store.db();
@@ -761,11 +974,13 @@ pub fn publish_by(
             }
         }
         // A key active in the directory is one of the organization's
-        // Claktories, and the one marked "org" is the organization's own,
-        // so only a person makes one active (listing it, or bringing it
-        // back from the archive) or moves that mark (09 §4, D6-4);
-        // renaming, archiving, removing one or moving it between member and
-        // chat is anyone's with the grant.
+        // Claktories, the one marked "org" is the organization's own, and
+        // the one marked "chat" hosts its rooms, with its admins as its
+        // visitors; so only a person makes one active (listing it, or
+        // bringing it back from the archive), moves the "org" mark or gives
+        // a place the "chat" one (09 §4, D6-4, D6-4b); renaming, archiving,
+        // removing one or moving it from chat to member is anyone's with
+        // the grant.
         if let Publisher::Driver(driver) = by
             && topic == "directory"
             && !is_a_person(driver, &membership.org)
@@ -773,7 +988,8 @@ pub fn publish_by(
             let before = in_force.as_ref().and_then(|(_, text)| Document::open(text, &membership.org)).map(|document| document.body);
             if widens_directory(before.as_ref(), &body) {
                 return Err(Refused::NotGranted(
-                    "only a person adds a Claktory to the organization, brings one back or says which is its own".to_owned(),
+                    "only a person adds a Claktory to the organization, brings one back, says which is its own or makes one its chat Claktory"
+                        .to_owned(),
                 ));
             }
             // Where every Claktory publishes itself and looks the others
@@ -800,9 +1016,19 @@ pub fn publish_by(
             rusqlite::params![topic, scope.to_string(), version as i64, document.seal(&key)],
         )
         .map_err(|error| Refused::Failed(format!("Couldn't keep the document: {error}.")))?;
+        if topic == "people" {
+            crate::org::requests::people_published(&db, &document.body, document.iat);
+        }
+        if let ("grants", Scope::Place(Place::Claktory(claktory))) = (topic, &document.scope) {
+            let before = in_force.as_ref().and_then(|(_, text)| Document::open(text, &membership.org)).map(|document| document.body);
+            up::owner_changed(&db, *claktory, before.as_ref(), &document.body);
+        }
         version
     };
     apply(factory);
+    if topic == "directory" {
+        up::forget_removed(factory, &membership.org);
+    }
     nudge(factory, &membership, &scope, version);
     Ok(version)
 }
@@ -851,8 +1077,9 @@ fn is_endpoint(key: &Key) -> bool {
 }
 
 /// Whether the directory `after` makes an endpoint active (listed, not
-/// archived) that `before` (the one in force, if any) doesn't, or marks
-/// another place as the organization's own ("org").
+/// archived) that `before` (the one in force, if any) doesn't, marks
+/// another place as the organization's own ("org"), or gives a place the
+/// chat role ("chat") it didn't have.
 fn widens_directory(before: Option<&serde_json::Value>, after: &serde_json::Value) -> bool {
     let places = |body: Option<&serde_json::Value>| -> Vec<Listed> {
         body.and_then(|body| serde_json::from_value::<Directory>(body.clone()).ok()).map(|directory| directory.places).unwrap_or_default()
@@ -862,7 +1089,10 @@ fn widens_directory(before: Option<&serde_json::Value>, after: &serde_json::Valu
     let own = |places: &[Listed]| -> HashSet<String> {
         places.iter().filter(|place| place.role == ListedRole::Org).map(|place| place.id.clone()).collect()
     };
-    !active(&after).is_subset(&active(&before)) || own(&after) != own(&before)
+    let chat = |places: &[Listed]| -> HashSet<String> {
+        places.iter().filter(|place| place.role == ListedRole::Chat).map(|place| place.id.clone()).collect()
+    };
+    !active(&after).is_subset(&active(&before)) || own(&after) != own(&before) || !chat(&after).is_subset(&chat(&before))
 }
 
 /// Whether `who` is a person of the organization `org`.
@@ -1012,11 +1242,23 @@ pub(crate) fn apply(factory: &Arc<Factory>) {
     crate::org::door::changed(factory);
     crate::apps::org::documents_changed(factory, &documents);
     let in_force = Arc::new(settings::InForce::read(&documents, here, membership.role));
-    let before = crate::locking::lock(&factory.feed.in_force).replace(in_force.clone());
+    // Sign-ins these grants make leave are out of use before they hold.
+    let before =
+        crate::sign_in_origins::hold(factory, &in_force, || crate::locking::lock(&factory.feed.in_force).replace(in_force.clone()));
     if before.as_deref() != Some(&*in_force) {
         settings::changed(factory, before.as_deref(), &in_force);
     }
+    crate::sign_in_origins::applied(factory, &in_force);
+    crate::seats::member::sync_soon(factory);
     factory.feed.applied.notify_one();
+}
+
+/// At start, before any agent runs: the sign-ins the documents held make
+/// leave are held out of use (`sign_in_origins::hold`), as `apply` will.
+pub(crate) fn hold_at_start(factory: &Arc<Factory>) {
+    let (Some(membership), Some(here)) = (membership(factory), link::here(factory)) else { return };
+    let in_force = settings::InForce::read(&held(factory, &membership.org), here, membership.role);
+    crate::sign_in_origins::hold(factory, &in_force, || ());
 }
 
 impl State {
@@ -1029,6 +1271,15 @@ impl State {
     /// for a connection; None in no organization.
     pub(crate) fn org_here(&self) -> Option<factory_protocol::v1::OrgHere> {
         self.in_force().map(|in_force| in_force.here.clone())
+    }
+
+    /// `org_here`, with why this Claktory is out of its organization now
+    /// (`traffic`), if it is.
+    pub(crate) fn org_here_now(&self, factory: &Factory) -> Option<factory_protocol::v1::OrgHere> {
+        self.org_here().map(|mut here| {
+            here.out = traffic(factory).err().map(|out| out.said(factory)).unwrap_or_default();
+            here
+        })
     }
 
     pub(crate) fn set_held_back(&self, held_back: BTreeMap<String, String>) {
@@ -1107,6 +1358,15 @@ pub struct Behind {
 /// it yet, as each says it holds, with what they hold of it and when they
 /// last pulled. Empty anywhere else.
 pub fn behind(factory: &Factory, topic: &str, scope: &Scope, version: u64) -> Vec<Behind> {
+    standing(factory, topic, scope).into_iter().filter(|behind| behind.holds < version).collect()
+}
+
+/// On the org Claktory: every one of the organization's Claktories (as its
+/// directory lists them, but itself and the archived ones) that `topic` for
+/// `scope` is for, in the directory's order, with what each says it holds
+/// of it and when it last pulled, whether it's behind or not. Empty
+/// anywhere else.
+pub fn standing(factory: &Factory, topic: &str, scope: &Scope) -> Vec<Behind> {
     let Some(membership) = membership(factory).filter(|membership| membership.role == Role::Org) else { return Vec::new() };
     let places: Vec<Key> = held(factory, &membership.org)
         .into_iter()
@@ -1141,7 +1401,6 @@ pub fn behind(factory: &Factory, topic: &str, scope: &Scope, version: u64) -> Ve
             let (holds, seen_at) = read(&claktory);
             Behind { claktory, holds, seen_at }
         })
-        .filter(|behind| behind.holds < version)
         .collect()
 }
 
@@ -1172,7 +1431,7 @@ struct Nudge {
 
 /// Serves `feed.pull` (on the org Claktory, to a Claktory for itself) and
 /// `feed.nudge` (on a member, from the organization).
-fn serve(factory: &Factory) {
+fn serve(factory: &Arc<Factory>) {
     let pull: link::Method = Arc::new(|factory, _, place, body| {
         Box::pin(async move {
             let membership = membership(&factory).filter(|membership| membership.role == Role::Org);
@@ -1205,6 +1464,10 @@ fn serve(factory: &Factory) {
             link::serve_method(factory, "feed.deploy", Served { need: link::Need::Unproven, method: deploy });
             crate::org::enroll::serve(factory);
             crate::vault::org_share::serve(factory);
+            crate::org::chat::resume(factory);
+            up::serve(factory);
+            crate::seats::org::serve(factory);
+            crate::org::deploy::resume(factory);
         }
         Some(Role::Member) => crate::vault::org_share::serve_member(factory),
         None => {}
@@ -1235,16 +1498,25 @@ fn deploy(factory: &Arc<Factory>, caller: &link::Caller, body: &[u8]) -> Result<
     match shown {
         // Listed first, then taken, so a listing that fails leaves the
         // token to show again.
-        crate::org::bootstrap::Shown::First { token, name, addresses } => {
+        crate::org::bootstrap::Shown::First { token, name, addresses, role, by } => {
+            let chat = role == claktory_link::deploy::Deploys::Chat;
+            if chat && directory.places.iter().any(|place| place.role == ListedRole::Chat && !place.archived && place.id != claktory.hex())
+            {
+                return Err(Refusal::refused("chat_taken", "The organization's groups already run on another Claktory."));
+            }
             if !listed {
-                directory.places.push(Listed { id: claktory.hex(), name, role: ListedRole::Member, addresses, archived: false });
+                let role = if chat { ListedRole::Chat } else { ListedRole::Member };
+                directory.places.push(Listed { id: claktory.hex(), name, role, addresses, archived: false });
                 let body = serde_json::to_value(&directory).map_err(|error| later(error.to_string()))?;
                 publish(factory, "directory", Scope::Everyone, body).map_err(later)?;
             }
             if !crate::org::bootstrap::taken(factory, &token, &claktory) {
                 return Err(Refusal::refused("bad_deploy_token", "This deploy token was already used."));
             }
-            tracing::info!(claktory = %claktory.hex(), "a member deployed with a deploy token joined the directory");
+            tracing::info!(claktory = %claktory.hex(), chat, "a member deployed with a deploy token joined the directory");
+            if chat && let Some(by) = by {
+                crate::org::chat::visitors_due(factory, &by);
+            }
         }
         // Shown again after an admin took it out of the directory: it
         // stays out.
@@ -1332,7 +1604,7 @@ async fn pull_once(factory: &Arc<Factory>) -> Result<usize, String> {
                 Scope::Place(place) => mine.covers(place),
             })
         })
-        .filter(|text| keep(factory, &membership.org, text).is_some())
+        .filter(|text| keep(factory, &membership, text).is_some())
         .count();
     if deploy_token.is_some() {
         crate::org::bootstrap::used(factory, crate::org::bootstrap::Used::DeployToken);
@@ -1410,16 +1682,26 @@ pub(crate) async fn monitor(factory: Weak<Factory>) {
                 }
                 serving = true;
             }
-            if membership.role == Role::Member
-                && let Err(error) = pull(&strong).await
-            {
-                tracing::info!(%error, "couldn't pull the organization's feed");
-                // A first pull, with the deploy token: nothing nudges a
-                // Claktory the organization doesn't list yet, so it asks
-                // again soon.
-                if crate::org::bootstrap::held_deploy_token(&strong).is_some() {
-                    wait = back_off;
-                    back_off = (back_off * 2).min(MOST_FIRST_PULL_BACK_OFF);
+            if membership.role == Role::Org {
+                up::sweep_daily(&strong, &membership.org);
+            }
+            if membership.role == Role::Member {
+                match pull(&strong).await {
+                    Ok(_) => {
+                        if let Err(error) = up::send(&strong).await {
+                            tracing::info!(%error, "couldn't send the organization's Claktory its reports");
+                        }
+                    }
+                    Err(error) => {
+                        tracing::info!(%error, "couldn't pull the organization's feed");
+                        // A first pull, with the deploy token: nothing nudges a
+                        // Claktory the organization doesn't list yet, so it asks
+                        // again soon.
+                        if crate::org::bootstrap::held_deploy_token(&strong).is_some() {
+                            wait = back_off;
+                            back_off = (back_off * 2).min(MOST_FIRST_PULL_BACK_OFF);
+                        }
+                    }
                 }
             }
         }
@@ -1429,8 +1711,9 @@ pub(crate) async fn monitor(factory: Weak<Factory>) {
 }
 
 /// Tests: makes this Claktory its organization's own (its key made in
-/// its vault, the vault made first if need be), publishing from now on:
-/// the organization's key.
+/// its vault, the vault made first if need be), publishing from now on,
+/// on a computer that contains agents' commands as a host does: the
+/// organization's key.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn found_for_tests(factory: &Arc<Factory>) -> Result<Key, String> {
@@ -1440,6 +1723,7 @@ pub fn found_for_tests(factory: &Arc<Factory>) -> Result<Key, String> {
     let key = factory.vault.organization_key().map_err(|error| error.to_string())?;
     let here = link::here(factory).ok_or("no endpoint")?;
     let org = claktory_link::signed::public(&key);
+    crate::sandbox::available_for_test(factory);
     pin(factory, &Membership { org, role: Role::Org, publisher: here, addresses: Vec::new(), relays: Vec::new() })?;
     serve(factory);
     apply(factory);
@@ -1447,7 +1731,8 @@ pub fn found_for_tests(factory: &Arc<Factory>) -> Result<Key, String> {
 }
 
 /// Tests: makes this Claktory a member of `org`, whose Claktory is
-/// `publisher`, reached at `addresses`; it pulls at once.
+/// `publisher`, reached at `addresses`, on a computer that contains
+/// agents' commands as a host does; it pulls at once.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn join_for_tests(factory: &Arc<Factory>, org: Key, publisher: Key, addresses: Vec<String>) -> Result<(), String> {
@@ -1472,6 +1757,7 @@ pub fn join_via_loopback_relay_for_tests(
 
 #[cfg(feature = "test-hooks")]
 fn join_test_member(factory: &Arc<Factory>, org: Key, publisher: Key, addresses: Vec<String>, relays: Vec<String>) -> Result<(), String> {
+    crate::sandbox::available_for_test(factory);
     pin(factory, &Membership { org, role: Role::Member, publisher, addresses, relays })?;
     serve(factory);
     apply(factory);
@@ -1490,6 +1776,15 @@ pub fn bodies_for_tests(factory: &Factory) -> Vec<(String, String, serde_json::V
 /// Tests: the documents in force here, by topic and scope, with their
 /// versions.
 #[cfg(feature = "test-hooks")]
+/// As if the Claktory `claktory` had just pulled, saying it holds `have`
+/// ("people/*" and its version).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn seen_for_tests(factory: &Factory, claktory: Key, have: &[(&str, u64)]) {
+    let have: BTreeMap<String, u64> = have.iter().map(|(key, version)| ((*key).to_owned(), *version)).collect();
+    seen(factory, &Place::Claktory(claktory), &have, u64::MAX);
+}
+
 #[doc(hidden)]
 pub fn held_for_tests(factory: &Factory) -> Vec<(String, String, u64)> {
     let Some(membership) = membership(factory) else { return Vec::new() };
@@ -1509,6 +1804,19 @@ mod tests {
 
     fn grants(records: serde_json::Value) -> serde_json::Value {
         serde_json::json!({ "grants": records })
+    }
+
+    /// The chat Claktory's grants: two admins, both `visitor` there and no
+    /// owner, pass the one-owner rule (13).
+    #[test]
+    fn admins_visiting_the_chat_claktory_pass_the_one_owner_rule() {
+        let org = key(7);
+        let (publisher, chat) = (key(1), key(3));
+        let visitor = |email: &str| {
+            serde_json::json!({"who": Principal::org_person(email, org).unwrap().to_string(), "bundle": "visitor", "place": format!("claktory:{}", chat.hex())})
+        };
+        let both = grants(serde_json::json!([visitor("matt@urcompany.com"), visitor("ana@urcompany.com")]));
+        assert_eq!(check("grants", &Scope::Place(Place::Claktory(chat)), &both, publisher), Ok(()));
     }
 
     #[test]
@@ -1534,7 +1842,7 @@ mod tests {
         assert!(check("grants", &on(member), &both, publisher).is_err(), "a bundle and a permission");
         assert!(check("grants", &Scope::Everyone, &grants(serde_json::json!([])), publisher).is_err(), "grants for everyone");
         assert!(check("people", &on(member), &serde_json::json!({"people": []}), publisher).is_err(), "people for one Claktory");
-        assert!(check("seats", &Scope::Everyone, &serde_json::json!({}), publisher).is_err(), "a topic not published yet");
+        assert_eq!(check("exposures", &Scope::Everyone, &serde_json::json!({}), publisher), Err(Unread::UnknownTopic), "a topic not published yet");
         let bundle = |name: &str, claktory: Key| {
             grants(
                 serde_json::json!([{"who": person("ana@urcompany.com"), "bundle": name, "place": format!("claktory:{}", claktory.hex())}]),
@@ -1650,7 +1958,7 @@ mod tests {
         for lookup in ["http://lookup.example/pkarr", "not a url"] {
             assert_eq!(read(lookup), None, "{lookup}");
             let refused = check("directory", &Scope::Everyone, &directory(lookup), publisher);
-            assert!(refused.as_ref().is_err_and(|why| why.contains("isn't an https URL")), "{lookup}: {refused:?}");
+            assert!(matches!(&refused, Err(Unread::Invalid(why)) if why.contains("isn't an https URL")), "{lookup}: {refused:?}");
         }
     }
 }

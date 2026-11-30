@@ -705,9 +705,19 @@ impl Factory {
             checkout.repo.display(),
             checkout.branch,
         );
-        self.notice(id, epoch, text, NoticeLevel::Info);
         let (source, folder) = (checkout.source.clone(), checkout.folder.clone());
-        let made = tokio::task::spawn_blocking(move || crate::trees::ensure(&checkout)).await;
+        // Its git runs as the agent's commands do; when they
+        // can't be contained, it isn't made.
+        let git = match crate::sandbox::git_for(self, id) {
+            Ok(git) => git,
+            Err(why) => {
+                let text = format!("Couldn't make {name}'s own checkout, so {name} works in {}. {}: {why}", source.display(), factory_agent::sandbox::REFUSED);
+                self.notice(id, epoch, text, NoticeLevel::Error);
+                return;
+            }
+        };
+        self.notice(id, epoch, text, NoticeLevel::Info);
+        let made = tokio::task::spawn_blocking(move || crate::trees::ensure(&checkout, &git)).await;
         let (text, level) = match made {
             Ok(Ok(crate::trees::Made::Plain)) => (
                 format!(
@@ -1274,6 +1284,14 @@ impl Factory {
         let browser_tools = extensions.iter().any(|extension| extension.manifest().id == crate::extensions::browser::ID);
         let denied = self.file_denials(browser_tools);
         factory_agent::tools::denied(&mut tools, &denied);
+        // Contained, its file tools keep to what its commands may.
+        factory_agent::tools::guarded(&mut tools, &crate::sandbox::file_guard(self, id));
+        // Their reading and writing inside the agent's sandbox while its
+        // commands are contained, so nothing swaps a path between the
+        // guard's look and the open.
+        factory_agent::tools::contained_files(&mut tools, &crate::sandbox::contain(self, id));
+        // Every computer has build slots for heavy jobs, this one and workers.
+        factory_agent::tools::heavy(&mut tools);
         // Only agents given a secret see bash's `secrets`.
         if !self.vault.granted(id).is_empty() {
             factory_agent::tools::secrets(&mut tools);
@@ -1669,6 +1687,7 @@ impl Factory {
         let mut environment = vec![("FACTORY_AGENT_ID".to_owned(), id.to_owned())];
         // ripgrep and the other tools Claktory gives every agent, first.
         environment.push(("PATH".to_owned(), crate::update::agents_path(&self.home)));
+        environment.extend(crate::capabilities::homebrew::broker_environment(self, id));
         Background {
             dir: self.home.agent_dir(id).join("tasks"),
             environment,
@@ -1678,6 +1697,9 @@ impl Factory {
                     factory.task_finished(&agent, done);
                 }
             }),
+            // Contained when the person turned that on.
+            contain: Some(crate::sandbox::contain(self, id)),
+            slots: Some(self.heavy.clone()),
         }
     }
 
@@ -1811,7 +1833,7 @@ async fn system_prompt(render: &Render<'_>, folder: &Path, home: &Home, extra_di
         let _ = write!(prompt, "\n{text}");
     }
     if !render.secrets.is_empty() {
-        prompt.push_str("\n## Secrets\n\nThe person gave you these secrets from Claktory's vault. To use one, pass its name in bash's `secrets` (`\"secrets\": [\"AWS\"]`): its variables are set for that command only. You never see their values: output that holds one shows `[secret NAME/VARIABLE]` instead. Never print a value, or write one to a file or a commit.\n");
+        prompt.push_str("\n## Secrets\n\nThe person gave you these secrets from Claktory's vault. To use one, pass its name in bash's `secrets` (`\"secrets\": [\"AWS\"]`): its variables are set for that command only. You never see their values: output that holds one shows `[secret NAME/VARIABLE]` instead. Never print a value, or write one to a file or a commit. An app you start that needs a key while it runs: start it as a background task with `secrets`, or hand the variable to its host's own tool (`vercel env add`, say). Never write it to a file, and never start it detached (nohup, open -a): a file value is gone once your command ends.\n");
         for line in render.secrets.values() {
             let _ = writeln!(prompt, "- {line}");
         }

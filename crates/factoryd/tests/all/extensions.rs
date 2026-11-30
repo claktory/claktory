@@ -84,7 +84,15 @@ async fn agents_see_and_message_their_own_project_plus_whom_they_are_granted() {
     apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(rivet)).await;
 
     // Every agent has every extension, with its effective values.
-    let ids: Vec<&str> = view.workspace.extensions.iter().map(|extension| extension.id.as_str()).collect();
+    let mut ids: Vec<&str> = view.workspace.extensions.iter().map(|extension| extension.id.as_str()).collect();
+    // What the person lets Claktory do for an agent, after the extensions.
+    if cfg!(unix) {
+        assert_eq!(ids.pop(), Some(factoryd::capabilities::homebrew::CAPABILITY));
+    }
+    // Docker, offered only where agents' commands can be contained.
+    let docker = cfg!(any(target_os = "macos", target_os = "linux"));
+    assert_eq!(ids.contains(&"docker"), docker);
+    ids.retain(|id| *id != "docker");
     assert_eq!(
         ids,
         [

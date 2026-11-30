@@ -198,19 +198,22 @@ object PairLinks {
 
 /**
  * An organization's join link, `https://<one label>.claktory.com/join`,
- * claimed as an App Link by the release build only (src/prod). Only its
+ * or claktory.com's own `/join`, claimed as App Links by the release build
+ * only (src/prod). Only its
  * shape is checked here, so nothing else on claktory.com reaches the app's
  * Dart; which labels are an organization's, and whether the rest of the
  * link is exactly right, is the app's one check (org/join_link.dart), which
  * sends anything else back to the browser ([LinksChannel]'s browse).
  */
 object JoinLinks {
-    const val DOMAIN = ".claktory.com"
+    const val APEX = "claktory.com"
+    const val DOMAIN = ".$APEX"
     const val PATH = "/join"
 
     fun isJoinLink(link: String): Boolean {
         val uri = runCatching { java.net.URI(link) }.getOrNull() ?: return false
         val host = uri.rawAuthority?.lowercase() ?: return false
+        if (host == APEX) return isBareJoinLink(uri)
         if (!host.endsWith(DOMAIN)) return false
         val label = host.removeSuffix(DOMAIN)
         return uri.scheme.equals("https", ignoreCase = true) &&
@@ -218,6 +221,10 @@ object JoinLinks {
             label.all { it in 'a'..'z' || it in '0'..'9' || it == '-' } &&
             uri.rawPath == PATH
     }
+
+    /** https://claktory.com/join: Join an organization's form, with no link in it yet. */
+    private fun isBareJoinLink(uri: java.net.URI): Boolean =
+        uri.scheme.equals("https", ignoreCase = true) && uri.rawPath == PATH
 }
 
 /**

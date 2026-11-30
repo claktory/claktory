@@ -169,6 +169,47 @@ class _AppZoomState extends State<AppZoom> {
   void initState() {
     super.initState();
     AppZoom.menu.setMethodCallHandler(_menu);
+    if (_keysAnywhere) HardwareKeyboard.instance.addHandler(_key);
+  }
+
+  /// With no menu bar to take them when nothing has focus (an agent that
+  /// can't run, say), the zoom keys are taken here then; with focus inside
+  /// the window they're the window's own (an image's zoom first).
+  static bool get _keysAnywhere =>
+      defaultTargetPlatform == TargetPlatform.windows ||
+      defaultTargetPlatform == TargetPlatform.linux;
+
+  bool get _focusOutside {
+    final focus = FocusManager.instance.primaryFocus;
+    final context = focus?.context;
+    if (focus == null || context == null || !context.mounted) return true;
+    if (identical(focus, FocusManager.instance.rootScope)) return true;
+    return !identical(context.findAncestorStateOfType<_AppZoomState>(), this);
+  }
+
+  bool _key(KeyEvent event) {
+    if (event is KeyUpEvent || !_focusOutside) return false;
+    final zoom = _zoom;
+    final keys = HardwareKeyboard.instance;
+    if (zoom == null ||
+        !keys.isControlPressed ||
+        keys.isAltPressed ||
+        keys.isMetaPressed) {
+      return false;
+    }
+    final shift = keys.isShiftPressed;
+    final level = switch (event.logicalKey) {
+      LogicalKeyboardKey.equal => stepZoom(zoom.level, 1),
+      LogicalKeyboardKey.add ||
+      LogicalKeyboardKey.numpadAdd when !shift => stepZoom(zoom.level, 1),
+      LogicalKeyboardKey.minus ||
+      LogicalKeyboardKey.numpadSubtract when !shift => stepZoom(zoom.level, -1),
+      LogicalKeyboardKey.digit0 || LogicalKeyboardKey.numpad0 when !shift => 1.0,
+      _ => null,
+    };
+    if (level == null || level == zoom.level) return false;
+    unawaited(zoom.set(level));
+    return true;
   }
 
   Future<void> _menu(MethodCall call) async {
@@ -223,6 +264,7 @@ class _AppZoomState extends State<AppZoom> {
   @override
   void dispose() {
     AppZoom.menu.setMethodCallHandler(null);
+    if (_keysAnywhere) HardwareKeyboard.instance.removeHandler(_key);
     _zoom?.dispose();
     super.dispose();
   }

@@ -246,7 +246,7 @@ mod tests {
 
     #[test]
     fn the_account_protects_the_vault_instead_of_the_key_on_disk() {
-        let dir = std::env::temp_dir().join(format!("vault-account-{}", crypto::hex(&crypto::random::<8>())));
+        let dir = crate::test_dir::create(&std::env::temp_dir());
         let vault = Vault::open_or_make(dir.join("vault"));
         assert!(dir.join("vault/auto.key").exists());
         let id = vault
@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn an_organization_protects_the_vault_alone_and_keeps_its_recovery() {
-        let dir = std::env::temp_dir().join(format!("vault-organization-{}", crypto::hex(&crypto::random::<8>())));
+        let dir = crate::test_dir::create(&std::env::temp_dir());
         let vault = Vault::open_or_make(dir.join("vault"));
         let entry = factory_protocol::v1::SecretEntry { variable: "KEY".into(), value: "wJalrXUtnFEMI-org".into(), file: false };
         let id = vault.create_secret("AWS", "", &[super::super::Value::from_entry(&entry)], "").expect("secret");

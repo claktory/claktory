@@ -156,14 +156,22 @@ fn seal_key(shared: &MontgomeryPoint, sender: &[u8; 32], receiver: &[u8; 32]) ->
 /// service's one-time public key (32 bytes), the nonce (24) and the
 /// ciphertext. None when `eph_pub` is a key no one should seal to.
 pub fn seal_share(share: &[u8; 32], eph_pub: &[u8; 32], claktory_id: &str, epoch: u64) -> Option<String> {
+    seal_to(share, eph_pub, &share_label(claktory_id, epoch))
+}
+
+/// Seals `plain` to a one-time X25519 key as `seal_share` seals a share,
+/// bound to `label` (its associated data): what one side of an
+/// organization hands the other (a seat, interface 12), with a label of
+/// its own for each direction. None when `eph_pub` is a key no one should
+/// seal to.
+pub fn seal_to(plain: &[u8], eph_pub: &[u8; 32], label: &[u8]) -> Option<String> {
     let secret = random_32();
     let epk = MontgomeryPoint::mul_base_clamped(*secret).to_bytes();
     let key = seal_key(&MontgomeryPoint(*eph_pub).mul_clamped(*secret), &epk, eph_pub)?;
     let mut nonce = [0u8; 24];
     getrandom::fill(&mut nonce).expect("the system's random source");
     let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref()).ok()?;
-    let aad = share_label(claktory_id, epoch);
-    let sealed = cipher.encrypt(&XNonce::from(nonce), Payload { msg: share, aad: &aad }).ok()?;
+    let sealed = cipher.encrypt(&XNonce::from(nonce), Payload { msg: plain, aad: label }).ok()?;
     let mut out = Vec::with_capacity(32 + 24 + sealed.len());
     out.extend_from_slice(&epk);
     out.extend_from_slice(&nonce);
@@ -198,7 +206,13 @@ impl Ephemeral {
 
     /// Opens a `sealed_share` sealed to this key for `claktory_id` at `epoch`.
     pub fn open(&self, sealed_share: &str, claktory_id: &str, epoch: u64) -> Option<Zeroizing<[u8; 32]>> {
-        let sealed = unb64(sealed_share)?;
+        let opened = self.open_sealed(sealed_share, &share_label(claktory_id, epoch))?;
+        opened.as_slice().try_into().ok().map(Zeroizing::new)
+    }
+
+    /// Opens what `seal_to` sealed to this key with `label`.
+    pub fn open_sealed(&self, sealed: &str, label: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        let sealed = unb64(sealed)?;
         if sealed.len() < 32 + 24 + 16 {
             return None;
         }
@@ -208,9 +222,7 @@ impl Ephemeral {
         let key = seal_key(&MontgomeryPoint(epk).mul_clamped(*self.secret), &epk, &self.public)?;
         let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref()).ok()?;
         let nonce: [u8; 24] = nonce.try_into().ok()?;
-        let aad = share_label(claktory_id, epoch);
-        let opened = Zeroizing::new(cipher.decrypt(&XNonce::from(nonce), Payload { msg: ciphertext, aad: &aad }).ok()?);
-        opened.as_slice().try_into().ok().map(Zeroizing::new)
+        Some(Zeroizing::new(cipher.decrypt(&XNonce::from(nonce), Payload { msg: ciphertext, aad: label }).ok()?))
     }
 }
 
@@ -666,6 +678,13 @@ pub struct CheckedIn {
     /// person's devices. Empty almost always.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authorizations_waiting: Vec<String>,
+    /// What the account page asked that waits for a device's approval
+    /// (kind `KIND_WEB`), oldest first: for the Claktory to ring the bell
+    /// on the person's devices, whose card fetches the request itself from
+    /// `GET /v1/devices/authorizations`. A field of its own, so a Claktory
+    /// whose apps show only computers joining never rings for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_waiting: Vec<WebWaiting>,
     /// Moves to another computer the person approved with this Claktory
     /// as their source, not yet taken, by id only: for it to fetch them
     /// (`GET /v1/claktories/moves`). Empty almost always.
@@ -1158,6 +1177,17 @@ pub const KIND_MOVE: &str = "move";
 /// device's approval carries out (`WebAction`).
 pub const KIND_WEB: &str = "web";
 
+/// A request of kind `KIND_WEB` waiting, as the bell carries it: its id,
+/// and its `WebAction` as text, so an action a later service adds still
+/// reads (a Claktory shows one it doesn't know with no way to approve).
+/// Never the name or anything the browser sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebWaiting {
+    pub id: String,
+    #[serde(default)]
+    pub action: String,
+}
+
 /// What the account page asks a device to approve, in a request of kind
 /// `KIND_WEB`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1425,6 +1455,9 @@ pub struct MoveTake {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaktoryAuthorizations {
     pub waiting: Vec<String>,
+    /// As `CheckedIn::web_waiting`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_waiting: Vec<WebWaiting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Vec<AuthorizationEnded>>,
 }

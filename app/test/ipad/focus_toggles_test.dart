@@ -115,6 +115,50 @@ void main() {
     expect(_layouts(harness), hasLength(2));
   });
 
+  testWidgets("full: Claktory's own alert has no conversation beside it, "
+      'the setting left as it is; the next request has it back', (
+    tester,
+  ) async {
+    final harness = await _show(tester, const Size(1376, 1032));
+    expect(find.byType(FocusContext), findsOneWidget);
+    await harness.apply(
+      tester,
+      harness.backend.workspace.workspace.deepCopy()
+        ..alerts.add(
+          Alert(
+            id: 'a1',
+            title: 'This computer is running out of space',
+            urgent: true,
+            sentMs: Int64(DateTime.now().millisecondsSinceEpoch),
+          ),
+        ),
+    );
+    await settle(tester);
+    final stage = find.byType(FocusStage);
+    if (find
+        .descendant(
+          of: stage,
+          matching: find.text('This computer is running out of space'),
+        )
+        .evaluate()
+        .isEmpty) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
+      await settle(tester);
+    }
+    expect(
+      find.descendant(
+        of: stage,
+        matching: find.text('This computer is running out of space'),
+      ),
+      findsWidgets,
+    );
+    expect(find.byType(FocusContext), findsNothing);
+    expect(_layouts(harness), isEmpty);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyJ);
+    await settle(tester);
+    expect(find.byType(FocusContext), findsOneWidget);
+  });
+
   testWidgets('full and paired: the list follows the setting, its glyph '
       'changes it, and Done goes in the header while it\'s hidden', (
     tester,

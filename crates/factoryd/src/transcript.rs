@@ -14,6 +14,7 @@ mod images;
 pub(crate) mod log;
 pub(crate) mod resume;
 mod older;
+pub(crate) mod seal;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -33,6 +34,9 @@ use serde::{Deserialize, Serialize};
 pub(crate) use hide::{forget_older, hide_older, rewrite};
 pub use older::Older;
 use older::{Index, Next, Section, Stamp};
+pub use seal::Seals;
+#[cfg(feature = "test-hooks")]
+pub use seal::{adopt_all_for_test, sealed_by_for_test};
 
 /// Live tool output reaches clients at most this often.
 const TOOL_OUTPUT_INTERVAL: Duration = Duration::from_millis(100);
@@ -129,6 +133,17 @@ pub struct Persist {
     images: Option<PathBuf>,
     unsaved: Arc<AtomicBool>,
     made: bool,
+    /// What seals it (`seal`).
+    sealing: Sealing,
+}
+
+/// What a save of a conversation's file seals it with: the conversation's
+/// folder, and the chain its file has as far as it was last written.
+struct Sealing {
+    seals: Arc<Seals>,
+    dir: PathBuf,
+    number: u32,
+    written: Arc<std::sync::Mutex<Option<(u32, seal::Chain)>>>,
 }
 
 enum Save {
@@ -184,7 +199,7 @@ impl Persist {
                 for line in lines {
                     log::push_line(line, &mut bytes).map_err(std::io::Error::other)?;
                 }
-                log::append(&self.path, &bytes)
+                self.sealing.append(&self.path, &bytes)
             }
             Save::Whole { lines, segment } => {
                 let whole = log::WholeSegment {
@@ -194,7 +209,7 @@ impl Persist {
                     pinned: &segment.pinned,
                     frame: segment.frame.as_ref(),
                 };
-                log::replace(&self.path, &whole.bytes(*lines).map_err(std::io::Error::other)?)
+                self.sealing.replace(&self.path, &whole.bytes(*lines).map_err(std::io::Error::other)?, *lines)
             }
         };
         if self.images.is_some() { factory_agent::types::naming_stored_images(write) } else { write() }?;
@@ -205,6 +220,43 @@ impl Persist {
     /// The file it writes.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+impl Sealing {
+    /// Appends `bytes`, whole lines, to the file at `path`, sealed first;
+    /// refused when the file isn't as far as it was last written (lines
+    /// someone else added since), so the next save writes it whole.
+    fn append(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let mut written = self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((number, before)) = *written else {
+            return Err(std::io::Error::other("the conversation's file isn't sealed as far as it was written"));
+        };
+        if number != self.number || std::fs::metadata(path)?.len() != before.length {
+            *written = None;
+            return Err(std::io::Error::other("the conversation's file changed since Claktory last wrote it"));
+        }
+        let after = before.after(bytes, true);
+        self.seals.record(&self.dir, &self.dir, self.number, after)?;
+        if let Err(error) = log::append(path, bytes) {
+            *written = None;
+            return Err(error);
+        }
+        *written = Some((self.number, after));
+        self.seals.prune(&self.dir, &self.dir, self.number, after);
+        Ok(())
+    }
+
+    /// Writes the file at `path` whole, sealed first.
+    fn replace(&self, path: &Path, bytes: &[u8], lines: bool) -> std::io::Result<()> {
+        let mut written = self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *written = None;
+        let chain = seal::Chain::EMPTY.after(bytes, lines);
+        self.seals.record(&self.dir, &self.dir, self.number, chain)?;
+        log::replace(path, bytes)?;
+        *written = Some((self.number, chain));
+        self.seals.prune(&self.dir, &self.dir, self.number, chain);
+        Ok(())
     }
 }
 
@@ -320,6 +372,12 @@ pub struct Transcript {
     /// reached the model, what a response streamed before it failed. It
     /// stays in memory while it does (`reads_back_the_same`).
     shown_only: bool,
+    seals: Arc<Seals>,
+    /// What its read moved aside: lines Claktory didn't write (`seal`).
+    set_aside: Vec<PathBuf>,
+    /// The current segment's file as Claktory last wrote it: its number and
+    /// its chain (`seal`). None until it's read or written whole.
+    written: Arc<std::sync::Mutex<Option<(u32, seal::Chain)>>>,
 }
 
 /// Where a message the agent was given is kept: its segment, and its index
@@ -396,14 +454,14 @@ const CLEARED: &str = "Conversation cleared";
 impl Transcript {
     /// Reads the agent's conversation from its files, off the async threads:
     /// a long one is megabytes of JSON.
-    pub async fn load(dir: PathBuf, owner: String) -> Result<Transcript, TranscriptError> {
-        match tokio::task::spawn_blocking(move || Transcript::read(dir, owner)).await {
+    pub async fn load(dir: PathBuf, owner: String, seals: Arc<Seals>) -> Result<Transcript, TranscriptError> {
+        match tokio::task::spawn_blocking(move || Transcript::read(dir, owner, seals)).await {
             Ok(result) => result,
             Err(error) => Err(TranscriptError::Io(std::io::Error::other(error))),
         }
     }
 
-    fn empty(dir: PathBuf, owner: String, cleared: Option<i64>) -> Transcript {
+    fn empty(dir: PathBuf, owner: String, cleared: Option<i64>, seals: Arc<Seals>) -> Transcript {
         Transcript {
             dir,
             owner,
@@ -429,6 +487,9 @@ impl Transcript {
             models: Vec::new(),
             origins: BTreeMap::new(),
             shown_only: false,
+            seals,
+            set_aside: Vec::new(),
+            written: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -437,9 +498,15 @@ impl Transcript {
     /// segments, which then go into the index; the newest segment, the
     /// model's context, always whole. Holds the newest segment's entries
     /// and the ones before it a first page needs.
-    fn read(dir: PathBuf, owner: String) -> Result<Transcript, TranscriptError> {
-        let mut transcript = Transcript::empty(dir, owner, None);
+    fn read(dir: PathBuf, owner: String, seals: Arc<Seals>) -> Result<Transcript, TranscriptError> {
+        let mut transcript = Transcript::empty(dir, owner, None, seals);
         transcript.files = log::files(&transcript.dir)?;
+        let book = transcript.seals.book(&transcript.dir)?;
+        let (newest_bytes, mut set_aside) = transcript.newest_sealed(&book)?;
+        set_aside.extend(transcript.older_sealed(&book)?);
+        if book.adopting {
+            transcript.seals.adopted(&transcript.dir);
+        }
         let numbers: Vec<u32> = transcript.files.keys().copied().collect();
         let Some((&newest, older)) = numbers.split_last() else {
             older::forget(&transcript.dir, true);
@@ -450,7 +517,7 @@ impl Transcript {
         }
         let stamps =
             older.iter().map(|number| Ok((*number, Stamp::of(&transcript.files[number])?))).collect::<std::io::Result<Vec<_>>>()?;
-        let index = if older.is_empty() { None } else { Index::read(&transcript.dir, &stamps) };
+        let index = if older.is_empty() { None } else { Index::read(&transcript.dir, &stamps, &book, transcript.seals.checks()) };
         // What's kept in memory of the older segments once they're on disk.
         let mut keep = BTreeSet::new();
         let mut sections = Vec::new();
@@ -470,14 +537,22 @@ impl Transcript {
             let first = transcript.len();
             // An older segment is only shown, and images show as "[image]":
             // their data, often most of its bytes, isn't kept.
-            let segment = transcript.parse(*number, false)?;
-            transcript.restore_after(*number, segment, next, before.take())?;
-            sections.push(Section { number: *number, file: *stamp, first, count: transcript.len() - first, offset: 0, bytes: 0 });
+            let segment = transcript.parse(*number, false, &book, None)?;
+            transcript.restore_after(*number, segment, next, before.take(), &book)?;
+            sections.push(Section {
+                number: *number,
+                file: *stamp,
+                first,
+                count: transcript.len() - first,
+                offset: 0,
+                bytes: 0,
+                sha256: String::new(),
+            });
         }
         // The index keeps the state after the older segments.
         let added = (sections.len() > cached).then(|| transcript.snapshot(&mut sections, cached, &mut keep, index.as_ref()));
         let newest_first = transcript.len();
-        let segment = transcript.parse(newest, true)?;
+        let segment = transcript.parse(newest, true, &book, newest_bytes)?;
         // Saves append to it, unless it must be written whole first: a crash
         // cut its last save off, it's JSON, or another name links to it.
         let path = &transcript.files[&newest];
@@ -492,17 +567,17 @@ impl Transcript {
             transcript.unsaved.store(true, Ordering::Relaxed);
         }
         let summary_ms = summary_ms(&segment);
-        let shown_from = transcript.restore_after(newest, segment, next, before.take())?;
+        let shown_from = transcript.restore_after(newest, segment, next, before.take(), &book)?;
         let next_now = summary_ms.map(|summary_ms| Next { number: newest, summary_ms, shown_from: u32::try_from(shown_from).unwrap_or(0) });
         let mut on_disk = cached;
         let written = match (added, index) {
             (Some((mut index, from, bytes)), _) => {
                 index.next = next_now;
-                index.write(&transcript.dir, from, &bytes).map(|()| on_disk = sections.len())
+                index.write(&transcript.dir, from, &bytes, &transcript.seals).map(|()| on_disk = sections.len())
             }
             (None, Some(mut index)) if index.next != next_now => {
                 index.next = next_now;
-                index.write(&transcript.dir, index.end(), &[])
+                index.write(&transcript.dir, index.end(), &[], &transcript.seals)
             }
             _ => Ok(()),
         };
@@ -527,13 +602,83 @@ impl Transcript {
             }
         }
         transcript.hold(sections, on_disk, newest_first, &keep);
+        transcript.set_aside = set_aside;
         Ok(transcript)
     }
 
+    /// The older segments: adopting, each sealed as it is; else one Claktory
+    /// never sealed is moved aside whole, unread. The files moved aside.
+    fn older_sealed(&mut self, book: &seal::Book) -> Result<Vec<PathBuf>, TranscriptError> {
+        let mut set_aside = Vec::new();
+        let older: Vec<(u32, PathBuf)> = self.files.iter().rev().skip(1).map(|(number, path)| (*number, path.clone())).collect();
+        for (number, path) in older {
+            if book.adopting {
+                let bytes = std::fs::read(&path)?;
+                self.seals.record(&self.dir, &self.dir, number, book.check(number, &bytes, log::is_lines(&path)).chain)?;
+            } else if self.seals.checks() && !book.has(number) {
+                let bytes = std::fs::read(&path)?;
+                let aside = seal::cut(&path, &bytes, 0)?;
+                tracing::warn!(dir = %self.dir.display(), aside = %aside.display(), "a conversation's file Claktory never wrote: moved aside");
+                set_aside.push(aside);
+                self.files.remove(&number);
+            }
+        }
+        Ok(set_aside)
+    }
+
+    /// The files its read moved lines Claktory didn't write into, once.
+    pub(crate) fn take_set_aside(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.set_aside)
+    }
+
+    /// The newest segment's bytes as far as Claktory wrote them (`seal`):
+    /// whole lines added after that are moved aside, and a newest file with
+    /// none of Claktory's goes aside whole, for the one before it. Adopting,
+    /// its whole lines are sealed as they are. Its number's bytes, and the
+    /// files moved aside.
+    fn newest_sealed(&mut self, book: &seal::Book) -> Result<(Option<Vec<u8>>, Vec<PathBuf>), TranscriptError> {
+        let mut set_aside = Vec::new();
+        while let Some((&number, path)) = self.files.last_key_value() {
+            let path = path.clone();
+            let mut bytes = std::fs::read(&path)?;
+            let lines = log::is_lines(&path);
+            let sealed = book.check(number, &bytes, lines);
+            if sealed.added && self.seals.checks() {
+                let kept = usize::try_from(sealed.chain.length).unwrap_or(usize::MAX).min(bytes.len());
+                let aside = seal::cut(&path, &bytes, kept)?;
+                tracing::warn!(dir = %self.dir.display(), aside = %aside.display(), "lines Claktory didn't write were added to a conversation's file: moved aside");
+                set_aside.push(aside);
+                if kept == 0 {
+                    self.files.remove(&number);
+                    continue;
+                }
+                bytes.truncate(kept);
+            }
+            if book.adopting {
+                self.seals.record(&self.dir, &self.dir, number, sealed.chain)?;
+            }
+            *self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((number, sealed.chain));
+            return Ok((Some(bytes), set_aside));
+        }
+        Ok((None, set_aside))
+    }
+
     /// A segment of the conversation, read whole or without its images' data.
-    fn parse(&self, number: u32, whole: bool) -> Result<Segment, TranscriptError> {
+    /// An older segment is read as far as Claktory wrote it. `read`: its
+    /// bytes, read already.
+    fn parse(&self, number: u32, whole: bool, book: &seal::Book, read: Option<Vec<u8>>) -> Result<Segment, TranscriptError> {
         let path = self.files.get(&number).cloned().unwrap_or_else(|| log::path(&self.dir, number, true));
-        let bytes = std::fs::read(&path)?;
+        let bytes = match read {
+            Some(bytes) => bytes,
+            None => {
+                let mut bytes = std::fs::read(&path)?;
+                if self.seals.checks() {
+                    let sealed = book.check(number, &bytes, log::is_lines(&path));
+                    bytes.truncate(usize::try_from(sealed.chain.length).unwrap_or(usize::MAX));
+                }
+                bytes
+            }
+        };
         let parse = || log::parse::<Message>(&path, &bytes);
         if !whole {
             return factory_agent::types::without_image_data(parse).map_err(|source| TranscriptError::Corrupt { path, source });
@@ -563,7 +708,14 @@ impl Transcript {
     /// messages start is known from the index when it's the segment the
     /// index last knew as the newest (`next`); else, when it carries
     /// messages over from `before`, whose messages weren't read, from those.
-    fn restore_after(&mut self, number: u32, segment: Segment, next: Option<Next>, before: Option<u32>) -> Result<usize, TranscriptError> {
+    fn restore_after(
+        &mut self,
+        number: u32,
+        segment: Segment,
+        next: Option<Next>,
+        before: Option<u32>,
+        book: &seal::Book,
+    ) -> Result<usize, TranscriptError> {
         let summary_ms = summary_ms(&segment);
         let shown_from =
             next.filter(|next| next.number == number && Some(next.summary_ms) == summary_ms).map(|next| next.shown_from as usize);
@@ -571,7 +723,7 @@ impl Transcript {
             && summary_ms.is_some()
             && let Some(before) = before
         {
-            self.messages = self.parse(before, false)?.messages;
+            self.messages = self.parse(before, false, book, None)?.messages;
         }
         Ok(self.restore(number, segment, shown_from))
     }
@@ -586,8 +738,10 @@ impl Transcript {
             let start = usize::try_from(section.first - self.base).unwrap_or(usize::MAX).min(self.entries.len());
             let entries = &self.entries[start..(start + section.count as usize).min(self.entries.len())];
             section.offset = end + bytes.len() as u64;
+            let at = bytes.len();
             older::encode(entries, &mut bytes);
             section.bytes = end + bytes.len() as u64 - section.offset;
+            section.sha256 = older::digest(&bytes[at..]);
             keep.extend(entries.iter().filter(|entry| keeps(entry)).map(|entry| entry.seq));
         }
         let index = Index {
@@ -655,14 +809,14 @@ impl Transcript {
     /// A new, empty conversation the person started with /clear, and its
     /// first file. The old conversation's files must be out of `dir`.
     /// `old_form` as `save_old_form` takes it.
-    pub fn cleared(dir: PathBuf, owner: String, old_form: Arc<AtomicBool>) -> (Transcript, Persist) {
-        Transcript::begun(dir, owner, old_form, CLEARED.to_owned())
+    pub fn cleared(dir: PathBuf, owner: String, old_form: Arc<AtomicBool>, seals: Arc<Seals>) -> (Transcript, Persist) {
+        Transcript::begun(dir, owner, old_form, CLEARED.to_owned(), seals)
     }
 
     /// A new, empty conversation, shown starting with `said`.
-    pub(crate) fn begun(dir: PathBuf, owner: String, old_form: Arc<AtomicBool>, said: String) -> (Transcript, Persist) {
+    pub(crate) fn begun(dir: PathBuf, owner: String, old_form: Arc<AtomicBool>, said: String, seals: Arc<Seals>) -> (Transcript, Persist) {
         let now = now_ms();
-        let mut transcript = Transcript::empty(dir, owner, Some(now));
+        let mut transcript = Transcript::empty(dir, owner, Some(now), seals);
         transcript.old_form = old_form;
         transcript.push(now, notice(said, NoticeLevel::Info));
         let persist = transcript.persist();
@@ -856,6 +1010,7 @@ impl Transcript {
             (Some(Kind::ComputerRequest(shown)), Kind::ComputerRequest(updated)) => shown.id == updated.id,
             (Some(Kind::UpdateRequest(shown)), Kind::UpdateRequest(updated)) => shown.id == updated.id,
             (Some(Kind::ProviderRequest(shown)), Kind::ProviderRequest(updated)) => shown.id == updated.id,
+            (Some(Kind::OrgCreateRequest(shown)), Kind::OrgCreateRequest(updated)) => shown.id == updated.id,
             _ => false,
         })?;
         entry.kind = Some(kind);
@@ -965,6 +1120,13 @@ impl Transcript {
     /// say); the changed entry, or None if the conversation doesn't show it.
     pub(crate) fn set_provider_request(&mut self, request: v1::ProviderRequest) -> Option<Entry> {
         self.replace_shown(Kind::ProviderRequest(request))
+    }
+
+    /// Shows an agent's request to create an organization as it is now
+    /// (decided, or as its run goes); the changed entry, or None if the
+    /// conversation doesn't show it.
+    pub(crate) fn set_org_create_request(&mut self, request: v1::OrgCreateRequest) -> Option<Entry> {
+        self.replace_shown(Kind::OrgCreateRequest(request))
     }
 
     /// Shows a pipe secret approval as decided; None if it isn't shown.
@@ -1258,6 +1420,10 @@ impl Transcript {
                 // And an admin agent's request about a provider.
                 if let Some(request) = crate::provider_requests::proposed(&result.tool_name, result.is_error, &result.details) {
                     changed.push(self.push(result.timestamp as i64, Kind::ProviderRequest(request)));
+                }
+                // And an admin agent's request to create an organization.
+                if let Some(request) = crate::computers::org_create::proposed(&result.tool_name, result.is_error, &result.details) {
+                    changed.push(self.push(result.timestamp as i64, Kind::OrgCreateRequest(request)));
                 }
                 changed
             }
@@ -1585,7 +1751,8 @@ impl Transcript {
         self.files.insert(self.segment, path.clone());
         self.saved = Saved { segment: self.segment, lines, messages: self.messages.len(), pinned: self.pinned.clone(), frame: true };
         let images = (!self.old_form.load(Ordering::Relaxed)).then(|| self.dir.join(images::DIR));
-        Persist { path, save, images, unsaved: self.unsaved.clone(), made: false }
+        let sealing = Sealing { seals: self.seals.clone(), dir: self.dir.clone(), number: self.segment, written: self.written.clone() };
+        Persist { path, save, images, unsaved: self.unsaved.clone(), made: false, sealing }
     }
 }
 
@@ -1685,14 +1852,27 @@ pub fn segment_for_test(dir: &Path, number: u32) -> Option<serde_json::Value> {
 /// newest first, until `visit` says to stop (true): those held a slice at a
 /// time under the lock, then the older ones read back from disk a section at
 /// a time, off it. A section that can't be read ends it, logged.
-pub(crate) async fn scan_back(factory: &crate::factory::Factory, id: &str, before: Option<u64>, mut visit: impl FnMut(&Entry) -> bool) {
+pub(crate) async fn scan_back(factory: &crate::factory::Factory, id: &str, before: Option<u64>, visit: impl FnMut(&Entry) -> bool) {
+    scan_back_while(factory, id, before, |_| true, visit).await;
+}
+
+pub(crate) async fn scan_back_while(
+    factory: &crate::factory::Factory,
+    id: &str,
+    before: Option<u64>,
+    allowed: impl Fn(&crate::factory::Inner) -> bool,
+    mut visit: impl FnMut(&Entry) -> bool,
+) -> bool {
     /// Held entries looked at per hold of the lock.
     const SLICE: u64 = 2000;
     let mut end = before.unwrap_or(u64::MAX);
     let older = loop {
         let start = {
             let inner = factory.lock();
-            let Some(transcript) = inner.agents.get(id).and_then(|runtime| runtime.transcript.as_ref()) else { return };
+            if !allowed(&inner) {
+                return false;
+            }
+            let Some(transcript) = inner.agents.get(id).and_then(|runtime| runtime.transcript.as_ref()) else { return true };
             let (base, entries) = transcript.window();
             end = end.min(transcript.len());
             if end <= base {
@@ -1701,7 +1881,7 @@ pub(crate) async fn scan_back(factory: &crate::factory::Factory, id: &str, befor
             let start = end.saturating_sub(SLICE).max(base);
             for entry in entries[(start - base) as usize..(end - base) as usize].iter().rev() {
                 if visit(entry) {
-                    return;
+                    return true;
                 }
             }
             start
@@ -1711,24 +1891,31 @@ pub(crate) async fn scan_back(factory: &crate::factory::Factory, id: &str, befor
     };
     let sections: Vec<usize> = older.before(end).collect();
     for at in sections {
+        if !allowed(&factory.lock()) {
+            return false;
+        }
         let read = older.clone();
         let entries = match tokio::task::spawn_blocking(move || read.section(at)).await {
             Ok(Ok(mut entries)) => {
+                if !allowed(&factory.lock()) {
+                    return false;
+                }
                 hide_read(factory, id, &mut entries);
                 entries
             }
             Ok(Err(error)) => {
                 tracing::warn!(agent = %id, %error, "could not read a conversation's older entries");
-                return;
+                return true;
             }
-            Err(_) => return,
+            Err(_) => return true,
         };
         for entry in entries.iter().rev().filter(|entry| entry.seq < end) {
             if visit(entry) {
-                return;
+                return true;
             }
         }
     }
+    true
 }
 
 /// Entries of `id`'s conversation read back from disk, which may predate
@@ -1797,6 +1984,7 @@ fn keeps(entry: &Entry) -> bool {
             | Kind::ComputerRequest(_)
             | Kind::UpdateRequest(_)
             | Kind::ProviderRequest(_)
+            | Kind::OrgCreateRequest(_)
             | Kind::SecretApproval(_),
         ) => true,
         Some(Kind::ToolCall(call)) => {
@@ -1860,6 +2048,7 @@ fn waits(kind: Option<&Kind>, owner: &str) -> bool {
         Some(Kind::ComputerRequest(request)) => request.state() == v1::ComputerRequestState::Pending,
         Some(Kind::UpdateRequest(request)) => request.state() == v1::UpdateRequestState::Pending,
         Some(Kind::ProviderRequest(request)) => request.state() == v1::ProviderRequestState::Pending,
+        Some(Kind::OrgCreateRequest(request)) => request.state() == v1::OrgCreateState::Pending,
         _ => false,
     }
 }

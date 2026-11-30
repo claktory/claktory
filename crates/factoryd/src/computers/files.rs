@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use factory_agent::own_files::OwnFolder;
 use factory_protocol::v1;
 use iroh::endpoint::{RecvStream, SendStream};
 use prost::Message as _;
@@ -564,11 +565,13 @@ pub(super) async fn put(dir: &Path, agent: &str, date: &str, name: &str, receive
     if !plain_id(agent) || !plain_name(name) || !plain_date {
         return Err("That isn't a file Claktory copies here.".to_owned());
     }
-    let folder = dir.join("agents").join(agent).join("uploads").join(date);
-    std::fs::create_dir_all(&folder).map_err(|error| format!("Can't make {}: {error}", folder.display()))?;
+    let own = OwnFolder::new(dir.join("agents").join(agent));
+    let folder = own.root().join("uploads").join(date);
+    own.create_dir_all(&folder).map_err(|error| format!("Can't make {}: {error}", folder.display()))?;
     let path = crate::uploads::free_path(&folder, name);
-    if let Err(error) = wire::receive_file(receive, &path, PUT_MOST).await {
-        let _ = std::fs::remove_file(&path);
+    let file = own.create_new(&path, 0o600).map_err(|error| format!("Can't make {}: {error}", path.display()))?;
+    if let Err(error) = wire::receive_into(receive, tokio::fs::File::from_std(file), PUT_MOST).await {
+        let _ = own.remove_file(&path);
         return Err(error);
     }
     Ok(path.display().to_string())
@@ -591,7 +594,7 @@ async fn asked_there(factory: &Factory, computer: &str, request: &v1::ReadFile) 
     let Some(name) = factory.computers.computer(factory, computer).map(|there| there.name) else {
         return Err(format!("There's no computer \"{computer}\" in Claktory."));
     };
-    let Ok(connection) = factory.computers.link(factory, computer) else {
+    let Ok(connection) = factory.computers.link_for_person(factory, computer) else {
         return Err(format!("{name} is offline, so this file can't be read now."));
     };
     let asked = FileRead {
@@ -608,8 +611,7 @@ async fn asked_there(factory: &Factory, computer: &str, request: &v1::ReadFile) 
     };
     let within = if request.playable || request.waveform || request.still { SOUND_WITHIN } else { READ_WITHIN };
     let read = async {
-        let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
-        wire::write(&mut send, &wire::Request::ReadFile(Box::new(asked))).await?;
+        let (mut send, mut receive) = connection.open(&wire::Request::ReadFile(Box::new(asked))).await?;
         let _ = send.finish();
         let bytes = receive.read_to_end(DATA_MOST as usize + 1024 * 1024).await.map_err(|error| error.to_string())?;
         v1::FileContent::decode(bytes.as_slice()).map_err(|error| error.to_string())
@@ -660,11 +662,11 @@ pub(crate) fn write_there(
         return Err(format!("The change would make {path} too big to write there."));
     }
     let name = factory.computers.computer(factory, computer).map_or_else(|| computer.to_owned(), |there| there.name);
-    let Ok(connection) = factory.computers.link(factory, computer) else {
+    let Ok(connection) = factory.computers.link_for_person(factory, computer) else {
         return Err(format!("{name} is offline, so the change can't be made now. Try again once it's back online."));
     };
     let request = wire::Request::Write { path: PathBuf::from(path), expected_sha256: expected.to_owned(), text: text.to_owned() };
-    let asked = async { tokio::time::timeout(ASK_WITHIN, wire::ask::<Result<String, String>>(&connection, &request, wire::SMALL)).await };
+    let asked = async { tokio::time::timeout(ASK_WITHIN, connection.ask::<Result<String, String>>(&request, wire::SMALL)).await };
     let wanted = crate::encoding::hex(&Sha256::digest(text.as_bytes()));
     match blocking(asked) {
         Some(Ok(Ok(Ok(sha)))) if sha.eq_ignore_ascii_case(&wanted) => Ok(wanted),
@@ -785,11 +787,11 @@ pub(crate) async fn list_there(
     view: &crate::config::FolderView,
 ) -> (Vec<v1::FileEntry>, String) {
     let name = factory.computers.computer(factory, computer).map(|there| there.name).unwrap_or_else(|| computer.to_owned());
-    let Ok(connection) = factory.computers.link(factory, computer) else {
+    let Ok(connection) = factory.computers.link_for_person(factory, computer) else {
         return (Vec::new(), format!("{name} is offline, so its files can't be listed now."));
     };
     let request = wire::Request::List { root: root.to_path_buf(), view: view.clone() };
-    let listing = match tokio::time::timeout(LIST_WITHIN, wire::ask::<Listing>(&connection, &request, wire::MOST)).await {
+    let listing = match tokio::time::timeout(LIST_WITHIN, connection.ask::<Listing>(&request, wire::MOST)).await {
         Ok(Ok(listing)) => listing,
         _ => return (Vec::new(), format!("{name} didn't answer, so its files can't be listed now.")),
     };
@@ -824,9 +826,9 @@ pub(crate) async fn resolve_there(
     folder: &Path,
     paths: Vec<String>,
 ) -> Option<Vec<v1::AgentPath>> {
-    let connection = factory.computers.link(factory, computer).ok()?;
+    let connection = factory.computers.link_for_person(factory, computer).ok()?;
     let request = wire::Request::Resolve { folder: folder.to_path_buf(), paths: paths.clone() };
-    let found: Vec<(String, i32)> = tokio::time::timeout(ASK_WITHIN, wire::ask(&connection, &request, wire::SMALL * 4)).await.ok()?.ok()?;
+    let found: Vec<(String, i32)> = tokio::time::timeout(ASK_WITHIN, connection.ask(&request, wire::SMALL * 4)).await.ok()?.ok()?;
     let found = paths.into_iter().zip(found.into_iter().map(Some).chain(std::iter::repeat(None)));
     Some(
         found
@@ -853,9 +855,9 @@ pub(crate) fn fingerprint_of(factory: &Factory, agent: &str, path: &str) -> Stri
 
 /// What a file on `computer` holds, "<size>:<sha256>"; '' unread. Blocks.
 fn fingerprint_there(factory: &Factory, computer: &str, path: &str) -> String {
-    let Ok(connection) = factory.computers.link(factory, computer) else { return String::new() };
+    let Ok(connection) = factory.computers.link_for_person(factory, computer) else { return String::new() };
     let request = wire::Request::Fingerprint { path: PathBuf::from(path) };
-    let asked = async { tokio::time::timeout(ASK_WITHIN, wire::ask::<String>(&connection, &request, 1024)).await };
+    let asked = async { tokio::time::timeout(ASK_WITHIN, connection.ask::<String>(&request, 1024)).await };
     let print = match blocking(asked) {
         Some(Ok(Ok(print))) => print,
         _ => return String::new(),
@@ -869,9 +871,9 @@ fn fingerprint_there(factory: &Factory, computer: &str, path: &str) -> String {
 /// Review cards' files on `computer`: each one's size and change time, as
 /// `stamps` reads them; None for all while it's offline. Blocks.
 pub(crate) fn stamps_of(factory: &Factory, computer: &str, paths: &[PathBuf]) -> Option<Vec<Option<(u64, i64)>>> {
-    let connection = factory.computers.link(factory, computer).ok()?;
+    let connection = factory.computers.link_for_person(factory, computer).ok()?;
     let request = wire::Request::Stamps { paths: paths.to_vec() };
-    let asked = async { tokio::time::timeout(ASK_WITHIN, wire::ask::<Vec<Option<(u64, i64)>>>(&connection, &request, wire::SMALL)).await };
+    let asked = async { tokio::time::timeout(ASK_WITHIN, connection.ask::<Vec<Option<(u64, i64)>>>(&request, wire::SMALL)).await };
     let stamps = blocking(asked)?.ok()?.ok()?;
     (stamps.len() == paths.len()).then_some(stamps)
 }
@@ -895,13 +897,12 @@ pub(crate) async fn copy_attachments(factory: &Arc<Factory>, agent: &str, attach
         return;
     }
     let Some(there) = factory.computers.there(factory, agent) else { return };
-    let Ok(connection) = factory.computers.link(factory, &there.computer) else { return };
+    let Ok(connection) = factory.computers.link_for_person(factory, &there.computer) else { return };
     let date = crate::uploads::today();
     for attachment in attachments.iter_mut().filter(|attachment| attachment.there.is_empty()) {
         let copy = async {
-            let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
             let request = wire::Request::Put { agent: agent.to_owned(), date: date.clone(), name: attachment.name.clone() };
-            wire::write(&mut send, &request).await?;
+            let (mut send, mut receive) = connection.open(&request).await?;
             wire::send_file(&mut send, Path::new(&attachment.path)).await?;
             wire::read::<wire::Placed>(&mut receive, wire::SMALL).await
         };

@@ -2341,6 +2341,19 @@ pub fn authorizations_waiting(conn: &Connection, account_id: &str, now: i64) -> 
     )
 }
 
+/// What the account page asked of the account that waits at `now` for a
+/// device's approval (kind web), oldest first.
+pub fn web_waiting(conn: &Connection, account_id: &str, now: i64) -> rusqlite::Result<Vec<crate::protocol::WebWaiting>> {
+    query(
+        conn.prepare(
+            "SELECT id, web_action FROM authorizations WHERE account_id = ?1 AND kind = 'web' AND state = 'waiting' AND expires > ?2
+             ORDER BY started, id",
+        )?,
+        params![account_id, now],
+        |row| Ok(crate::protocol::WebWaiting { id: row.get(0)?, action: row.get::<_, Option<String>>(1)?.unwrap_or_default() }),
+    )
+}
+
 /// The moves approved at `now` with `claktory_id` as their source, not
 /// taken yet, oldest first.
 pub fn moves_approved(conn: &Connection, claktory_id: &str, now: i64) -> rusqlite::Result<Vec<Authorization>> {

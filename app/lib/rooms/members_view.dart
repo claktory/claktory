@@ -648,7 +648,7 @@ class _NewGroupState extends State<_NewGroup> {
       RoomRefusal.unreachable =>
         org == null
             ? "Can't reach your groups. Try again in a moment."
-            : "Can't reach $org's messages. Try again in a moment.",
+            : "Can't reach $org's groups. Try again in a moment.",
       _ => roomProblemText(refusal),
     };
   }

@@ -329,7 +329,26 @@ message OrgAsk {
     // A new door grant, as JSON: its claim goes into the vault and is
     // never given back.
     string set_door_grant = 20;
+    // The latest document for (topic, scope), and where each of the
+    // organization's Claktories it's for stands with it.
+    OrgRead pulled = 21;
+    OrgDeploy deploy = 22;
+    OrgNothing deploys = 23;
   }
+}
+
+message OrgDeploy {
+  string name = 1;
+  // "light", "standard" or "large".
+  string size = 2;
+  // The host's computer id.
+  string host = 3;
+  OrgDeployRole role = 4;
+}
+
+enum OrgDeployRole {
+  ORG_DEPLOY_ROLE_MEMBER = 0;
+  ORG_DEPLOY_ROLE_CHAT = 1;
 }
 
 message OrgNothing {}
@@ -373,7 +392,61 @@ message OrgAnswer {
     OrgDoor door = 12;
     // set-door-grant.
     OrgNothing door_set = 13;
+    // pulled; `none` when no such document is in force.
+    OrgPulledList pulled = 14;
+    // deploy: the deploy's id.
+    string deploying = 15;
+    OrgDeployList deploys = 16;
   }
+}
+
+message OrgDeployList {
+  repeated OrgDeploying deploys = 1;
+}
+
+message OrgDeploying {
+  string id = 1;
+  string name = 2;
+  string host = 3;
+  OrgDeployRole role = 4;
+  OrgDeployState state = 5;
+  // FAILED: the host's words.
+  string why = 6;
+  // When it was asked, Unix seconds.
+  int64 at = 7;
+}
+
+enum OrgDeployState {
+  ORG_DEPLOY_STATE_ASKING = 0;
+  ORG_DEPLOY_STATE_STARTED = 1;
+  ORG_DEPLOY_STATE_JOINED = 2;
+  ORG_DEPLOY_STATE_FAILED = 3;
+}
+
+// The document in force for a topic and scope, and what each of the
+// organization's Claktories it's for last said it holds of it.
+message OrgPulledList {
+  // Its version on the org Claktory.
+  uint64 current = 1;
+  // When that version was signed (its iat), Unix seconds.
+  int64 signed_at = 2;
+  // How often a member pulls when nothing nudges it, in seconds.
+  uint64 every = 3;
+  // Every Claktory the directory lists that it's for (not archived, not
+  // the org Claktory), by endpoint.
+  repeated OrgPulled claktories = 4;
+}
+
+message OrgPulled {
+  // Its endpoint (hex), as the directory lists it.
+  string claktory = 1;
+  // The version it said it holds; 0 for none.
+  uint64 holds = 2;
+  // When it last pulled, Unix seconds; 0 for never.
+  int64 seen_at = 3;
+  // holds < current, and a whole `every` has passed since the later of
+  // signed_at and seen_at.
+  bool behind = 4;
 }
 
 // Whether the organization's door lets it in yet.

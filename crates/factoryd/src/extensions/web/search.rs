@@ -307,8 +307,7 @@ impl Shared {
             serde_json::to_string(&by_name).unwrap_or_default()
         };
         let _saving = self.saving.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temporary = path.with_extension("json.tmp");
-        if let Err(error) = std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, path)) {
+        if let Err(error) = crate::factory::replace_file(path, text.as_bytes(), None) {
             tracing::warn!(%error, "couldn't keep search engines' health");
         }
     }

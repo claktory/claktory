@@ -50,14 +50,15 @@ bool isOrgLabel(String label) {
 /// The organization's link [link] opens, as
 /// `https://<label>.claktory.com/join`; null when it isn't one. An https
 /// link must be exactly that; a `claktory://join?link=` link carries one,
-/// and nothing else, in `link`.
+/// and nothing else, in `link`. Windows hands the app such a link with a
+/// slash after `join` (`claktory://join/?link=`), which is the same link.
 Uri? orgJoinLink(Uri link) {
   if (link.scheme == 'https') return _joinLink(link);
   if (!linkSchemes.contains(link.scheme) ||
       link.host != 'join' ||
       link.hasPort ||
       link.userInfo.isNotEmpty ||
-      link.path.isNotEmpty ||
+      (link.path.isNotEmpty && link.path != '/') ||
       link.hasFragment) {
     return null;
   }
@@ -92,13 +93,30 @@ Uri? _joinLink(Uri link) {
   return Uri(scheme: 'https', host: '$label.$orgLinkDomain', path: orgJoinPath);
 }
 
-/// Whether [link] is an https address on a subdomain of claktory.com that
-/// isn't an organization's link: the app was opened with it only because
-/// it claims them all, so it goes back to the browser ([openInBrowser]).
-bool belongsInBrowser(Uri link) =>
+/// Whether [link] is exactly `https://claktory.com/join`: the join path
+/// with no organization in it, which opens Join's form for the person to
+/// give their organization's link.
+bool isBareJoinLink(Uri link) =>
     link.scheme == 'https' &&
-    link.host.toLowerCase().endsWith('.$orgLinkDomain') &&
-    orgJoinLink(link) == null;
+    link.host.toLowerCase() == orgLinkDomain &&
+    link.path == orgJoinPath &&
+    link.userInfo.isEmpty &&
+    !link.hasPort &&
+    !link.hasQuery &&
+    !link.hasFragment;
+
+/// Whether [link] is an https address on a subdomain of claktory.com that
+/// isn't an organization's link, or claktory.com/join with more on it than
+/// [isBareJoinLink] takes: the app was opened with it only because it
+/// claims them, so it goes back to the browser ([openInBrowser]).
+bool belongsInBrowser(Uri link) {
+  if (link.scheme != 'https') return false;
+  final host = link.host.toLowerCase();
+  if (host.endsWith('.$orgLinkDomain')) return orgJoinLink(link) == null;
+  return host == orgLinkDomain &&
+      link.path == orgJoinPath &&
+      !isBareJoinLink(link);
+}
 
 /// Opens [link] in the browser, never in this app, where the platform can
 /// (`factory/links`' browse); elsewhere nothing happens.

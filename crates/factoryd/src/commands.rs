@@ -92,6 +92,9 @@ impl Factory {
             if let Err(error) = crate::provider_requests::cleared(&self.store, id) {
                 tracing::warn!(agent = %id, %error, "could not decline its provider requests");
             }
+            if let Err(error) = crate::computers::org_create::cleared(&self.store, id) {
+                tracing::warn!(agent = %id, %error, "could not decline its requests to create an organization");
+            }
             self.broadcast_workspace(&inner);
         }
         // Nor what it read of a pipe it left while limited to it.
@@ -113,7 +116,7 @@ impl Factory {
         }
         let dir = self.home.agent_dir(id);
         archive(&dir).await?;
-        let (transcript, persist) = Transcript::cleared(dir, id.to_owned(), self.old_segments.clone());
+        let (transcript, persist) = Transcript::cleared(dir, id.to_owned(), self.old_segments.clone(), self.seals.clone());
         persist.write().await?;
         let mut inner = self.lock();
         if let Some(runtime) = inner.agents.get_mut(id) {
@@ -164,22 +167,17 @@ async fn archive(dir: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
+    let own = factory_agent::own_files::OwnFolder::new(dir);
     let into = dir.join("archive").join(now_ms().to_string());
-    let mut made = false;
     while let Some(file) = files.next_entry().await? {
         let name = file.file_name();
         if crate::transcript::log::number(&name).is_some() {
-            if !made {
-                tokio::fs::create_dir_all(&into).await?;
-                made = true;
-            }
-            tokio::fs::rename(file.path(), into.join(&name)).await?;
+            own.rename(&file.path(), &into.join(&name))?;
         }
     }
     let branches = dir.join(crate::fork::BRANCHES);
     if tokio::fs::try_exists(&branches).await? {
-        tokio::fs::create_dir_all(&into).await?;
-        tokio::fs::rename(&branches, into.join(crate::fork::BRANCHES)).await?;
+        own.rename(&branches, &into.join(crate::fork::BRANCHES))?;
     }
     Ok(())
 }

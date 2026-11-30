@@ -17,10 +17,12 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::errors::{AgentError, AgentFailure, Error};
+use crate::own_files::{How, OwnFolder};
 use crate::secrets::{Length, Redaction, Redactor, SAVE_MOST, SaveAs, SecretUse, SecretVariable, Secrets, StreamRedactor};
 use crate::text::{utf16_head, utf16_len, utf16_tail};
 use crate::tools::asking::Guard;
-use crate::tools::task_logs;
+use crate::tools::slots::{Lane, Queued, Slot, Slots, Turn};
+use crate::tools::task_logs::{self, own_folder_of};
 use crate::tools::{MAX_OUTPUT, Update, checks};
 use crate::types::ToolResult;
 #[cfg(windows)]
@@ -64,6 +66,12 @@ const TIME_LIMIT: &str = "stopped at its time limit";
 const RESTARTED: &str = "the computer restarted";
 /// The status of a task that ended unwatched, without saying how.
 const LOST: &str = "ended while Claktory was stopped";
+/// Why a command that started uncontained stopped rather than move to the
+/// background.
+const NOW_CONTAINED: &str = "stopped: it started before Claktory contained agents' commands, so it doesn't run on in the background. Run it again if you still need it";
+/// The status of a heavy job that was still waiting for a build slot
+/// when Claktory stopped.
+const NEVER_STARTED: &str = "never started: Claktory stopped while it waited for a build slot";
 /// How often a running command's log is read for its output.
 const POLL: Duration = Duration::from_millis(100);
 
@@ -83,14 +91,37 @@ pub struct Background {
     /// Variables every command gets, foreground or background, before its
     /// secrets' (Factory sets FACTORY_AGENT_ID to the agent's id).
     pub environment: Vec<(String, String)>,
+    /// Told when a task starts, and when one that waited for a build slot
+    /// (with pid 0 meanwhile) gets it and starts.
     pub started: Arc<dyn Fn(&Task) + Send + Sync>,
     pub finished: Arc<dyn Fn(Finished) + Send + Sync>,
+    /// Whether and how each command is contained, decided as it
+    /// starts; None: never.
+    pub contain: Option<crate::sandbox::Contain>,
+    /// The computer's build slots, for heavy jobs; None where there are
+    /// none.
+    pub slots: Option<Arc<dyn Slots>>,
 }
 
 impl Background {
+    /// The tasks' folder is made in the folder it's in (its agent's), its
+    /// logs opened only as files of its own (`own_files`).
+    fn made(&self) -> std::io::Result<OwnFolder> {
+        let agent = OwnFolder::new(self.dir.parent().unwrap_or(&self.dir));
+        agent.create_dir_all(&self.dir)?;
+        Ok(OwnFolder::new(&self.dir))
+    }
+
     /// The agent whose commands these are (FACTORY_AGENT_ID), or ''.
     fn agent(&self) -> &str {
         self.environment.iter().find(|(name, _)| name == "FACTORY_AGENT_ID").map_or("", |(_, value)| value.as_str())
+    }
+
+    /// Whether its commands are to be contained now (or must be and can't
+    /// be): a command that started uncontained doesn't go on in the
+    /// background then.
+    fn contains_now(&self) -> bool {
+        self.contain.as_ref().is_some_and(|contain| !matches!(contain(), Ok(None)))
     }
 
     /// Its own variables, then `secrets` (so a secret's variable wins).
@@ -105,7 +136,7 @@ impl Background {
 pub struct Task {
     pub id: String,
     pub command: String,
-    /// Its process group.
+    /// Its process group; 0 while it waits for a build slot.
     pub pid: u32,
     pub log: PathBuf,
     /// When it started, in ms since 1970; 0 if unknown.
@@ -120,6 +151,12 @@ pub struct Task {
 impl Task {
     fn status_path(&self) -> PathBuf {
         self.log.with_extension("status")
+    }
+
+    /// The folder its log is in, whose files are opened only as files of
+    /// their own.
+    fn folder_of_log(&self) -> OwnFolder {
+        own_folder_of(&self.log)
     }
 
     /// The folder of the files its secrets put there, if any.
@@ -172,20 +209,24 @@ impl Task {
     /// the computer's restart ended it, or its process group is gone. Its
     /// agent is told of such tasks together, once.
     pub fn lost(&self) -> bool {
-        self.recorded_exit().is_none() && (started_before_boot(self.started) || !group_alive(self.pid))
+        self.recorded_exit().is_none() && (self.pid == 0 || started_before_boot(self.started) || !group_alive(self.pid))
     }
 
     /// A lost task's end, which no event tells: its status says why, and
     /// its secrets' files go.
     pub fn lost_end(self, redaction: &Redaction) -> Finished {
-        let why = if started_before_boot(self.started) { RESTARTED } else { LOST };
+        let why = match self.pid {
+            0 => NEVER_STARTED,
+            _ if started_before_boot(self.started) => RESTARTED,
+            _ => LOST,
+        };
         let mut done = self.finished(why.to_owned(), &redaction.current());
         done.seconds = None;
         done
     }
 
     fn recorded_exit(&self) -> Option<i32> {
-        std::fs::read_to_string(self.status_path()).ok()?.trim().parse().ok()
+        self.folder_of_log().read_to_string(&self.status_path()).ok()?.trim().parse().ok()
     }
 
     /// How it ended, from the exit code it recorded; `otherwise` when it
@@ -198,9 +239,9 @@ impl Task {
         {
             tracing::warn!(task = %self.id, %error, "could not cut a task's log");
         }
-        let status = match self.recorded_exit() {
-            Some(code) if code > 128 => ended_text(&signal_name(code - 128)),
-            Some(code) => format!("exit {code}"),
+        let status = match self.recorded_exit().map(recorded) {
+            Some(Recorded::Signal(signal)) => ended_text(&signal_name(signal)),
+            Some(Recorded::Exit(code)) => format!("exit {code}"),
             None => otherwise,
         };
         let tail = log_tail(&self.log, redactor, FINISHED_TAIL);
@@ -256,6 +297,8 @@ impl Finished {
             "\nIt ran past its time limit, so it was stopped. Run it again (with run_in_background and a longer timeout, up to 7200 seconds) only if the work still needs it; better, find out why it's so slow and fix that."
         } else if self.status == RESTARTED {
             "\nThe computer restarted while it ran, which ended it. Start it again if the work still needs it."
+        } else if self.status == NEVER_STARTED {
+            "\nStart it again if the work still needs it."
         } else {
             ""
         };
@@ -355,7 +398,7 @@ async fn capped(task: &Task) {
 /// that's enough, up to `TAIL_READ_MOST`.
 fn log_tail(path: &Path, redactor: &Redactor, most: usize) -> String {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
+    let Ok(mut file) = own_folder_of(path).open(path, How::Read) else { return String::new() };
     let length = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
     let mut read = most as u64 * 4 + 2 * redactor.longest() as u64;
     loop {
@@ -505,6 +548,23 @@ const SIGNALS: &[(i32, &str)] = &[
     (libc::SIGSYS, "SIGSYS"),
 ];
 
+/// How a command ended, as its shell recorded it (`$?`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recorded {
+    Exit(i32),
+    Signal(i32),
+}
+
+/// A recorded code: 128 plus a signal's number (at most 64, Linux's last
+/// real-time signal) for a command a signal ended; any other is its exit
+/// code, 255 too (npm's and ssh's failures).
+fn recorded(code: i32) -> Recorded {
+    match code - 128 {
+        signal @ 1..=64 => Recorded::Signal(signal),
+        _ => Recorded::Exit(code),
+    }
+}
+
 fn signal_name(signal: i32) -> String {
     #[cfg(unix)]
     {
@@ -589,6 +649,9 @@ struct BashArgs {
     timeout: Option<f64>,
     #[serde(default)]
     run_in_background: Option<bool>,
+    /// A heavy job: true, or "release" for a release's build.
+    #[serde(default)]
+    heavy: Option<Heavy>,
     /// Names of secrets to set in the command's environment.
     #[serde(default)]
     secrets: Option<Vec<String>>,
@@ -596,6 +659,26 @@ struct BashArgs {
     /// showing it.
     #[serde(default)]
     save_as: Option<SaveAs>,
+}
+
+/// `heavy` as given: true or false, or a lane's name.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Heavy {
+    Flag(bool),
+    Named(String),
+}
+
+impl BashArgs {
+    /// The lane its heavy job waits in, if it's one.
+    fn lane(&self) -> Result<Option<Lane>, Error> {
+        match &self.heavy {
+            None | Some(Heavy::Flag(false)) => Ok(None),
+            Some(Heavy::Flag(true)) => Ok(Some(Lane::Shared)),
+            Some(Heavy::Named(name)) if name == "release" => Ok(Some(Lane::Release)),
+            Some(Heavy::Named(name)) => Err(Error::Other(format!("heavy is true, or \"release\" for a release's build; got \"{name}\". The command didn't run."))),
+        }
+    }
 }
 
 struct Output<'a> {
@@ -689,6 +772,11 @@ pub fn stop_group(pid: u32) {
 }
 
 fn kill_group(pid: u32, signal: i32) {
+    // Not started yet (a heavy job waiting for a slot): there's no group,
+    // and 0 would name this program's own.
+    if pid == 0 {
+        return;
+    }
     // Windows has no gentler stop for a whole job: either ends it.
     #[cfg(windows)]
     {
@@ -753,27 +841,40 @@ pub async fn run(
     if let Some(failure) = checks::copies_repository(&args.command, cwd, &roots) {
         return Err(AgentError::new(failure).into());
     }
-    if args.save_as.is_some() {
-        return run_saving(cwd, args, cancel, background, secrets).await;
+    if args.lane()?.is_some() && args.run_in_background != Some(true) {
+        return Err(Error::Other("heavy is for background commands: add run_in_background. The command didn't run.".into()));
     }
-    if args.run_in_background == Some(true) && background.is_none() {
+    if args.run_in_background == Some(true) && background.is_none() && args.save_as.is_none() {
         return Err(Error::Other("Background commands aren't available here.".into()));
+    }
+    // Contained as the embedder says, decided now; one that must be and
+    // can't be doesn't run.
+    let contained = match background {
+        Some(background) => crate::sandbox::decide(background.contain.as_ref()).map_err(Error::Other)?,
+        None => None,
+    };
+    if args.save_as.is_some() {
+        return run_saving(cwd, args, cancel, background, secrets, contained.as_ref()).await;
     }
     let injected = inject(&args, secrets).await?;
     if let Some(background) = background {
         if args.run_in_background == Some(true) {
-            return start_background(cwd, args, background, &injected).await;
+            return start_background(cwd, args, background, &injected, contained.as_ref()).await;
         }
-        // macOS refusing a protected folder says so.
-        return run_logged(cwd, args, cancel, detach, update, background, &injected)
+        // macOS refusing a protected folder says so, and so does a link
+        // refused in the agent's own folder.
+        let own = background.dir.parent().map(Path::to_path_buf);
+        let command = args.command.clone();
+        return run_logged(cwd, args, cancel, detach, update, background, &injected, contained.as_ref())
             .await
-            .map(|result| super::nested_sandbox::noted(super::protected::noted(result, cwd)));
+            .map(|result| super::nested_sandbox::noted(super::protected::noted(result, cwd)))
+            .map(|result| super::own_links::noted(result, &command, cwd, own.as_deref(), contained.is_some()));
     }
     let began = std::time::Instant::now();
     let started = crate::clock::now_ms();
     let files = SecretFiles(Some(std::env::temp_dir().join(format!("claktory-secrets-{}", uuid::Uuid::new_v4()))));
     let environment = injected.environment(files.0.as_deref().unwrap_or(cwd))?;
-    let (child, pid) = spawn(cwd, &args.command, &environment)?;
+    let (child, pid) = spawn(cwd, &args.command, &environment, None)?;
     let guard = Guard::watch(pid, "", None);
     let ended = collect(child, pid, Some(foreground_timeout(args.timeout)), cancel, update, &injected.redactor).await?;
     injected.ended(&args.command, pid);
@@ -806,6 +907,7 @@ async fn run_saving(
     cancel: &CancellationToken,
     background: Option<&Background>,
     secrets: Option<&Secrets>,
+    contained: Option<&crate::sandbox::Contained>,
 ) -> Result<ToolResult, Error> {
     let Some(save_as) = args.save_as.clone() else { return Err(Error::Other("Nothing to save.".into())) };
     if args.run_in_background == Some(true) {
@@ -826,7 +928,7 @@ async fn run_saving(
         Some(background) => background.with(own),
         None => own,
     };
-    let (mut child, pid) = spawn(cwd, &args.command, &environment)?;
+    let (mut child, pid) = spawn(cwd, &args.command, &environment, contained)?;
     let guard = Guard::watch(pid, &found.agent, None);
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
@@ -979,17 +1081,58 @@ fn saved_variable(save: &SaveAs, output: &[u8]) -> SecretVariable {
 }
 
 /// Starts the command and returns at once. It runs on by itself, writing
-/// to its log; `background.finished` hears when it ends.
-async fn start_background(cwd: &Path, args: BashArgs, background: &Background, injected: &Injected<'_>) -> Result<ToolResult, Error> {
-    tokio::fs::create_dir_all(&background.dir).await?;
-    let (id, log, file) = new_log(&background.dir)?;
+/// to its log; `background.finished` hears when it ends. A heavy job waits
+/// for a build slot first, unless one is free now (`wait_for_slot`).
+async fn start_background(
+    cwd: &Path,
+    args: BashArgs,
+    background: &Background,
+    injected: &Injected<'_>,
+    contained: Option<&crate::sandbox::Contained>,
+) -> Result<ToolResult, Error> {
+    let lane = args.lane()?;
+    let slots = match (lane, &background.slots) {
+        (None, _) => None,
+        (Some(_), Some(slots)) => Some(slots.clone()),
+        (Some(_), None) => return Err(Error::Other("Heavy jobs aren't available here: run it without heavy. The command didn't run.".into())),
+    };
+    let tasks = background.made()?;
+    let (id, log, file) = new_log(&tasks)?;
     let mut files = SecretFiles(Some(log.with_extension("secrets")));
     let environment = background.with(injected.environment(files.0.as_deref().unwrap_or(cwd))?);
-    let (child, pid) = spawn_wrapped(cwd, &args.command, &log, file, &environment, injected.filter(), background.agent())?;
-    files.keep();
     let limit = args.timeout.unwrap_or(BACKGROUND_TIMEOUT_SECS).min(MAX_BACKGROUND_SECS);
     let started = crate::clock::now_ms();
     let deadline = started + (limit * 1000.0) as u64;
+    let queued = slots.zip(lane).map(|(slots, lane)| slots.queue(background.agent(), &id, lane));
+    let slot = match queued {
+        None => None,
+        Some(Queued::Now(slot)) => Some(slot),
+        Some(Queued::Wait { ahead, turn }) => {
+            files.keep();
+            let task = Task { id, command: args.command, pid: 0, log, started, folder: cwd.to_path_buf(), deadline };
+            injected.used(&task.command, Some(task.id.clone()), task.started);
+            let said = format!(
+                "Queued {}: it waits for a build slot ({} ahead of it), then runs in the background. Its output goes to {}. You'll get an event when it finishes; until then tasks_list shows its place in the queue. It's stopped if it hasn't finished within {}, its wait included.",
+                task.id,
+                ahead,
+                task.log.display(),
+                took(limit),
+            );
+            let details = json!({"task": task.id, "log": task.log, "ahead": ahead});
+            (background.started)(&task);
+            let start = Start {
+                cwd: cwd.to_path_buf(),
+                file,
+                environment,
+                filter: injected.filter().map(|(program, values)| (program.to_vec(), values)),
+                agent: background.agent().to_owned(),
+            };
+            tokio::spawn(wait_for_slot(task, turn, start, limit, background.clone(), injected.redactor.clone()));
+            return Ok(ToolResult::text(said, details));
+        }
+    };
+    let (child, pid) = spawn_wrapped(cwd, &args.command, &log, file, &environment, injected.filter(), background.agent(), contained)?;
+    files.keep();
     let task = Task { id, command: args.command, pid, log, started, folder: cwd.to_path_buf(), deadline };
     injected.used(&task.command, Some(task.id.clone()), task.started);
     let started = format!(
@@ -1002,16 +1145,66 @@ async fn start_background(cwd: &Path, args: BashArgs, background: &Background, i
     );
     let details = json!({"task": task.id, "pid": pid, "log": task.log});
     (background.started)(&task);
-    tokio::spawn(watch(child, task, limit, background.finished.clone(), injected.redactor.clone()));
+    tokio::spawn(watch(child, task, limit, background.finished.clone(), injected.redactor.clone(), slot));
     Ok(ToolResult::text(started, details))
 }
 
-/// Waits for a background task to end, stopping it once it has run `limit`
-/// seconds (from now), and tells `finished`; `redactor` hides secrets in
-/// the end of its output.
-async fn watch(mut child: Child, task: Task, limit: f64, finished: Arc<dyn Fn(Finished) + Send + Sync>, redactor: Arc<Redactor>) {
+/// What a heavy job needs to start once it has its slot.
+struct Start {
+    cwd: PathBuf,
+    file: std::fs::File,
+    environment: Vec<(String, Zeroizing<String>)>,
+    filter: Option<(Vec<std::ffi::OsString>, Zeroizing<String>)>,
+    agent: String,
+}
+
+/// A heavy job waiting its turn: started once it has a slot (and told
+/// again, with its pid), ended as stopped when it's taken out of the queue,
+/// and at its time limit if that comes first: its wait counts.
+async fn wait_for_slot(mut task: Task, turn: Turn, start: Start, limit: f64, background: Background, redactor: Arc<Redactor>) {
+    let left = Duration::from_millis(task.deadline.saturating_sub(crate::clock::now_ms()));
+    let slot = tokio::select! {
+        slot = turn => slot,
+        () = sleep(left) => {
+            let mut done = task.finished(String::new(), &redactor);
+            done.status = format!("{TIME_LIMIT} ({}) before a build slot was free", took(limit));
+            return (background.finished)(done);
+        }
+    };
+    let Some(slot) = slot else {
+        return (background.finished)(task.finished("stopped".to_owned(), &redactor));
+    };
+    let filter = start.filter.as_ref().map(|(program, values)| (program.as_slice(), values.clone()));
+    // Contained as the embedder says now, not as when it was queued: one
+    // that must be and can't be doesn't start.
+    let contained = match crate::sandbox::decide(background.contain.as_ref()) {
+        Ok(contained) => contained,
+        Err(why) => return (background.finished)(task.finished(format!("failed to start: {why}"), &redactor)),
+    };
+    match spawn_wrapped(&start.cwd, &task.command, &task.log, start.file, &start.environment, filter, &start.agent, contained.as_ref()) {
+        Ok((child, pid)) => {
+            task.pid = pid;
+            (background.started)(&task);
+            watch(child, task, limit, background.finished.clone(), redactor, Some(slot)).await;
+        }
+        Err(error) => (background.finished)(task.finished(format!("failed to start: {error}"), &redactor)),
+    }
+}
+
+/// Waits for a background task to end, stopping it at its deadline (its
+/// time limit, `limit` seconds, from when it was asked for), and tells
+/// `finished`; `redactor` hides secrets in the end of its output. A heavy
+/// job's `slot` is freed once it has ended.
+async fn watch(
+    mut child: Child,
+    task: Task,
+    limit: f64,
+    finished: Arc<dyn Fn(Finished) + Send + Sync>,
+    redactor: Arc<Redactor>,
+    slot: Option<Slot>,
+) {
     let pid = task.pid;
-    let deadline = sleep(Duration::from_secs_f64(limit));
+    let deadline = sleep(Duration::from_millis(task.deadline.saturating_sub(crate::clock::now_ms())));
     tokio::pin!(deadline);
     let mut timed_out = false;
     let mut measure = tokio::time::interval(task_logs::CHECK_EVERY);
@@ -1044,6 +1237,7 @@ async fn watch(mut child: Child, task: Task, limit: f64, finished: Arc<dyn Fn(Fi
         }
         sleep(Duration::from_millis(50)).await;
     }
+    drop(slot);
     let mut done = task.finished(otherwise, &redactor);
     if timed_out {
         done.status = format!("{TIME_LIMIT} ({})", took(limit));
@@ -1126,6 +1320,7 @@ fn read_more(
 /// Runs a command in the foreground the way background tasks run, writing
 /// to a log, so that at its timeout it can move to the background and run on
 /// (a factoryd restart included) instead of being stopped.
+#[allow(clippy::too_many_arguments)]
 async fn run_logged(
     cwd: &Path,
     args: BashArgs,
@@ -1134,15 +1329,16 @@ async fn run_logged(
     update: Update<'_>,
     background: &Background,
     injected: &Injected<'_>,
+    contained: Option<&crate::sandbox::Contained>,
 ) -> Result<ToolResult, Error> {
-    tokio::fs::create_dir_all(&background.dir).await?;
+    let tasks = background.made()?;
     let began = std::time::Instant::now();
     let started = crate::clock::now_ms();
-    let (id, log, file) = new_log(&background.dir)?;
-    let mut reader = std::fs::File::open(&log)?;
+    let (id, log, file) = new_log(&tasks)?;
+    let mut reader = tasks.open(&log, How::Read)?;
     let mut files = SecretFiles(Some(log.with_extension("secrets")));
     let environment = background.with(injected.environment(files.0.as_deref().unwrap_or(cwd))?);
-    let (mut child, pid) = spawn_wrapped(cwd, &args.command, &log, file, &environment, injected.filter(), background.agent())?;
+    let (mut child, pid) = spawn_wrapped(cwd, &args.command, &log, file, &environment, injected.filter(), background.agent(), contained)?;
     let timeout = foreground_timeout(args.timeout);
     let sleeping = checks::starts_with_sleep(&args.command);
     let mut decoder = Utf8Decoder::default();
@@ -1159,8 +1355,9 @@ async fn run_logged(
         tokio::select! {
             biased;
             () = &mut timer, if stopped.is_none() => {
-                if sleeping {
-                    stopped = Some("timed out");
+                let uncontained = contained.is_none() && background.contains_now();
+                if sleeping || uncontained {
+                    stopped = Some(if uncontained { NOW_CONTAINED } else { "timed out" });
                     kill_group(pid, SIGTERM);
                     kill_timer.as_mut().reset(Instant::now() + Duration::from_millis(500));
                     kill_armed = true;
@@ -1174,8 +1371,9 @@ async fn run_logged(
                 }
             }
             () = detach.cancelled(), if stopped.is_none() => {
-                if sleeping {
-                    stopped = Some("stopped so a new message could reach you");
+                let uncontained = contained.is_none() && background.contains_now();
+                if sleeping || uncontained {
+                    stopped = Some(if uncontained { NOW_CONTAINED } else { "stopped so a new message could reach you" });
                     kill_group(pid, SIGTERM);
                     kill_timer.as_mut().reset(Instant::now() + Duration::from_millis(500));
                     kill_armed = true;
@@ -1224,11 +1422,11 @@ async fn run_logged(
     drop(files);
     injected.used(&args.command, None, started);
     let task = Task { id, command: args.command, pid, log, started, folder: cwd.to_path_buf(), deadline: 0 };
-    let recorded = task.recorded_exit();
-    let _ = std::fs::remove_file(task.status_path());
-    let (exit_code, exit_signal) = match recorded {
-        Some(code) if code > 128 => (None, Some(signal_name(code - 128))),
-        Some(code) => (Some(code), None),
+    let code = task.recorded_exit();
+    let _ = tasks.remove_file(&task.status_path());
+    let (exit_code, exit_signal) = match code.map(recorded) {
+        Some(Recorded::Signal(signal)) => (None, Some(signal_name(signal))),
+        Some(Recorded::Exit(code)) => (Some(code), None),
         // Its shell recorded nothing: what ran it (a sandbox that couldn't
         // start, say) ended first, and says how.
         None => match exit_signal(&status) {
@@ -1245,7 +1443,7 @@ async fn run_logged(
     // Short output comes back whole and its log goes; longer, the log stays
     // for the agent to read (its name then isn't reused).
     let kept = if captured.whole.is_some() {
-        let _ = std::fs::remove_file(&task.log);
+        let _ = tasks.remove_file(&task.log);
         None
     } else {
         Some(task.log.clone())
@@ -1306,7 +1504,7 @@ fn moved(
     let (id, pid, log) = (task.id.clone(), task.pid, task.log.clone());
     task.deadline = crate::clock::now_ms() + (MOVED_LIMIT_SECS * 1000.0) as u64;
     (background.started)(&task);
-    tokio::spawn(watch(child, task, MOVED_LIMIT_SECS, background.finished.clone(), redactor));
+    tokio::spawn(watch(child, task, MOVED_LIMIT_SECS, background.finished.clone(), redactor, None));
     let ran = took(began.elapsed().as_secs_f64());
     let (why, advice) = match why {
         Moved::Timeout(timeout) => (
@@ -1330,21 +1528,31 @@ fn moved(
 /// code written to `log` with the extension `status` (removed first). Returns
 /// the shell, to reap, and its process group. `environment`: variables set
 /// for it on top of what it inherits. `agent`: whose it is (`super::asking`).
-pub fn spawn_detached(cwd: &Path, script: &str, log: &Path, environment: &[(String, String)], agent: &str) -> std::io::Result<(Child, u32)> {
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
-    match std::fs::remove_file(log.with_extension("status")) {
+/// `contained`: how it's contained, if it is.
+pub fn spawn_detached(
+    cwd: &Path,
+    script: &str,
+    (folder, log): (&OwnFolder, &Path),
+    environment: &[(String, String)],
+    agent: &str,
+    contained: Option<&crate::sandbox::Contained>,
+) -> std::io::Result<(Child, u32)> {
+    let file = folder.open(log, How::AppendOrCreate)?;
+    match folder.remove_file(&log.with_extension("status")) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
     let environment: Vec<(String, Zeroizing<String>)> =
         environment.iter().map(|(name, value)| (name.clone(), Zeroizing::new(value.clone()))).collect();
-    spawn_wrapped(cwd, script, log, file, &environment, None, agent)
+    spawn_wrapped(cwd, script, log, file, &environment, None, agent, contained)
 }
 
 /// `environment`: variables set for this command only, on top of what it
 /// inherits. `filter`: the program (with its arguments) its output goes
 /// through to the log, and the values it hides. `agent`: whose it is: what
 /// asks who you are in it is stopped, and said in its log (`super::asking`).
+/// `contained`: how it's contained, if it is.
+#[allow(clippy::too_many_arguments)]
 fn spawn_wrapped(
     cwd: &Path,
     script: &str,
@@ -1353,13 +1561,18 @@ fn spawn_wrapped(
     environment: &[(String, Zeroizing<String>)],
     filter: Option<(&[std::ffi::OsString], Zeroizing<String>)>,
     agent: &str,
+    contained: Option<&crate::sandbox::Contained>,
 ) -> std::io::Result<(Child, u32)> {
     // Shares the command's own offset in the log, so what it says lands
     // between the command's output, never over it.
     let told = file.try_clone()?;
-    // Claktory's own Git Bash, in a job of its own (crate::windows).
+    // Claktory's own Git Bash, in a job of its own (crate::windows), which
+    // can't contain a command yet: one that must be isn't run.
     #[cfg(windows)]
     let (child, pid) = {
+        if contained.is_some() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "commands can't be contained on Windows yet"));
+        }
         let shell = Shell::get()?;
         let mut extra = environment.to_vec();
         if let Some((_, values)) = &filter {
@@ -1370,18 +1583,19 @@ fn spawn_wrapped(
     };
     #[cfg(unix)]
     let (child, pid) = {
-        let mut command = super::confine::command("bash");
+        let (stdout, stderr) = (Stdio::from(file.try_clone()?), Stdio::from(file));
         let wrapper = if filter.is_some() { FILTERED_TASK_WRAPPER } else { TASK_WRAPPER };
-        command
-            .args(["--noprofile", "--norc", "-c", wrapper, "factory-task", script])
-            .arg(log.with_extension("status"))
-            .envs(environment.iter().map(|(name, value)| (name, value.as_str())));
-        if let Some((program, _)) = &filter {
-            command.args(*program);
-        }
-        let input = if filter.is_some() { Stdio::piped() } else { Stdio::null() };
-        command.current_dir(cwd).stdin(input).stdout(Stdio::from(file.try_clone()?)).stderr(Stdio::from(file)).process_group(0);
-        let mut child = command.spawn()?;
+        let mut child = crate::sandbox::spawn("bash", contained, |command| {
+            command
+                .args(["--noprofile", "--norc", "-c", wrapper, "factory-task", script])
+                .arg(log.with_extension("status"))
+                .envs(environment.iter().map(|(name, value)| (name, value.as_str())));
+            if let Some((program, _)) = &filter {
+                command.args(*program);
+            }
+            let input = if filter.is_some() { Stdio::piped() } else { Stdio::null() };
+            command.current_dir(cwd).stdin(input).stdout(stdout).stderr(stderr).process_group(0);
+        })?;
         let pid = child.id().ok_or_else(|| std::io::Error::other("the shell was spawned without a pid"))?;
         if let (Some((_, values)), Some(mut input)) = (filter, child.stdin.take()) {
             tokio::spawn(async move {
@@ -1400,7 +1614,8 @@ fn spawn_wrapped(
 /// every log there and every one that went (`task_logs::prune`), so no id
 /// that went is used again. Opened to append, so the task writes at its end wherever
 /// that is, and its middle can be cut.
-fn new_log(dir: &Path) -> std::io::Result<(String, PathBuf, std::fs::File)> {
+fn new_log(tasks: &OwnFolder) -> std::io::Result<(String, PathBuf, std::fs::File)> {
+    let dir = tasks.root();
     let mut number = 1;
     for entry in std::fs::read_dir(dir)? {
         if entry?.path().extension().is_some_and(|extension| extension == "log") {
@@ -1411,7 +1626,7 @@ fn new_log(dir: &Path) -> std::io::Result<(String, PathBuf, std::fs::File)> {
     loop {
         let id = format!("task-{number}");
         let path = dir.join(format!("{id}.log"));
-        match std::fs::OpenOptions::new().append(true).create_new(true).open(&path) {
+        match tasks.create_new(&path, 0o666) {
             Ok(file) => return Ok((id, path, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
             Err(error) => return Err(error),
@@ -1420,24 +1635,37 @@ fn new_log(dir: &Path) -> std::io::Result<(String, PathBuf, std::fs::File)> {
 }
 
 #[cfg(windows)]
-fn spawn(cwd: &Path, script: &str, environment: &[(String, Zeroizing<String>)]) -> Result<(Child, u32), Error> {
+fn spawn(
+    cwd: &Path,
+    script: &str,
+    environment: &[(String, Zeroizing<String>)],
+    contained: Option<&crate::sandbox::Contained>,
+) -> Result<(Child, u32), Error> {
+    if contained.is_some() {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "commands can't be contained on Windows yet").into());
+    }
     let shell = Shell::get()?;
     let environment = shell.environment(std::env::vars_os(), environment)?;
     Ok(shell.spawn_piped(cwd, script, environment)?)
 }
 
 #[cfg(unix)]
-fn spawn(cwd: &Path, script: &str, environment: &[(String, Zeroizing<String>)]) -> Result<(Child, u32), Error> {
-    let mut command = super::confine::command("bash");
-    command
-        .args(["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script])
-        .envs(environment.iter().map(|(name, value)| (name, value.as_str())))
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    let child = command.spawn()?;
+fn spawn(
+    cwd: &Path,
+    script: &str,
+    environment: &[(String, Zeroizing<String>)],
+    contained: Option<&crate::sandbox::Contained>,
+) -> Result<(Child, u32), Error> {
+    let child = crate::sandbox::spawn("bash", contained, |command| {
+        command
+            .args(["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script])
+            .envs(environment.iter().map(|(name, value)| (name, value.as_str())))
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+    })?;
     let pid = child.id().ok_or_else(|| std::io::Error::other("the shell was spawned without a pid"))?;
     Ok((child, pid))
 }
@@ -1632,5 +1860,14 @@ mod tests {
                 assert!(!tail.contains(&value[value.len() - 8..]), "{window} {cut}: a piece of the value shows: {tail}");
             }
         }
+    }
+
+    #[test]
+    fn a_recorded_code_is_a_signal_only_past_128_by_a_signals_number() {
+        assert_eq!(recorded(3), Recorded::Exit(3));
+        assert_eq!(recorded(128), Recorded::Exit(128));
+        assert_eq!(recorded(143), Recorded::Signal(15));
+        assert_eq!(recorded(192), Recorded::Signal(64));
+        assert_eq!(recorded(255), Recorded::Exit(255));
     }
 }

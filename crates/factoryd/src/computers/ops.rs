@@ -21,7 +21,8 @@ use crate::factory::Factory;
 
 /// The operations this build's worker takes, as its hello says
 /// (`wire::Hello::files`): a worker that says less gets `Unsupported`.
-pub(crate) const FILES: u32 = OPENED_FILE;
+pub(crate) const FILES: u32 = TOOL_READ_OPENED;
+pub(super) const TOOL_READ_OPENED: u32 = 3;
 const OPENED_FILE: u32 = 2;
 
 /// The most a listing, a search and the text of an answer hold.
@@ -251,7 +252,7 @@ pub(crate) async fn ask(factory: &Factory, computer: &str, call: &FilesCall) -> 
     }
     let most = if matches!(&call.op, FileOp::ReadOpened { .. }) { READ_FRAME_MOST } else { wire::MOST };
     let request = wire::Request::Files(Box::new(call.clone()));
-    match tokio::time::timeout(ANSWER_WITHIN, wire::ask::<FilesReply>(&connection, &request, most)).await {
+    match tokio::time::timeout(ANSWER_WITHIN, connection.ask::<FilesReply>(&request, most)).await {
         Ok(Ok(reply)) => reply,
         Ok(Err(_)) | Err(_) => FilesReply::failed(FileError::Offline(format!(
             "{name} didn't answer, so this may not have run there. Look before trying again."
@@ -261,14 +262,22 @@ pub(crate) async fn ask(factory: &Factory, computer: &str, call: &FilesCall) -> 
 
 // Worker.
 
-/// One operation from home, answered on `send`.
-pub(super) async fn serve(dir: &Path, call: FilesCall, mut send: SendStream) {
-    let reply = run(dir, call).await;
+/// One operation from home, answered on `send`: a file tool contained as
+/// the agent's tools there are (`runs::contain`), with `contain` what the
+/// request asked.
+pub(super) async fn serve(here: &std::sync::Arc<super::runs::Here>, call: FilesCall, contain: bool, mut send: SendStream) {
+    let contained = match &call.op {
+        FileOp::Tool { kind, .. } if super::runs::plain_id(&call.asker) => {
+            Some(super::runs::contain(here, &call.asker, &call.places.placed(*kind), contain).0)
+        }
+        _ => None,
+    };
+    let reply = run(&here.dir, call, contained).await;
     let _ = wire::write(&mut send, &reply).await;
     let _ = send.finish();
 }
 
-async fn run(dir: &Path, call: FilesCall) -> FilesReply {
+async fn run(dir: &Path, call: FilesCall, contain: Option<factory_agent::sandbox::Contain>) -> FilesReply {
     if !super::runs::plain_id(&call.asker) {
         return FilesReply::failed(FileError::Denied("That isn't an agent of Claktory's.".to_owned()));
     }
@@ -282,7 +291,7 @@ async fn run(dir: &Path, call: FilesCall) -> FilesReply {
                 .await
                 .unwrap_or_else(|_| FilesReply::failed(FileError::Failed("The read stopped.".to_owned())))
         }
-        FileOp::Tool { kind, args } => tool(call.places.placed(kind), args).await,
+        FileOp::Tool { kind, args } => tool(call.places.placed(kind), args, contain).await,
         FileOp::Stat { path } => checked(&call.places, &path, || stat(&path)),
         FileOp::List { path, depth, most } => checked(&call.places, &path, || list(&path, depth, most)),
         FileOp::Tail { path, bytes } => checked(&call.places, &path, || tail(&path, bytes)),
@@ -366,11 +375,11 @@ fn read_opened(dir: &Path, places: &Places, path: &Path) -> FilesReply {
     FilesReply::Opened { file: OpenedFile(STANDARD.encode(bytes)) }
 }
 
-async fn tool(placed: Placed, args: serde_json::Value) -> FilesReply {
+async fn tool(placed: Placed, args: serde_json::Value, contain: Option<factory_agent::sandbox::Contain>) -> FilesReply {
     if !matches!(placed.kind, ToolKind::ReadFile | ToolKind::ReadImage | ToolKind::WriteFile | ToolKind::EditFile) {
         return FilesReply::failed(FileError::Denied("Only the file tools run this way.".to_owned()));
     }
-    let Some(tool) = factory_agent::tools::there(placed, None) else {
+    let Some(tool) = factory_agent::tools::there(placed, None, contain) else {
         return FilesReply::failed(FileError::Failed("That tool doesn't run on another computer.".to_owned()));
     };
     let (cancel, detach) = (CancellationToken::new(), CancellationToken::new());
@@ -574,7 +583,7 @@ mod tests {
         std::fs::write(workspace.join("notes/b.md"), "beta\n").expect("b");
         std::fs::write(dir.join("key"), "the worker's key").expect("key");
         std::os::unix::fs::symlink(dir.join("key"), workspace.join("key")).expect("a link to it");
-        let ask = |op: FileOp| run(&dir, FilesCall { asker: "mei".into(), places: places(&dir), op });
+        let ask = |op: FileOp| run(&dir, FilesCall { asker: "mei".into(), places: places(&dir), op }, None);
 
         // Its own folder: listed, counted, its end read, searched there.
         let FilesReply::Listed { entries, truncated: false } = ask(FileOp::List { path: workspace.clone(), depth: 2, most: 100 }).await
@@ -642,7 +651,7 @@ mod tests {
         ));
         assert!(matches!(ask(FileOp::Stat { path: workspace.join("../key") }).await, FilesReply::Failed { error: FileError::Denied(_) }));
         let wide = Places { cwd: dir.clone(), ..Places::default() };
-        let asked = run(&dir, FilesCall { asker: "mei".into(), places: wide, op: FileOp::Stat { path: dir.join("key") } }).await;
+        let asked = run(&dir, FilesCall { asker: "mei".into(), places: wide, op: FileOp::Stat { path: dir.join("key") } }, None).await;
         assert!(matches!(asked, FilesReply::Failed { error: FileError::Denied(_) }), "{asked:?}");
         let tool = ask(FileOp::Tool { kind: ToolKind::Bash, args: serde_json::json!({"command": "cat ../key"}) }).await;
         assert!(matches!(tool, FilesReply::Failed { error: FileError::Denied(_) }), "{tool:?}");

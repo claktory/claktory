@@ -534,8 +534,12 @@ pub(crate) fn get(factory: &Factory, request: &v1::GetTeamChecklist) -> Result<v
     };
     let hide = factory.redaction.current();
     let hide = |text: &str| hide.redact(text).into_owned();
-    let shown =
-        |entry: &Entry| super::shown_item(factory, &entry.list, &entry.item, &hide, requests.of(&entry.key()), landed.get(&entry.key()));
+    let names: std::collections::HashMap<String, String> =
+        factory.lock().config.agents.iter().map(|agent| (agent.id.clone(), agent.name.clone())).collect();
+    let name = |id: &str| names.get(id).cloned().unwrap_or_else(|| id.to_owned());
+    let shown = |entry: &Entry| {
+        super::shown_item(factory, &entry.list, &entry.item, &hide, &name, requests.of(&entry.key()), landed.get(&entry.key()))
+    };
     let offset = request.offset as usize;
     let band = request.band.trim();
     let page = |default: usize| match request.limit {

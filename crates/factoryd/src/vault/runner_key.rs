@@ -38,7 +38,7 @@ mod tests {
 
     #[test]
     fn the_runners_key_is_made_once_and_kept_sealed() {
-        let dir = std::env::temp_dir().join(format!("vault-runner-key-{}", crypto::hex(&crypto::random::<8>())));
+        let dir = crate::test_dir::create(&std::env::temp_dir());
         let vault = Vault::open_or_make(dir.join("vault"));
         let first = vault.browser_runner_key().expect("made");
         assert_eq!(vault.browser_runner_key().expect("kept").to_bytes(), first.to_bytes());

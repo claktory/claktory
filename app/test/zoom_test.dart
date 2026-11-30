@@ -121,6 +121,39 @@ void main() {
       expect(_laidOut(tester), const Size(1200, 900));
     }, variant: _mac);
 
+    testWidgets('on Windows Ctrl steps the zoom with nothing focused, as '
+        'with no message box (an agent that can\'t run), and once a step '
+        'with the message box focused', (tester) async {
+      final harness = Harness(_workspace());
+      await harness.show(tester);
+      await settle(tester);
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pump();
+      Future<void> press(LogicalKeyboardKey key) async {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyEvent(key);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await tester.pump();
+      }
+
+      await press(LogicalKeyboardKey.equal);
+      expect(harness.last.setZoom.zoom, 1.1);
+      await harness.apply(tester, _workspace(zoom: {'local': 1.1}));
+      await press(LogicalKeyboardKey.digit0);
+      expect(harness.last.setZoom.zoom, 1);
+      await harness.apply(tester, _workspace());
+
+      await tester.tap(find.byType(EditableText).first);
+      await tester.pump();
+      final sent = harness.backend.sent.length;
+      await press(LogicalKeyboardKey.minus);
+      expect(harness.last.setZoom.zoom, 0.9);
+      expect(
+        harness.backend.sent.skip(sent).where((m) => m.hasSetZoom()),
+        hasLength(1),
+      );
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
     testWidgets('a refused zoom goes back to what the backend keeps', (
       tester,
     ) async {

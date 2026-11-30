@@ -24,6 +24,7 @@ import 'mobile/drawer.dart' show largeText;
 import 'mobile/navigation.dart';
 import 'mobile/needs_you_phone.dart' show phoneThumbRow;
 import 'mobile/presentation.dart' show SheetAction, showActions;
+import 'pinned_agents.dart' show PointerMenuItem, showPointerMenu;
 import 'find.dart' show FindHighlight;
 import 'agent_paths.dart' show FilesOf, openAgentFile, pathLike, pathsIn;
 import 'loopback_forward.dart' show openLink;
@@ -241,7 +242,8 @@ class _MarkdownState extends State<Markdown> {
     final nodes = _parse(mentions: mentions != null);
     _links.start();
     _codes.start();
-    // By touch a link has no underline, and a long press opens its menu.
+    // By touch a link has no underline, and a long press opens its menu;
+    // a right click opens it anywhere.
     final touch = touchFirst(context);
     VoidCallback? hold(
       String address,
@@ -252,6 +254,14 @@ class _MarkdownState extends State<Markdown> {
             linkMenu(context, address: address, open: open, file: file),
           )
         : null;
+    ValueChanged<Offset> menu(
+      String address,
+      VoidCallback open, {
+      bool file = false,
+    }) =>
+        (at) => unawaited(
+          linkMenu(context, address: address, open: open, file: file, at: at),
+        );
     LinkLook look(
       String key,
       String address,
@@ -264,6 +274,7 @@ class _MarkdownState extends State<Markdown> {
       linkColor,
       underline: !touch,
       hold: hold(address, open, file: file),
+      menu: menu(address, open, file: file),
     );
     final renderer = _Renderer(
       palette,
@@ -502,15 +513,16 @@ class Links {
   }
 
   /// The next link in the text, to [key] (its address), opening with
-  /// [open], in [color]; [hold], a long press on a touch screen (its
-  /// menu: [linkMenu]). Where touch comes first it has no underline
-  /// ([underline] false).
+  /// [open], in [color]; [hold], a long press on a touch screen, and
+  /// [menu], a right click (its menu: [linkMenu]). Where touch comes first
+  /// it has no underline ([underline] false).
   LinkLook next(
     String key,
     VoidCallback open,
     Color color, {
     bool underline = true,
     VoidCallback? hold,
+    ValueChanged<Offset>? menu,
   }) {
     final index = _next++;
     if (index >= _made.length || _made[index].key != key) {
@@ -537,6 +549,7 @@ class Links {
     final made = _made[index];
     made.recognizer
       ..onHold = hold
+      ..onMenu = menu
       ..onTapDown = ((_) => _setState(() => _pressed = index))
       ..onTapCancel = (() => _setState(() => _pressed = null))
       ..onTap = () {
@@ -834,11 +847,18 @@ class _AboveLayout extends SingleChildLayoutDelegate {
 
 /// A link's tap and, on a touch screen, its long press ([onHold]): the
 /// two compete as a [GestureDetector]'s would, a quick tap opening the
-/// link and a hold its menu. Still a tap recognizer, so a screen reader
-/// can open the link.
+/// link and a hold its menu. A right click ([onMenu]) is the link's own at
+/// once, before the selection around it can take it for its Copy menu.
+/// Still a tap recognizer, so a screen reader can open the link.
 class LinkRecognizer extends TapGestureRecognizer {
   /// A long press by touch or a pencil; null where it does nothing.
   VoidCallback? onHold;
+
+  /// A right click (or two-finger click), with where it was in global
+  /// coordinates; null where it does nothing.
+  set onMenu(ValueChanged<Offset>? menu) => onSecondaryTapUp = menu == null
+      ? null
+      : (details) => menu(details.globalPosition);
 
   final _hold = LongPressGestureRecognizer(
     supportedDevices: const {PointerDeviceKind.touch, PointerDeviceKind.stylus},
@@ -852,6 +872,9 @@ class LinkRecognizer extends TapGestureRecognizer {
       if (_hold.isPointerAllowed(event)) _hold.addPointer(event);
     }
     super.addAllowedPointer(event);
+    if (event.buttons == kSecondaryButton) {
+      resolve(GestureDisposition.accepted);
+    }
   }
 
   @override
@@ -861,23 +884,37 @@ class LinkRecognizer extends TapGestureRecognizer {
   }
 }
 
-/// A link held on a touch screen: a menu titled with its whole [address],
-/// so where it goes can be checked, offering Open and Copy Link (Copy Path
-/// for a [file]).
+/// A link's menu, held on a touch screen or right-clicked: titled with its
+/// whole [address], so where it goes can be checked, offering Open and Copy
+/// Link (Copy Path for a [file]), which copies the whole address. Right
+/// clicked with a mouse ([at], in global coordinates), it's a menu at the
+/// pointer: Open Link and Copy Link.
 Future<void> linkMenu(
   BuildContext context, {
   required String address,
   required VoidCallback open,
   bool file = false,
+  Offset? at,
 }) async {
-  final copy = await showActions<bool>(
-    context,
-    title: address,
-    actions: [
-      const SheetAction('Open', false),
-      SheetAction(file ? 'Copy Path' : 'Copy Link', true),
-    ],
-  );
+  final copyLabel = file ? 'Copy Path' : 'Copy Link';
+  final copy = at != null && !touchFirst(context)
+      ? await showPointerMenu<bool>(
+          context,
+          at: at,
+          label: address,
+          items: [
+            PointerMenuItem(file ? 'Open' : 'Open Link', false),
+            PointerMenuItem(copyLabel, true),
+          ],
+        )
+      : await showActions<bool>(
+          context,
+          title: address,
+          actions: [
+            const SheetAction('Open', false),
+            SheetAction(copyLabel, true),
+          ],
+        );
   if (copy == null || !context.mounted) return;
   if (copy) {
     await Clipboard.setData(ClipboardData(text: address));
@@ -923,17 +960,35 @@ class OfferedLink extends StatelessWidget {
                 linkMenu(context, address: address, open: open, file: file),
               )
             : null,
-        child: Button(
-          label: label,
-          filled: true,
-          semanticLabel: '$label, opens $address',
-          glyph: (color) => ExtensionGlyph(
-            icon: file ? 'file' : 'arrow-up-right',
-            name: '',
-            color: color,
-            size: 14,
+        child: RawGestureDetector(
+          excludeFromSemantics: true,
+          gestures: {
+            LinkRecognizer:
+                GestureRecognizerFactoryWithHandlers<LinkRecognizer>(
+                  LinkRecognizer.new,
+                  (recognizer) => recognizer.onMenu = (at) => unawaited(
+                    linkMenu(
+                      context,
+                      address: address,
+                      open: open,
+                      file: file,
+                      at: at,
+                    ),
+                  ),
+                ),
+          },
+          child: Button(
+            label: label,
+            filled: true,
+            semanticLabel: '$label, opens $address',
+            glyph: (color) => ExtensionGlyph(
+              icon: file ? 'file' : 'arrow-up-right',
+              name: '',
+              color: color,
+              size: 14,
+            ),
+            onPressed: open,
           ),
-          onPressed: open,
         ),
       ),
     );
@@ -1128,6 +1183,8 @@ class _LinkedCodeState extends State<_LinkedCode> {
         hold: touch
             ? () => unawaited(linkMenu(context, address: address, open: open))
             : null,
+        menu: (at) =>
+            unawaited(linkMenu(context, address: address, open: open, at: at)),
       );
       spans.add(
         TextSpan(

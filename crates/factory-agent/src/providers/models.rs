@@ -12,7 +12,7 @@ use crate::accounts::{
     Refused, account_name, account_noun, exhausted_message, key_label, mark_answered_by, mark_none_left, mark_refused, out_of_credit,
     refused, switch_note, usage_limit, usage_limit_claim,
 };
-use crate::auth::{AuthCheck, AuthEvent, AuthInteraction, AuthResult, Env, RequestAuth, process_env, resolve_account_auth, resolve_provider_auth};
+use crate::auth::{AuthCheck, AuthEvent, AuthInteraction, AuthResult, Env, RequestAuth, process_env, resolve_account_auth};
 use crate::clock::now_ms;
 use crate::credentials::{Account, Credential, CredentialBacking, FileCredentialStore};
 use crate::errors::{Error, models_error};
@@ -378,6 +378,35 @@ struct Inner {
     /// Whether each Anthropic subscription sign-in is the person's own
     /// (`files_for`), by `provider/account`, and until when that holds.
     personal: Mutex<HashMap<String, (bool, u64)>>,
+    /// The accounts held out of use (`hold_accounts`).
+    held: Mutex<Hold>,
+}
+
+/// Which accounts are held out of use (`Registry::hold_accounts`), each
+/// list by provider id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Hold {
+    /// These accounts.
+    pub accounts: Vec<(String, Vec<String>)>,
+    /// With a list, also every stored account of every provider that isn't
+    /// on it: those no one vouches for, held without being listed one by
+    /// one, so one that comes in later (the sign-ins just opened) is held
+    /// as well.
+    pub all_but: Option<Vec<(String, Vec<String>)>>,
+}
+
+impl Hold {
+    fn holds(&self, provider: &str, account: &str) -> bool {
+        let names = |list: &[(String, Vec<String>)]| {
+            list.iter().any(|(listed, accounts)| listed == provider && accounts.iter().any(|known| known == account))
+        };
+        names(&self.accounts) || self.all_but.as_deref().is_some_and(|kept| !names(kept))
+    }
+
+    /// Whether any account of `provider` can be held.
+    fn touches(&self, provider: &str) -> bool {
+        self.all_but.is_some() || self.accounts.iter().any(|(listed, accounts)| listed == provider && !accounts.is_empty())
+    }
 }
 
 #[derive(Clone)]
@@ -405,6 +434,7 @@ impl Registry {
                 added: Mutex::new(HashMap::new()),
                 image_files: None,
                 personal: Mutex::new(HashMap::new()),
+                held: Mutex::new(Hold::default()),
             }),
         }
     }
@@ -438,7 +468,7 @@ impl Registry {
             let account_id = Some(account_id).filter(|account_id| !account_id.is_empty());
             let resolved = match (account_id, &provider.api_key) {
                 (Some(ENV_ACCOUNT), Some(api_key)) => api_key.resolve(&self.inner.env, None),
-                _ => resolve_account_auth(provider, &self.inner.store, &self.inner.env, account_id, &CancellationToken::new()).await,
+                _ => self.resolve_auth(provider, account_id).await,
             };
             let Ok(Some(resolved)) = resolved else { continue };
             let oauth = resolved.auth.api_key.as_deref().is_some_and(|key| key.contains("sk-ant-oat"));
@@ -598,12 +628,14 @@ impl Registry {
     async fn listing_auth(&self, id: &str) -> Result<Option<(String, RequestAuth, Option<String>)>, String> {
         let Some(provider) = self.provider(id) else { return Ok(None) };
         let signed_in = match self.inner.store.accounts(id).await {
-            Ok(accounts) => {
-                accounts.into_iter().next().filter(|first| matches!(first.credential, Credential::Oauth { .. })).map(|first| first.id)
-            }
+            Ok(accounts) => accounts
+                .into_iter()
+                .find(|first| !self.is_held(id, &first.id))
+                .filter(|first| matches!(first.credential, Credential::Oauth { .. }))
+                .map(|first| first.id),
             Err(_) => None,
         };
-        let resolved = match resolve_account_auth(provider, &self.inner.store, &self.inner.env, None, &CancellationToken::new()).await {
+        let resolved = match self.resolve_auth(provider, None).await {
             Err(error) if error.is_locked() => return Ok(None),
             resolved => resolved.map_err(|error| error.to_string())?,
         };
@@ -766,7 +798,7 @@ impl Registry {
         if provider.api_key.is_none() {
             return Ok(None);
         }
-        let resolution = resolve_provider_auth(provider, &self.inner.store, &self.inner.env, &CancellationToken::new()).await?;
+        let resolution = self.resolve_auth(provider, None).await?;
         Ok(resolution.map(|result| AuthCheck { source: Some(result.source), kind: "api_key" }))
     }
 
@@ -775,14 +807,16 @@ impl Registry {
         let now = now_ms();
         let accounts = self.outlined_candidates(id).await?;
         let read_full = self.inner.read_full.lock().get(id).cloned();
-        // As shown: the normal pool, which is what most models draw on.
-        let in_use = pick(&accounts, &[], Pool::Normal, now, read_full.as_ref()).map(|(position, _)| position);
+        // As shown: the normal pool, which is what most models draw on;
+        // never one held out of use.
+        let usable: Vec<Account> = accounts.iter().filter(|account| !self.is_held(id, &account.id)).cloned().collect();
+        let in_use = pick(&usable, &[], Pool::Normal, now, read_full.as_ref()).map(|(_, account)| account.id.clone());
         let fable = in_fable_pool(id, "claude-fable");
-        let fable_in_use = pick(&accounts, &[], Pool::Fable, now, read_full.as_ref()).map(|(position, _)| position).filter(|_| fable);
+        let fable_in_use =
+            pick(&usable, &[], Pool::Fable, now, read_full.as_ref()).map(|(_, account)| account.id.clone()).filter(|_| fable);
         Ok(accounts
             .into_iter()
-            .enumerate()
-            .map(|(position, account)| AccountInfo {
+            .map(|account| AccountInfo {
                 label: shown_label(&account),
                 email: account.email.clone(),
                 kind: account.credential.kind(),
@@ -791,9 +825,9 @@ impl Registry {
                 sign_in_again: account.refused_since != 0,
                 refused_since: account.refused_since,
                 stored: account.id != ENV_ACCOUNT,
-                in_use: in_use == Some(position),
+                in_use: in_use.as_ref() == Some(&account.id),
                 fable_exhausted_until: if fable && account.fable_exhausted_until > now { account.fable_exhausted_until } else { 0 },
-                fable_in_use: fable_in_use == Some(position),
+                fable_in_use: fable_in_use.as_ref() == Some(&account.id),
                 id: account.id,
             })
             .collect())
@@ -849,7 +883,8 @@ impl Registry {
     /// The provider's accounts in the order requests try them: those stored,
     /// then a key in the environment.
     async fn candidates(&self, id: &str) -> Result<Vec<Account>, Error> {
-        let stored = credential_result(self.inner.store.accounts(id).await, "read", id)?;
+        let mut stored = credential_result(self.inner.store.accounts(id).await, "read", id)?;
+        stored.retain(|account| !self.is_held(id, &account.id));
         Ok(self.with_env_key(id, stored))
     }
 
@@ -1043,27 +1078,22 @@ impl Registry {
     }
 
     /// Uses one of the usage resets of one of the provider's accounts (None:
-    /// its first), as its last usage read listed it: only ever at the
+    /// its first not held), as its last usage read listed it: only ever at the
     /// person's word, since it can't be undone. A limit reset gives the
     /// account requests again at once. None when it isn't signed in with a
     /// subscription that has resets.
     pub async fn use_reset(&self, id: &str, account: Option<&str>, reset: UsageReset) -> Result<Option<ResetAnswer>, Error> {
         let Some(provider) = self.provider(id) else { return Ok(None) };
         let Some(use_reset) = provider.reset else { return Ok(None) };
-        let Some((base_url, auth, _)) = self.subscription_auth(provider, account).await? else { return Ok(None) };
+        let Some((base_url, auth, reset_account)) = self.subscription_auth(provider, account).await? else { return Ok(None) };
         let answer = use_reset(base_url, auth, reset).await?;
         if answer.reset {
-            let stored = credential_result(self.inner.store.accounts(id).await, "read", id)?;
-            let reset_account = match account {
-                Some(account) => stored.iter().find(|stored| stored.id == account),
-                None => stored.first(),
-            };
-            if let Some(reset_account) = reset_account.map(|stored| stored.id.clone()) {
-                // A reset refills limits; which pools have room again, the
-                // next request finds out, so every pool gets to try.
-                for pool in [Pool::Normal, Pool::Fable, Pool::Opus, Pool::Sonnet] {
-                    self.set_state(id, &reset_account, pool, |until, _| *until = 0).await?;
-                }
+            // The account whose sign-in asked, the one reset: with None, the
+            // first that isn't held, as subscription_auth chose it.
+            // A reset refills limits; which pools have room again, the
+            // next request finds out, so every pool gets to try.
+            for pool in [Pool::Normal, Pool::Fable, Pool::Opus, Pool::Sonnet] {
+                self.set_state(id, &reset_account, pool, |until, _| *until = 0).await?;
             }
         }
         Ok(Some(answer))
@@ -1076,7 +1106,7 @@ impl Registry {
         self.account_plan(id, None).await
     }
 
-    /// `plan` of one of the provider's accounts (None: its first). An account
+    /// `plan` of one of the provider's accounts (None: its first not held). An account
     /// not yet known by name (one signed in before accounts were) is read
     /// for who it is too.
     pub async fn account_plan(&self, id: &str, account: Option<&str>) -> Result<Option<String>, Error> {
@@ -1085,16 +1115,12 @@ impl Registry {
         let Some((base_url, auth, signed_in)) = self.subscription_auth(provider, account).await? else { return Ok(None) };
         if let Some(identify) = provider.identity {
             let stored = credential_result(self.inner.store.accounts(id).await, "read", id)?;
-            let unnamed = match account {
-                Some(account) => stored.iter().find(|stored| stored.id == account),
-                None => stored.first(),
-            }
-            .filter(|stored| stored.label.is_empty())
-            .map(|stored| stored.id.clone());
-            if let Some(account) = unnamed {
+            // The account whose sign-in asks is the one named: with None,
+            // the first that isn't held, as subscription_auth chose it.
+            if stored.iter().any(|stored| stored.id == signed_in && stored.label.is_empty()) {
                 match identify(base_url.clone(), auth.clone()).await {
                     Ok(identity) if !identity.label.is_empty() || !identity.key.is_empty() => {
-                        self.name_account(id, &account, identity).await?;
+                        self.name_account(id, &signed_in, identity).await?;
                     }
                     Ok(_) => {}
                     Err(error) => tracing::warn!(provider = id, %error, "could not read who the account is"),
@@ -1133,7 +1159,7 @@ impl Registry {
             (ENV_ACCOUNT, Some(api_key)) => api_key.resolve(&self.inner.env, None)?,
             _ => {
                 let account = Some(account).filter(|account| !account.is_empty());
-                match resolve_account_auth(provider, &self.inner.store, &self.inner.env, account, &CancellationToken::new()).await {
+                match self.resolve_auth(provider, account).await {
                     Err(error) if error.is_locked() => return Ok(None),
                     resolved => resolved?,
                 }
@@ -1165,8 +1191,7 @@ impl Registry {
         if !matches!(account.credential, Credential::Oauth { .. }) {
             return Err(ImageFailure::NotOffered);
         }
-        let resolved =
-            resolve_account_auth(provider, &self.inner.store, &self.inner.env, Some(&account.id), &CancellationToken::new()).await;
+        let resolved = self.resolve_auth(provider, Some(&account.id)).await;
         let resolved = match resolved {
             Ok(Some(resolved)) => resolved,
             Ok(None) => return Err(ImageFailure::SignedOut),
@@ -1187,8 +1212,8 @@ impl Registry {
             read => credential_result(read, "read", provider.id)?,
         };
         let stored = match account {
-            Some(account) => accounts.iter().find(|stored| stored.id == account),
-            None => accounts.first(),
+            Some(account) => accounts.iter().find(|stored| stored.id == account && !self.is_held(provider.id, account)),
+            None => accounts.iter().find(|stored| !self.is_held(provider.id, &stored.id)),
         };
         if !oauth.is_subscription() || !matches!(stored, Some(Account { credential: Credential::Oauth { .. }, .. })) {
             return Ok(None);
@@ -1197,8 +1222,7 @@ impl Registry {
         // token endpoint asked again meanwhile.
         let Some(stored) = stored.filter(|stored| stored.refused_since == 0) else { return Ok(None) };
         let stored = stored.id.clone();
-        let resolution = match resolve_account_auth(provider, &self.inner.store, &self.inner.env, account, &CancellationToken::new()).await
-        {
+        let resolution = match self.resolve_auth(provider, Some(&stored)).await {
             // Found by a usage read rather than a request: the same refusal.
             Err(error) if error.is_refused() => {
                 tracing::warn!(provider = provider.id, account = %stored, %error, "the provider refused to refresh a sign-in; skipping it until it's signed in to again");
@@ -1251,6 +1275,9 @@ impl Registry {
     /// why (`REFUSED`). A refresh that fails otherwise (no network) changes
     /// nothing.
     async fn renew(&self, provider: &Provider, account: &str, used: &str, refused: &Error) -> Result<(String, RequestAuth), Error> {
+        if self.is_held(provider.id, account) {
+            return Err(Error::Models { code: crate::errors::UNAUTHORIZED, message: refused.to_string() });
+        }
         match crate::auth::refresh_after_refusal(provider, &self.inner.store, account, used, &CancellationToken::new()).await {
             Ok(Some(resolved)) => {
                 let base_url = resolved.auth.base_url.clone().unwrap_or_else(|| provider.base_url.to_owned());
@@ -1281,7 +1308,7 @@ impl Registry {
         let Some(provider) = self.provider(&model.provider) else { return Ok(None) };
         let resolved = match (account, &provider.api_key) {
             (Some(ENV_ACCOUNT), Some(api_key)) => api_key.resolve(&self.inner.env, None)?,
-            _ => resolve_account_auth(provider, &self.inner.store, &self.inner.env, account, &CancellationToken::new()).await?,
+            _ => self.resolve_auth(provider, account).await?,
         };
         let Some(mut result) = resolved else {
             return Ok(None);
@@ -1463,6 +1490,137 @@ impl Registry {
         credential_result(removed, "modify", id)?;
         self.revoke(id, signed_in);
         Ok(())
+    }
+
+    /// Takes one of the provider's accounts out of the store, credential
+    /// and all, without ending it at the provider: it's no longer one of
+    /// its accounts here, and whoever took it keeps it elsewhere (an
+    /// organization's seat). None when there's no such account.
+    pub async fn take_account(&self, id: &str, account: &str) -> Result<Option<Account>, Error> {
+        self.not_locked(id, Some(account)).await?;
+        let wanted = account.to_owned();
+        let mut taken = None;
+        let removed = self
+            .inner
+            .store
+            .modify_accounts(id, |mut accounts| {
+                taken = accounts.iter().position(|stored| stored.id == wanted).map(|position| accounts.remove(position));
+                let changed = taken.is_some();
+                async move { Ok(changed.then_some(accounts)) }
+            })
+            .await;
+        credential_result(removed, "modify", id)?;
+        if taken.is_some() {
+            self.forget_whose(id);
+        }
+        Ok(taken)
+    }
+
+    /// Holds exactly what `held` says out of use, in place of whatever was
+    /// held before: a held account serves no call to its provider (models,
+    /// images, usage and limit reads, who it is), not even when every other
+    /// account is spent, and is never refreshed to be used; it's still
+    /// listed, and signing out of it works. What `held` no longer holds is
+    /// used again.
+    pub fn hold_accounts(&self, held: Hold) {
+        *self.inner.held.lock() = held;
+    }
+
+    /// What's held out of use now (`hold_accounts`).
+    pub fn held_accounts(&self) -> Hold {
+        self.inner.held.lock().clone()
+    }
+
+    /// Whether one of the provider's accounts is held out of use now.
+    pub fn is_held(&self, provider_id: &str, account: &str) -> bool {
+        self.inner.held.lock().holds(provider_id, account)
+    }
+
+    /// `auth::resolve_account_auth` for one of the provider's accounts, or
+    /// its first (None), never a held one: a held account resolves to
+    /// None, and None means its first account that isn't held, else the
+    /// key in the environment.
+    async fn resolve_auth(&self, provider: &Provider, account: Option<&str>) -> Result<Option<AuthResult>, Error> {
+        let first;
+        let account = match account {
+            Some(account) if self.is_held(provider.id, account) => return Ok(None),
+            Some(account) => Some(account),
+            None if self.inner.held.lock().touches(provider.id) => {
+                let stored = self.inner.store.accounts(provider.id).await?;
+                match stored.into_iter().find(|stored| !self.is_held(provider.id, &stored.id)) {
+                    Some(stored) => {
+                        first = stored.id;
+                        Some(first.as_str())
+                    }
+                    None => return provider.api_key.as_ref().map_or(Ok(None), |api_key| api_key.resolve(&self.inner.env, None)),
+                }
+            }
+            None => None,
+        };
+        resolve_account_auth(provider, &self.inner.store, &self.inner.env, account, &CancellationToken::new()).await
+    }
+
+    /// Runs `then` while nothing else changes the provider's accounts (a
+    /// refresh of one under way finishes first), and keeps them
+    /// without `account`: one kept elsewhere that's leaving (an
+    /// organization's seat going back), whose latest credential is then
+    /// where it's kept.
+    pub async fn set_aside(&self, id: &str, account: &str, then: Box<dyn FnOnce() + Send>) -> Result<(), Error> {
+        let account = account.to_owned();
+        let set = self
+            .inner
+            .store
+            .modify_accounts(id, |mut accounts| async move {
+                then();
+                accounts.retain(|stored| stored.id != account);
+                Ok(Some(accounts))
+            })
+            .await;
+        credential_result(set, "modify", id)?;
+        self.forget_whose(id);
+        Ok(())
+    }
+
+    /// Adds `account`, credential and all, after the provider's accounts:
+    /// one handed to this Claktory already signed in (an organization's
+    /// seat).
+    pub async fn put_account(&self, id: &str, account: Account) -> Result<(), Error> {
+        self.not_locked(id, None).await?;
+        let added = self
+            .inner
+            .store
+            .modify_accounts(id, |mut accounts| async move {
+                accounts.retain(|stored| stored.id != account.id);
+                accounts.push(account);
+                Ok(Some(accounts))
+            })
+            .await;
+        credential_result(added, "modify", id)?;
+        self.forget_whose(id);
+        Ok(())
+    }
+
+    /// Refreshes `credential`, a sign-in to provider `id` kept outside the
+    /// store (an organization's seat), at the provider now: the new one.
+    /// The old refresh token stops working wherever the provider retires
+    /// rotated ones.
+    pub async fn refresh_held(&self, id: &str, credential: Credential) -> Result<Credential, Error> {
+        let Some(oauth) = self.provider(id).and_then(|provider| provider.oauth.clone()) else {
+            return Err(models_error("auth", format!("{id} has no sign-in to refresh"), None));
+        };
+        if !matches!(credential, Credential::Oauth { .. }) {
+            return Err(models_error("auth", format!("Only a sign-in to {id} refreshes, not a key"), None));
+        }
+        crate::auth::refresh_held(oauth.as_ref(), id, credential, &CancellationToken::new()).await
+    }
+
+    /// Who `credential`, a sign-in to provider `id` kept outside the store,
+    /// is, as signing in reads it; empty when that fails.
+    pub async fn identify_held(&self, id: &str, credential: &Credential) -> crate::limits::Identity {
+        match self.provider(id) {
+            Some(provider) => self.identify(provider, credential).await,
+            None => Default::default(),
+        }
     }
 
     /// Moves one of the provider's accounts to `position` (0 is first, past

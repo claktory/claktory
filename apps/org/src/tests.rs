@@ -86,6 +86,12 @@ struct Stand {
     waiting: Vec<WaitingDevice>,
     decided: Vec<(String, bool)>,
     decide_refusal: Option<OrgError>,
+    /// Where the Claktories stand with each document, by topic and scope.
+    pulled: BTreeMap<(String, String), Pulled>,
+    /// The deploys asked for, newest first, as factoryd lists them.
+    deploys: Vec<Deploying>,
+    /// What each deploy was asked with: name, size, host and role.
+    asked: Vec<(String, String, String, DeployRole)>,
 }
 
 const EVERY: [&str; 9] = ["admission", "people", "devices", "grants", "deploy", "providers", "pipes", "usage", "updates"];
@@ -110,6 +116,9 @@ impl Stand {
             waiting: Vec::new(),
             decided: Vec::new(),
             decide_refusal: None,
+            pulled: BTreeMap::new(),
+            deploys: Vec::new(),
+            asked: Vec::new(),
         };
         stand.grants.insert(person("matt@acme.com"), all_pieces());
         stand.put("directory", "*", json!({"name": "Acme", "link": "https://acme.claktory.com", "relays": [], "lookup": null, "places": [
@@ -338,6 +347,50 @@ impl Host for Stand {
 
     fn release(&mut self) -> Result<Option<String>, OrgError> {
         Ok(Some("v0.1.40".into()))
+    }
+
+    fn pulled(&mut self, topic: &str, scope: &str) -> Result<Option<Pulled>, OrgError> {
+        if self.driver.is_none() {
+            return Err(OrgError::NoDriver);
+        }
+        let piece = Stand::pieces_of(topic, &json!({}), &json!({}))[0];
+        for permission in [format!("org.{piece}.read"), "org.deploy.read".to_owned()] {
+            if !self.held().contains(&permission) {
+                return Err(OrgError::NotGranted(permission));
+            }
+        }
+        Ok(self.pulled.get(&(topic.to_owned(), scope.to_owned())).cloned())
+    }
+
+    fn deploy(&mut self, name: &str, size: &str, host: &str, role: DeployRole) -> Result<String, OrgError> {
+        let Some(driver) = self.driver.clone() else { return Err(OrgError::NoDriver) };
+        if !self.held().contains("org.deploy.write") {
+            return Err(OrgError::NotGranted("org.deploy.write".into()));
+        }
+        if !driver.starts_with("person:") {
+            return Err(OrgError::NotGranted("only a person deploys the organization's Claktories".into()));
+        }
+        if host != "rack-one" {
+            return Err(OrgError::Invalid(format!("{host} isn't one of this Claktory's hosts.")));
+        }
+        if !["light", "standard", "large"].contains(&size) {
+            return Err(OrgError::Invalid(format!("\"{size}\" isn't a size: light, standard or large.")));
+        }
+        let id = format!("d{}", self.asked.len() + 1);
+        self.asked.push((name.into(), size.into(), host.into(), role));
+        let at = i64::try_from(self.now()).unwrap();
+        self.deploys.insert(0, Deploying { id: id.clone(), name: name.into(), host: host.into(), role, state: DeployState::Asking, why: String::new(), at });
+        Ok(id)
+    }
+
+    fn deploys(&mut self) -> Result<Vec<Deploying>, OrgError> {
+        if self.driver.is_none() {
+            return Err(OrgError::NoDriver);
+        }
+        if !self.held().contains("org.deploy.read") {
+            return Err(OrgError::NotGranted("org.deploy.read".into()));
+        }
+        Ok(self.deploys.clone())
     }
 }
 
@@ -867,4 +920,286 @@ fn another_google_account_is_shown_as_such_and_only_turned_away() {
     act(&mut app, &mut stand, &s, "decide", json!({"id": "w2", "allow": false}));
     assert_eq!(stand.decided, [("w2".to_owned(), false)]);
     assert!(shown(&stand.surfaces[&s], "/org/waiting_other", "name").is_empty());
+}
+
+// ---- The chat Claktory ----
+
+fn chat() -> String {
+    format!("claktory:{}", NEW.to_lowercase())
+}
+
+fn visitors(stand: &Stand) -> Vec<String> {
+    let mut who = doc::holders(stand.doc("grants", &chat()), "visitor", &chat());
+    who.sort();
+    who
+}
+
+/// Matt and Ana admins, and the chat Claktory listed from the view.
+fn with_chat() -> (Stand, App, String) {
+    let mut stand = Stand::new();
+    stand.put("grants", &here(), json!({"grants": [
+        {"who": person("matt@acme.com"), "bundle": "admin", "place": here(), "by": "x", "at": 1},
+        {"who": person("ana@acme.com"), "bundle": "admin", "place": here(), "by": "x", "at": 1}]}));
+    stand.published.clear();
+    stand.as_person("matt@acme.com");
+    let (mut app, s) = open(&mut stand, json!({"tab": "claktories"}));
+    assert!(stand.surfaces[&s].has("add_chat"));
+    assert_eq!(stand.surfaces[&s].components["add_chat"]["label"], "Run Acme's groups on it");
+    act(&mut app, &mut stand, &s, "add_claktory", json!({"name": "Chat", "key": NEW, "chat": true}));
+    (stand, app, s)
+}
+
+#[test]
+fn listing_the_chat_claktory_makes_every_admin_its_visitor_and_no_one_its_owner() {
+    let (mut stand, mut app, s) = with_chat();
+    let listed = doc::places(stand.doc("directory", "*")).into_iter().find(|place| place.name == "Chat").expect("listed");
+    assert_eq!(listed.role, "chat");
+    let published: Vec<(String, String)> = stand.published.iter().map(|(topic, scope, _)| (topic.clone(), scope.clone())).collect();
+    assert_eq!(published, [("directory".to_owned(), "*".to_owned()), ("grants".to_owned(), chat())], "a directory write and a grants publish");
+    assert_eq!(visitors(&stand), [person("ana@acme.com"), person("matt@acme.com")]);
+    assert!(doc::holders(stand.doc("grants", &chat()), "owner", &chat()).is_empty(), "admins visit the chat Claktory; it has no owner");
+
+    // A second one isn't listed, and the box to ask for one is gone.
+    act(&mut app, &mut stand, &s, "open_claktory", json!({"id": ""}));
+    assert!(!stand.surfaces[&s].has("add_chat"));
+    act(&mut app, &mut stand, &s, "add_claktory", json!({"name": "Chat 2", "key": OPS.replace('3', "4"), "chat": true}));
+    let said = stand.surfaces[&s].components.get("add_note").map(|note| note["text"].to_string()).unwrap_or_default();
+    assert!(said.contains("Acme's groups already run on Chat."), "{said}");
+    assert!(doc::add_place(stand.doc("directory", "*"), &OPS.replace('3', "4"), "Two", "boss", HERE).is_err());
+}
+
+#[test]
+fn every_admin_change_carries_the_chat_claktorys_visitors_with_it() {
+    let (mut stand, mut app, s) = with_chat();
+    // Made an admin by an agent's tool.
+    let output = tool(&mut stand, "org_admin", json!({"email": "bo@gmail.com", "admin": true}));
+    assert!(!output.is_error, "{}", output.text);
+    assert_eq!(visitors(&stand), [person("ana@acme.com"), person("bo@gmail.com"), person("matt@acme.com")]);
+    // Removed as admin in the view.
+    act(&mut app, &mut stand, &s, "admin", json!({"email": "bo@gmail.com", "admin": false}));
+    assert_eq!(visitors(&stand), [person("ana@acme.com"), person("matt@acme.com")]);
+    // Removed from the organization.
+    act(&mut app, &mut stand, &s, "remove_person", json!({"email": "ana@acme.com"}));
+    assert_eq!(visitors(&stand), [person("matt@acme.com")]);
+    // A grants publish that changes no admin publishes nothing for the chat Claktory.
+    let before = stand.published.len();
+    let output = tool(&mut stand, "org_agent_access", json!({"agent": "kenji", "piece": "usage", "access": "read"}));
+    assert!(!output.is_error, "{}", output.text);
+    assert_eq!(stand.published.len(), before + 1);
+}
+
+#[test]
+fn diego_a_stray_visitor_on_the_chat_claktory_is_dropped_by_the_next_build() {
+    let (mut stand, _app, _s) = with_chat();
+    let mut held = stand.doc("grants", &chat()).clone();
+    held["grants"].as_array_mut().unwrap().push(json!({"who": person("bo@gmail.com"), "bundle": "visitor", "place": chat(), "by": "x", "at": 1}));
+    stand.put("grants", &chat(), held);
+    // Any grants publish the app makes on the org Claktory builds the chat Claktory's again.
+    let output = tool(&mut stand, "org_agent_access", json!({"agent": "kenji", "piece": "usage", "access": "read"}));
+    assert!(!output.is_error, "{}", output.text);
+    assert_eq!(visitors(&stand), [person("ana@acme.com"), person("matt@acme.com")]);
+    // A whole document put on the chat Claktory keeps exactly the admins too.
+    let version = stand.docs[&("grants".to_owned(), chat())].0;
+    let stray = json!({"grants": [{"who": person("bo@gmail.com"), "bundle": "visitor", "place": chat(), "by": "x", "at": 1}]});
+    let output = tool(&mut stand, "org_put", json!({"topic": "grants", "claktory": "Chat", "version": version, "body": stray}));
+    assert!(!output.is_error, "{}", output.text);
+    assert_eq!(visitors(&stand), [person("ana@acme.com"), person("matt@acme.com")]);
+}
+
+#[test]
+fn whoever_cant_read_the_directory_changes_no_admin() {
+    let (mut stand, _app, _s) = with_chat();
+    let rivet = format!("agent:rivet@claktory.{HERE}");
+    stand.give(&rivet, &["org.grants.read", "org.grants.write"]);
+    stand.as_agent("rivet");
+    let before = stand.published.len();
+    let output = tool(&mut stand, "org_admin", json!({"email": "bo@gmail.com", "admin": true}));
+    assert!(output.is_error && output.text.contains("org.deploy.read"), "{}", output.text);
+    assert_eq!(stand.published.len(), before, "nothing published");
+    // What doesn't touch admins or visitors still goes through.
+    let output = tool(&mut stand, "org_agent_access", json!({"agent": "kenji", "piece": "usage", "access": "read"}));
+    assert!(!output.is_error, "{}", output.text);
+}
+
+#[test]
+fn org_chat_visitors_builds_the_chat_claktorys_grants_afresh() {
+    let mut stand = Stand::new();
+    stand.as_person("matt@acme.com");
+    let output = tool(&mut stand, "org_chat_visitors", json!({}));
+    assert!(output.is_error && output.text.contains("no chat Claktory"), "{}", output.text);
+    // Listed as factoryd's deploy lists it, with no grants yet.
+    let mut directory = stand.doc("directory", "*").clone();
+    directory["places"].as_array_mut().unwrap().push(json!({"id": NEW.to_lowercase(), "name": "Chat", "role": "chat", "addresses": [], "archived": false}));
+    stand.put("directory", "*", directory);
+    let output = tool(&mut stand, "org_chat_visitors", json!({}));
+    assert!(!output.is_error, "{}", output.text);
+    assert_eq!(visitors(&stand), [person("matt@acme.com")]);
+    let output = tool(&mut stand, "org_chat_visitors", json!({}));
+    assert!(output.text.starts_with("Nothing to change"), "{}", output.text);
+}
+
+/// Where a Claktory stands with a document, as factoryd answers it.
+fn stands(claktory: &str, holds: u64, seen_at: Option<i64>, behind: bool) -> PulledClaktory {
+    PulledClaktory { claktory: claktory.into(), holds, seen_at, behind }
+}
+
+#[test]
+fn a_change_that_hasnt_reached_a_claktory_says_so_and_nothing_shows_when_all_have_it() {
+    const BUILD: &str = "0000000000000000000000000000000000000000000000000000000000000004";
+    let mut stand = Stand::new();
+    let mut directory = stand.doc("directory", "*").clone();
+    directory["places"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": BUILD, "name": "Build box", "role": "member", "addresses": [], "archived": false}));
+    stand.put("directory", "*", directory);
+    stand.as_person("matt@acme.com");
+    let now = 1_795_183_320;
+    let people = stand.docs[&("people".to_owned(), "*".to_owned())].0;
+
+    // Every Claktory has it: nothing about it.
+    let all = vec![stands(SALES, people, Some(now - 30), false), stands(BUILD, people, Some(now - 60), false)];
+    stand.pulled.insert(("people".into(), "*".into()), Pulled { current: people, signed_at: now - 3600, every: 600, claktories: all });
+    let (_app, s) = open(&mut stand, json!({}));
+    assert!(!stand.surfaces[&s].has("people_behind_list"));
+    assert!(stand.surfaces[&s].read("/org/people_behind").is_null());
+
+    // Sales last pulled three hours ago; Build box never has.
+    let behind = vec![stands(SALES, people - 1, Some(now - 3 * 3600), true), stands(BUILD, 0, None, true)];
+    stand.pulled.insert(("people".into(), "*".into()), Pulled { current: people, signed_at: now - 3600, every: 600, claktories: behind });
+    let (_app, s) = open(&mut stand, json!({}));
+    let surface = &stand.surfaces[&s];
+    assert!(surface.has("people_behind_list"));
+    assert_eq!(shown(surface, "/org/people_behind", "line"), ["This change hasn't reached Sales", "This change hasn't reached Build box"]);
+    assert_eq!(shown(surface, "/org/people_behind", "when"), ["Last checked in 3 h ago", "Hasn't connected yet"]);
+
+    // Someone who can't see the Claktories isn't told where they stand.
+    stand.give(&person("ana@acme.com"), &["org.people.read"]);
+    stand.as_person("ana@acme.com");
+    let (_app, s) = open(&mut stand, json!({}));
+    assert!(!stand.surfaces[&s].has("people_behind_list"));
+
+    // A Claktory's page says when its own grants haven't reached it, and
+    // only its own.
+    stand.as_person("matt@acme.com");
+    let grants = stand.docs[&("grants".to_owned(), sales())].0;
+    stand.pulled.insert(
+        ("grants".into(), sales()),
+        Pulled {
+            current: grants,
+            signed_at: now - 900,
+            every: 600,
+            claktories: vec![stands(SALES, grants - 1, Some(now - 25 * 60), true), stands(BUILD, 0, None, true)],
+        },
+    );
+    let (_app, s) = open(&mut stand, json!({"claktory": SALES}));
+    let surface = &stand.surfaces[&s];
+    assert!(surface.has("page_behind_list"));
+    assert_eq!(shown(surface, "/org/page_behind", "line"), ["This change hasn't reached Sales"]);
+    assert_eq!(shown(surface, "/org/page_behind", "when"), ["Last checked in 25 min ago"]);
+}
+
+#[test]
+fn how_long_ago_reads_in_words() {
+    let now = 1_000_000;
+    for (seconds, words) in [
+        (0, "just now"),
+        (59, "just now"),
+        (60, "1 min ago"),
+        (3599, "59 min ago"),
+        (3600, "1 h ago"),
+        (23 * 3600, "23 h ago"),
+        (24 * 3600, "1 day ago"),
+        (48 * 3600, "2 days ago"),
+        (-5, "just now"),
+    ] {
+        assert_eq!(view::ago(now, now - seconds), words, "{seconds}");
+    }
+}
+
+// ---- Starting a new Claktory ----
+
+fn note(surface: &Surface, id: &str) -> String {
+    surface.components.get(id).map(|note| note["text"].to_string()).unwrap_or_default()
+}
+
+#[test]
+fn a_person_starts_a_claktory_with_exactly_what_the_form_says() {
+    let mut stand = Stand::new();
+    stand.as_person("matt@acme.com");
+    let (mut app, s) = open(&mut stand, json!({"tab": "claktories"}));
+    let surface = &stand.surfaces[&s];
+    assert!(["deploy_name", "deploy_host", "deploy_size", "deploy_chat", "deploy_claktory"].iter().all(|id| surface.has(id)), "{:?}", surface.reachable());
+    assert_eq!(surface.read("/form/deploy_size"), &json!(["standard"]));
+    act(&mut app, &mut stand, &s, "deploy_claktory", json!({"name": " Support ", "host": " rack-one ", "size": ["large"], "chat": false}));
+    assert_eq!(stand.asked, [("Support".to_owned(), "large".to_owned(), "rack-one".to_owned(), DeployRole::Member)]);
+    let surface = &stand.surfaces[&s];
+    assert_eq!(shown(surface, "/org/deploys", "name"), ["Support"]);
+    assert_eq!(shown(surface, "/org/deploys", "state"), ["Asking its host"]);
+    assert!(!surface.has("deploy_note"), "{}", note(surface, "deploy_note"));
+
+    // The groups' Claktory: only one on its way at a time.
+    act(&mut app, &mut stand, &s, "deploy_claktory", json!({"name": "Chat", "host": "rack-one", "size": ["standard"], "chat": true}));
+    assert_eq!(stand.asked[1], ("Chat".to_owned(), "standard".to_owned(), "rack-one".to_owned(), DeployRole::Chat));
+    let surface = &stand.surfaces[&s];
+    assert!(!surface.has("deploy_chat"), "a chat Claktory is on its way");
+    assert!(shown(surface, "/org/deploys", "line")[0].contains("Acme's groups"), "{:?}", shown(surface, "/org/deploys", "line"));
+    assert!(stand.published.is_empty(), "starting one publishes nothing itself: {:?}", stand.published);
+}
+
+#[test]
+fn a_refused_start_says_why_under_the_form() {
+    let mut stand = Stand::new();
+    stand.as_person("matt@acme.com");
+    let (mut app, s) = open(&mut stand, json!({"tab": "claktories"}));
+    act(&mut app, &mut stand, &s, "deploy_claktory", json!({"name": "Support", "host": "rack-two", "size": ["standard"], "chat": false}));
+    assert!(note(&stand.surfaces[&s], "deploy_note").contains("rack-two isn't one of this Claktory's hosts."));
+    act(&mut app, &mut stand, &s, "deploy_claktory", json!({"name": "Support", "host": "rack-one", "size": ["huge"], "chat": false}));
+    assert!(note(&stand.surfaces[&s], "deploy_note").contains("isn't a size"));
+    assert!(stand.asked.is_empty());
+    assert!(!stand.surfaces[&s].has("add_note"), "the note is the form's own");
+}
+
+#[test]
+fn starting_one_is_only_for_who_may_deploy() {
+    let mut stand = Stand::new();
+    stand.give(&person("ana@acme.com"), &["org.deploy.read"]);
+    stand.deploys = vec![Deploying { id: "d1".into(), name: "Support".into(), host: "rack-one".into(), role: DeployRole::Member, state: DeployState::Started, why: String::new(), at: 1 }];
+    stand.as_person("ana@acme.com");
+    let (mut app, s) = open(&mut stand, json!({"tab": "claktories"}));
+    let surface = &stand.surfaces[&s];
+    assert!(!surface.has("deploy_claktory") && !surface.has("deploy_name"), "{:?}", surface.reachable());
+    assert_eq!(shown(surface, "/org/deploys", "state"), ["Starting"], "seen, not started");
+    act(&mut app, &mut stand, &s, "deploy_claktory", json!({"name": "Ops 2", "host": "rack-one", "size": ["standard"], "chat": false}));
+    assert!(stand.asked.is_empty(), "refused where it's checked, not only hidden");
+
+    // No tool starts one: an agent with the grant has no way in.
+    let tools: Vec<String> = include_str!("../manifest.toml").lines().filter_map(|line| line.strip_prefix("name = ")).map(|name| name.trim_matches('"').to_owned()).collect();
+    assert!(!tools.iter().any(|tool| tool.contains("deploy")), "{tools:?}");
+    let rivet = format!("agent:rivet@claktory.{HERE}");
+    stand.give(&rivet, &["org.deploy.read", "org.deploy.write"]);
+    stand.as_agent("rivet");
+    let output = tool(&mut stand, "org_deploy", json!({"name": "Ops 2", "host": "rack-one", "size": "standard"}));
+    assert!(output.is_error, "{}", output.text);
+    assert!(stand.asked.is_empty());
+}
+
+#[test]
+fn each_deploy_shows_where_it_is() {
+    let mut stand = Stand::new();
+    stand.as_person("matt@acme.com");
+    let one = |id: &str, state, why: &str| Deploying { id: id.into(), name: id.to_uppercase(), host: "rack-one".into(), role: DeployRole::Member, state, why: why.into(), at: 1_795_183_320 - 600 };
+    stand.deploys = vec![
+        one("a", DeployState::Asking, ""),
+        one("s", DeployState::Started, ""),
+        one("j", DeployState::Joined, ""),
+        one("f", DeployState::Failed, "the image didn't load"),
+    ];
+    let (_app, s) = open(&mut stand, json!({"tab": "claktories"}));
+    let surface = &stand.surfaces[&s];
+    assert_eq!(shown(surface, "/org/deploys", "state"), ["Asking its host", "Starting", "Joined"]);
+    assert_eq!(shown(surface, "/org/deploys_failed", "state"), ["Didn't start"]);
+    assert_eq!(shown(surface, "/org/deploys_failed", "line"), ["On rack-one · 10 min ago · the image didn't load"]);
+    assert_eq!(surface.components["deploys_failed_state"]["tone"], "danger");
+    assert!(surface.has("deploys_list") && surface.has("deploys_failed_list"));
 }

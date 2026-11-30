@@ -18,6 +18,7 @@ pub mod browser;
 pub mod browser_runner;
 pub mod browser_host;
 mod calls;
+pub mod capabilities;
 mod card_actions;
 mod card_text;
 mod command_cards;
@@ -25,6 +26,7 @@ mod catalog;
 pub mod channel;
 mod characters;
 mod chats;
+mod code_sightings;
 pub mod cli;
 mod commands;
 pub mod computers;
@@ -37,6 +39,9 @@ mod decisions;
 mod delivery;
 pub mod diagnostics;
 pub mod disk;
+#[cfg(unix)]
+#[doc(hidden)]
+pub mod docker;
 #[doc(hidden)]
 pub mod dm_device;
 mod dm_hello;
@@ -61,6 +66,7 @@ mod given_up;
 pub mod held;
 pub mod feed;
 pub mod grants;
+mod heavy;
 pub mod home;
 mod idle;
 mod ink;
@@ -103,6 +109,7 @@ pub mod pipes;
 mod presentation;
 mod project_groups;
 mod previews;
+mod programs;
 mod proposal_grants;
 mod proposals;
 pub mod protected;
@@ -119,10 +126,13 @@ mod rivet_reach;
 pub mod rooms;
 mod runner;
 mod runs;
+pub mod sandbox;
 mod views;
 #[cfg(test)]
 mod straddle;
 mod seals;
+pub mod seats;
+pub mod sign_in_origins;
 mod shortcuts;
 mod service;
 mod sketch;
@@ -160,6 +170,8 @@ pub use account::anchor::anchor_for_tests as anchor_account_for_tests;
 pub use account::backend_key_for_tests as account_backend_key_for_tests;
 #[cfg(feature = "test-hooks")]
 pub use account::ring_bell_for_tests as ring_account_bell_for_tests;
+#[cfg(feature = "test-hooks")]
+pub use account::set_problem_for_tests as set_account_problem_for_tests;
 #[cfg(feature = "test-hooks")]
 pub use account::age_sign_in_for_tests as age_account_sign_in_for_tests;
 #[cfg(feature = "test-hooks")]

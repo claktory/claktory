@@ -22,6 +22,8 @@ import 'forms.dart' show rivetIn;
 import 'identity.dart';
 import 'mobile/metrics.dart';
 import 'mobile/navigation.dart' show PhoneRoutesScope;
+import 'open_place.dart' show OpenEntry, openTarget;
+import 'pipes.dart' show openPipeAt;
 import 'paced.dart' show PreviewBox;
 import 'layout.dart';
 import 'loopback_forward.dart' show openLink;
@@ -203,6 +205,12 @@ int? _int(Object? value) => value is int ? value : null;
 
 /// The views, by tool name.
 final Map<String, ToolView> toolViews = {
+  'agents_search_conversation': ToolView(
+    icon: 'search',
+    line: (context, call) => const _Trailing('Conversation matches'),
+    body: _conversationMatches,
+    applies: (call) => _list(call.details['matches']).isNotEmpty,
+  ),
   'agents_send': ToolView(
     icon: 'send',
     line: (context, call) => _SendLine(call),
@@ -2004,6 +2012,46 @@ class _FileLine extends StatelessWidget {
       ],
     );
   }
+}
+
+Widget? _conversationMatches(BuildContext context, ToolCallInfo call) {
+  final target = _map(call.rawDetails['target']);
+  final id = _string(target['id']);
+  final kind = target['kind'];
+  if (id.isEmpty || (kind != 'agent' && kind != 'pipe')) return null;
+  final matches = _list(call.details['matches']).map(_map);
+  final rows = <Widget>[];
+  for (final hit in matches) {
+    final seq = _int(hit['seq']);
+    if (seq == null || seq <= 0) continue;
+    rows.add(
+      Padding(
+        padding: const EdgeInsets.only(bottom: Space.s),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _Link(
+              text: 'Open match #$seq',
+              onTap: () {
+                if (kind == 'agent') {
+                  openTarget(context, OpenEntry(id, seq));
+                } else {
+                  final pipe = AppScope.of(context).workspace.workspace.pipes
+                      .where((pipe) => pipe.id == id)
+                      .firstOrNull;
+                  if (pipe != null) openPipeAt(context, pipe, seq);
+                }
+              },
+            ),
+            Text(_string(hit['excerpt'])),
+          ],
+        ),
+      ),
+    );
+  }
+  return rows.isEmpty
+      ? null
+      : Column(crossAxisAlignment: CrossAxisAlignment.start, children: rows);
 }
 
 /// The tool an agent opens its own browser with, for the person to watch.

@@ -40,30 +40,48 @@ fn set_up(root: &Path) -> bool {
 }
 
 /// The profile: everything allowed but the container tool's services and
-/// `root`. The path is quoted, so a folder named `") (allow default` can't
-/// break out.
+/// `root`.
 ///
 /// macOS runs no set-uid program inside a sandbox, so `ps` and `top` would
 /// fail under it: those two exact paths start outside it. Neither starts
 /// another program or writes anything, and what they show a command under
 /// the profile already reads through sysctl. Nothing else does: `crontab`
-/// would leave a job that runs outside it, and `login` a shell.
+/// would leave a job that runs outside it, and `login` a shell. Only here,
+/// never in the rules a contained command's profile carries.
 pub(crate) fn profile(root: &Path) -> String {
-    let root = root.to_string_lossy();
     format!(
         "(version 1)
 (allow default)
-; Claktory's browser: Apple's container tool and its folder are Claktory's alone.
+{}; Set-uid, so never run inside a sandbox: these two alone start outside it.
+(allow process-exec (literal \"/bin/ps\") (with no-sandbox))
+(allow process-exec (literal \"/usr/bin/top\") (with no-sandbox))
+",
+        rules(root)
+    )
+}
+
+/// The rules that keep a command from the container tool's services and
+/// `root`, for this profile and for the one agents' contained commands run
+/// under. The path is quoted, so a folder named `") (allow default` can't
+/// break out.
+pub(crate) fn rules(root: &Path) -> String {
+    let root = root.to_string_lossy();
+    format!(
+        "; Claktory's browser: Apple's container tool and its folder are Claktory's alone.
 (deny mach-lookup (global-name-prefix \"com.apple.container.\"))
 (deny file-read* file-write* (subpath {quoted}))
 (deny network-outbound (remote unix-socket (path-regex {regex})))
-; Set-uid, so never run inside a sandbox: these two alone start outside it.
-(allow process-exec (literal \"/bin/ps\") (with no-sandbox))
-(allow process-exec (literal \"/usr/bin/top\") (with no-sandbox))
 ",
         quoted = string(&root),
         regex = string(&format!("^{}/", literal_regex(&root))),
     )
+}
+
+/// The container tool's folder, canonical, once Claktory's browser is set
+/// up on this Mac: what agents' commands are kept from.
+pub(crate) fn set_up_root() -> Option<PathBuf> {
+    let root = data_root().filter(|root| cfg!(target_os = "macos") && set_up(root))?;
+    Some(std::fs::canonicalize(&root).unwrap_or(root))
 }
 
 /// `text` in quotes, with `\` and `"` escaped.
@@ -200,6 +218,8 @@ mod tests {
         assert!(profile.contains("\n(allow process-exec (literal \"/bin/ps\") (with no-sandbox))\n"), "{profile}");
         assert!(profile.contains("\n(allow process-exec (literal \"/usr/bin/top\") (with no-sandbox))\n"), "{profile}");
         assert_eq!(profile.matches("no-sandbox").count(), 2, "{profile}");
+        let rules = rules(Path::new("/Users/a/Library/Application Support/com.apple.container"));
+        assert!(!rules.contains("no-sandbox"), "a contained command's profile carries these: {rules}");
     }
 
     #[test]

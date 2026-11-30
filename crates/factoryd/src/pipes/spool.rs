@@ -27,6 +27,9 @@ pub(crate) fn read_own(path: &Path, most: u64) -> Result<Vec<u8>, String> {
             format!("Can't read {}: {error}", path.display())
         }
     })?;
+    if crate::sandbox::is_a_key(&file) {
+        return Err(format!("{} is one of Claktory's keys: no agent reads it.", path.display()));
+    }
     let meta = file.metadata().map_err(|error| format!("Can't read {}: {error}", path.display()))?;
     if !meta.file_type().is_file() {
         return Err(format!("{} isn't a file.", path.display()));

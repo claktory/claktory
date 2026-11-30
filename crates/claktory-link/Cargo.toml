@@ -13,4 +13,5 @@ hpke-rs = { version = "=0.7.0", features = ["libcrux"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+url = "2"
 zeroize = { version = "1.9", features = ["serde"] }

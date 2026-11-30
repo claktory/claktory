@@ -202,6 +202,14 @@ ALTER TABLE asks ADD COLUMN choices TEXT;
 ALTER TABLE asks ADD COLUMN choice TEXT NOT NULL DEFAULT '';
 ";
 
+/// The migration that kept why a question closed as 'cleared' (its
+/// agent's conversation cleared or gone back, or the agent it would clear
+/// deleted: `Closed`), for Needs you's history; '' for every other state,
+/// and for those closed before.
+pub(crate) const CLOSED: &str = "
+ALTER TABLE asks ADD COLUMN closed TEXT NOT NULL DEFAULT '';
+";
+
 /// A question's choices: at least, at most, and the longest one, in
 /// characters.
 const MIN_CHOICES: usize = 2;
@@ -387,6 +395,8 @@ impl Extension for Ask {
             tools.insert(2, super::tool(REPLY_TOOL, "Answer in a request", REPLY_ABOUT, reply_parameters, super::typed_handler(factory, agent, reply)));
             tools.push(crate::notify::tool::tool(factory, agent));
         }
+        tools.extend(crate::capabilities::asking::tool(factory, agent));
+        tools.extend(crate::extensions::docker::asking::tool(factory, agent));
         // Asking for Claktory's browser, which only the person turns on.
         tools.extend(crate::errands::turn_on::tool(factory, agent));
         tools
@@ -550,6 +560,11 @@ fn ask(factory: &Arc<Factory>, agent: &str, args: AskArgs) -> Result<ToolResult,
             ));
         }
     };
+    // An open checklist shows it on its item at once, as it shows every
+    // later change to it.
+    if let Some((whose, _)) = item.rsplit_once('#') {
+        factory.refresh_view(whose);
+    }
     if !review.is_empty() {
         // Its file is watched as a pane's is (`annotations::monitor`).
         factory.wake_loops();
@@ -619,7 +634,7 @@ fn ask_to_run(factory: &Arc<Factory>, agent: &str, args: AskArgs, title: &str, b
     let cwd = args.cwd.as_deref().map(str::trim).filter(|cwd| !cwd.is_empty()).map_or(folder, std::path::PathBuf::from);
     let prepared = match &there {
         Some(there) => crate::command_cards::prepare_there(command, &cwd, args.timeout, there),
-        None => crate::command_cards::prepare(command, &cwd, args.timeout),
+        None => crate::command_cards::prepare(factory, agent, command, &cwd, args.timeout),
     }
     .map_err(|why| format!("{why} Nothing was asked."))?;
     let action = serde_json::to_string(&crate::card_actions::Action::Execute(Box::new(prepared.clone())))
@@ -1217,12 +1232,13 @@ pub(crate) fn forget(store: &Store, agent: &str) -> rusqlite::Result<()> {
 
 /// The agent's conversation was cleared: its waiting questions can't be
 /// seen any more, so they're closed as cleared (shown as dismissed, but
-/// not by the person, so Needs you's history leaves them out), and don't
-/// count against new ones.
+/// not by the person; Needs you's history lists them withdrawn, saying
+/// why), and don't count against new ones.
 pub(crate) fn cleared(store: &Store, agent: &str) -> rusqlite::Result<()> {
-    store
-        .db()
-        .execute("UPDATE asks SET state = 'cleared', decided = ?2 WHERE agent = ?1 AND state = 'pending'", params![agent, now_ms()])?;
+    store.db().execute(
+        "UPDATE asks SET state = 'cleared', decided = ?2, closed = ?3 WHERE agent = ?1 AND state = 'pending'",
+        params![agent, now_ms(), Closed::Cleared.as_str()],
+    )?;
     Ok(())
 }
 
@@ -1230,9 +1246,41 @@ pub(crate) fn cleared(store: &Store, agent: &str) -> rusqlite::Result<()> {
 /// questions asked since then close as /clear's do. How many.
 pub(crate) fn cleared_since(store: &Store, agent: &str, since: i64) -> rusqlite::Result<usize> {
     store.db().execute(
-        "UPDATE asks SET state = 'cleared', decided = ?3 WHERE agent = ?1 AND state = 'pending' AND created >= ?2",
-        params![agent, since, now_ms()],
+        "UPDATE asks SET state = 'cleared', decided = ?3, closed = ?4 WHERE agent = ?1 AND state = 'pending' AND created >= ?2",
+        params![agent, since, now_ms(), Closed::WentBack.as_str()],
     )
+}
+
+/// Why a question closed as 'cleared', kept in `asks.closed` for Needs
+/// you's history: none, '', for those closed before it was kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Closed {
+    /// Its agent's conversation was cleared.
+    Cleared,
+    /// Its agent's conversation went back to before it was asked.
+    WentBack,
+    /// It asked to clear an agent's conversation, and that agent was deleted.
+    TargetDeleted,
+    /// Its agent asked again, and the newer card took its place (Rivet's
+    /// request for an app's access, `crate::apps::access`).
+    Replaced,
+}
+
+impl Closed {
+    /// As kept in `closed`, here and in the other cards /clear closes
+    /// (`crate::needs_you::CLOSED`).
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Closed::Cleared => "cleared",
+            Closed::WentBack => "went_back",
+            Closed::TargetDeleted => "target_deleted",
+            Closed::Replaced => "replaced",
+        }
+    }
+
+    pub(crate) fn of(kept: &str) -> Option<Closed> {
+        [Closed::Cleared, Closed::WentBack, Closed::TargetDeleted, Closed::Replaced].into_iter().find(|closed| closed.as_str() == kept)
+    }
 }
 
 /// What approving the card an answer is for would make
@@ -1529,6 +1577,9 @@ async fn answer_card(factory: &Arc<Factory>, request: &v1::AnswerAsk, device: &s
     let acting = !ask.action.is_empty() && !dismiss && !request.reply;
     if acting {
         crate::card_actions::check(factory, &ask.action).map_err(RequestError::Ask)?;
+        if let Some(command) = &execute {
+            crate::command_cards::programs_unchanged(factory, agent, command).map_err(RequestError::Ask)?;
+        }
     }
     // Filled before the card is kept, so a code that isn't one leaves it
     // waiting; a fill that didn't take ends it all the same, saying why.
@@ -1970,7 +2021,10 @@ pub(crate) fn target_deleted(factory: &Arc<Factory>, target: &str) {
         let mut closed = Vec::new();
         for (asker, ask) in asked {
             let claimed =
-                db.execute("UPDATE asks SET state = 'cleared', decided = ?2 WHERE id = ?1 AND state = 'pending'", params![ask.id, now_ms()])?;
+                db.execute(
+                "UPDATE asks SET state = 'cleared', decided = ?2, closed = ?3 WHERE id = ?1 AND state = 'pending'",
+                params![ask.id, now_ms(), Closed::TargetDeleted.as_str()],
+            )?;
             if claimed == 1 {
                 closed.push((asker, ask));
             }

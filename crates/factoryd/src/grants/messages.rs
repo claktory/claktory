@@ -67,6 +67,8 @@ pub fn permission_of(body: &Body) -> Permission {
         Body::AddComputer(add) if add.computer_id.is_empty() && add.role() == factory_protocol::v1::ComputerRole::Host => {
             Permission::Org(super::OrgPiece::Deploy, super::Access::Write)
         }
+        // Checked again, by its kind, where it's decided.
+        Body::DecideOrgRequest(request) => crate::org::requests::needs_for(&request.id),
         // The connection itself: its hello, whether it's in use, its zoom.
         Body::Hello(_)
         | Body::LinkRequest(_)
@@ -155,13 +157,16 @@ pub fn permission_of(body: &Body) -> Permission {
         | Body::SetVaultLockedMode(_)
         | Body::CreateVault(_)
         | Body::SetAgentContained(_)
+        | Body::SetCommandContainment(_)
         // The computers its agents run on, and where each runs: the
         // machines it's made of, as moving it is.
         | Body::AddComputer(_)
         | Body::JoinComputerOverSsh(_)
         | Body::RemoveComputer(_)
+        | Body::SetComputerHeavySlots(_)
         | Body::PlaceAgent(_)
         | Body::DecideComputerRequest(_)
+        | Body::DecideOrgCreate(_)
         // The browser on the Mac itself: set up on the machine it runs on.
         | Body::SetUpMacBrowser(_)
         | Body::CancelMacBrowserSetup(_)
@@ -180,8 +185,10 @@ pub fn permission_of(body: &Body) -> Permission {
         | Body::DismissProtectedPlace(_)
         | Body::RestoreSettings(_) => Permission::Custody,
         Body::UpdateSettings(update) => settings_permission(update),
-        // Everything else an owner does.
+        // Everything else an owner does, and an agent's own Homebrew run,
+        // which the broker checks.
         Body::ListDeviceActivity(_)
+        | Body::BrokerRun(_)
         | Body::CreateProject(_)
         | Body::CreateAgent(_)
         | Body::UpdateAgent(_)
@@ -205,6 +212,7 @@ pub fn permission_of(body: &Body) -> Permission {
         | Body::SetFolderCollapsed(_)
         | Body::SetHighlights(_)
         | Body::StopTask(_)
+        | Body::PrioritizeTask(_)
         | Body::ChangeMonitor(_)
         | Body::FetchApp(_)
         | Body::ListFolders(_)
@@ -422,6 +430,7 @@ fn settings_permission(update: &factory_protocol::v1::UpdateSettings) -> Permiss
         resource_alert_agents,
         signup_email: _,
         open_filling_window: _,
+        heavy_slots,
     } = update;
     let own_relay = |relay: &str| !relay.trim().is_empty();
     let custody = name.is_some()
@@ -436,7 +445,8 @@ fn settings_permission(update: &factory_protocol::v1::UpdateSettings) -> Permiss
         || vault_unlock_minutes.is_some()
         || when_app_quits.is_some()
         || resource_alerts_to_admins.is_some()
-        || resource_alert_agents.is_some();
+        || resource_alert_agents.is_some()
+        || heavy_slots.is_some();
     if custody { Permission::Custody } else { Permission::Use }
 }
 

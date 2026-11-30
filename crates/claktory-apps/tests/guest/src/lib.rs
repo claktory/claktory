@@ -31,6 +31,9 @@
 //! - org-waiting, org-agents, org-release, org-decide <id> <approve>.
 //! - org-door: "none", "claiming", "open <accepted> <at or never> <notice>|…"
 //!   or "claimed <at>"; org-set-door <grant>: "set".
+//! - org-pulled <topic> <scope>: "<current> <signed-at> <every>" and a line
+//!   "<claktory> <holds> <seen-at or never> <behind|fine>" for each, or
+//!   "none".
 //!
 //! Errors read "not-granted: <why>", "no-driver", "not-here",
 //! "locked", "invalid: <why>", "stale <version>" or "failed: <why>".
@@ -269,6 +272,18 @@ fn organization(tool: &str, args: &str) -> ToolResult {
         },
         "org-set-door" => match org::set_door_grant(args) {
             Ok(()) => ok("set"),
+            Err(error) => said(error),
+        },
+        "org-pulled" => match org::pulled(word(0), word(1)) {
+            Ok(Some(list)) => {
+                let mut lines = vec![format!("{} {} {}", list.current, list.signed_at, list.every)];
+                lines.extend(list.claktories.iter().map(|pulled| {
+                    let seen = pulled.seen_at.map_or("never".into(), |at| at.to_string());
+                    format!("{} {} {seen} {}", pulled.claktory, pulled.holds, if pulled.behind { "behind" } else { "fine" })
+                }));
+                ok(lines.join("\n"))
+            }
+            Ok(None) => ok("none"),
             Err(error) => said(error),
         },
         "org-release" => match org::release() {

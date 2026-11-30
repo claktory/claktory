@@ -103,7 +103,7 @@ Every file is written whole or not at all: a copy beside it, flushed, then moved
 | `factory/device` | openVideo | Done: the video viewer's Open in another app, for a video on this PC's own Claktory. Only a video file (mp4, m4v, mov) on a local drive, never a folder or a symlink, opens (`core/media.cpp`, `video_opener.cpp`), in the person's default player |
 | `factory/device` | shareFiles, defaultBrowser | Not implemented: R1 saves to Downloads; only Safari needs defaultBrowser |
 | `factory/window` | drag, zoom, band, devMark, pickFolder, pickFiles, takeFiles; back: filesOver, filesDropped | Done (`window_channel.cpp`, `file_dialogs.cpp`, `drop_target.cpp`) |
-| `factory/window/caption` | titleBar, buttons, minimize, close; back: caption | Experiment, with `CLAKTORY_TITLE_BAR=integrated` (`window_channel.cpp`, `title_bar.cpp`) |
+| `factory/window/caption` | titleBar, buttons, minimize, close; back: caption | Done (`window_channel.cpp`, `title_bar.cpp`); `CLAKTORY_TITLE_BAR=system` keeps Windows' own title bar |
 | `factory/notifications` | listen, post, permission, ask, openSettings; back: using, clicked | Done (`notifications_channel.cpp`, `toast_activator.cpp`): toasts, and their clicks, the app running or not |
 | `factory/sight` | state, seen; back: sight | Done (`sight_channel.cpp`, `presence.cpp`): not shown while minimized, on another desktop, locked or with the display off (Windows tells no covering); reduceMotion is Animation effects off |
 | `factory/network` | events: satisfied, interfaces, expensive (metered), constrained (over its limit), network | Done (`network_channel.cpp`) |
@@ -124,13 +124,7 @@ can't do (windows.md: truthful unsupported states).
 
 ## Title bar
 
-For now, the window keeps Windows' own title bar. It's colored with the app's sidebar,
-text and hairline colors, dark or light as Windows is set (Windows 11; Windows 10 keeps
-its own colors). The app's 44 px band sits below it and also drags the window (`drag`,
-with Snap) and maximizes it on a double-click (`zoom`).
-
-docs/IDENTITY.md wants no empty band above the header bars. With
-`CLAKTORY_TITLE_BAR=integrated` (an experiment, off unless set), the title bar is drawn
+docs/IDENTITY.md wants no empty band above the header bars, so the title bar is drawn
 into the window (`title_bar.h`): Windows' own goes, the app's band reaches the very top,
 and the app draws the caption buttons at its right, telling the runner where
 (`buttons` on `factory/window/caption`). The runner answers Windows for them as for its own (`HTMINBUTTON`,
@@ -142,6 +136,11 @@ Alt+Space open Windows' window menu, which Esc closes fully: Windows' own keyboa
 would leave the window in a menu mode nothing shows, where keys go to the menu and
 Minimize and Close are dropped, so the runner opens the menu itself and Alt or F10 alone
 does nothing.
+
+With `CLAKTORY_TITLE_BAR=system` the window keeps Windows' own title bar instead, colored
+with the app's sidebar, text and hairline colors, dark or light as Windows is set (Windows
+11; Windows 10 keeps its own colors), and the app's 44 px band sits below it, dragging the
+window (`drag`, with Snap) and maximizing it on a double-click (`zoom`).
 
 DWM's own buttons in a frame extended over the band were tried first: they look and snap
 as Windows' own while restored, but DWM places them at the window's top, which hangs past

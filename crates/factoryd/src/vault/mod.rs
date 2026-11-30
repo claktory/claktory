@@ -25,6 +25,7 @@ pub(crate) mod generate;
 pub(crate) mod given_up;
 pub mod handoff;
 pub(crate) mod held_codes;
+pub(crate) mod held_seats;
 pub(crate) mod import;
 pub mod logins;
 pub mod memory;
@@ -2150,9 +2151,7 @@ mod tests {
     const CHEAP: &str = "argon2id m=1024 t=1 p=1";
 
     pub(super) fn temp() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("vault-test-{}", crypto::hex(&crypto::random::<8>())));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
+        crate::test_dir::create(&std::env::temp_dir())
     }
 
     pub(super) fn vault(dir: &Path) -> Vault {

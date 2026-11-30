@@ -70,8 +70,9 @@ noq-udp = { path = "vendor/noq-udp" }
 # fix, keeping the ping floor (or iroh-relay's own) if it still has 0.5 s.
 iroh = { path = "vendor/iroh" }
 # iroh-relay, Claktory's copy of 1.5.0 (vendor/README.md): a hook where the
-# server forwards a packet, for claktory-relay's rule (#450). Server code
-# only: the client side, which factoryd builds, is crates.io's as it is.
+# server forwards a packet, for claktory-relay's rule (#450), and a client
+# Authorization header made from the endpoint's key at each connection, for
+# an organization's door. Shared with app/rust.
 iroh-relay = { path = "vendor/iroh-relay" }
 # netwatch (iroh's UDP sockets and network monitor), Claktory's copy of
 # 0.20.2 (vendor/README.md), shared with app/rust: a socket whose rebind

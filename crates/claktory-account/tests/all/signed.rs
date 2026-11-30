@@ -85,6 +85,7 @@ async fn a_check_in_updates_what_the_service_knows_and_names_the_epoch() {
             periods_ignored: 0,
             recovery_key: None,
             authorizations_waiting: Vec::new(),
+            web_waiting: Vec::new(),
             moves_waiting: Vec::new(),
             removed_device_keys: Vec::new(),
             removed_cursor: None,

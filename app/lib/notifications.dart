@@ -72,6 +72,7 @@ class NotificationTarget {
     this.deviceId = '',
     this.kind = '',
     this.alertId = '',
+    this.accountApprovalId = '',
   });
 
   /// [Claktory] by [claktoryId].
@@ -94,6 +95,11 @@ class NotificationTarget {
   /// reads it; its agent at [seq] once it's read already.
   final String alertId;
 
+  /// Something on the account page waiting for a device's approval
+  /// (Notify.account_approval_id): Needs you, at its card, where it's
+  /// allowed, never the notification itself.
+  final String accountApprovalId;
+
   Map<String, Object> toMap() => {
     'claktory': claktory,
     'agentId': agentId,
@@ -103,6 +109,7 @@ class NotificationTarget {
     'deviceId': deviceId,
     'kind': kind,
     'alertId': alertId,
+    'accountApprovalId': accountApprovalId,
   };
 
   static NotificationTarget? fromMap(Object? map) {
@@ -118,6 +125,7 @@ class NotificationTarget {
       deviceId: text('deviceId'),
       kind: text('kind'),
       alertId: text('alertId'),
+      accountApprovalId: text('accountApprovalId'),
     );
   }
 }
@@ -240,6 +248,7 @@ class ClaktoryNotifications {
                 ? 'needs_you'
                 : '',
             alertId: notify.alertId,
+            accountApprovalId: notify.accountApprovalId,
           ),
         ),
       ),
@@ -268,6 +277,10 @@ class ClaktoryNotifications {
 
     if (target.deviceId.isNotEmpty) {
       needsYou(NeedsYouItem.device(target.deviceId).key);
+      return;
+    }
+    if (target.accountApprovalId.isNotEmpty) {
+      needsYou(NeedsYouItem.accountPage(target.accountApprovalId).key);
       return;
     }
     // An alert waiting in Needs you: there, at it. Read already

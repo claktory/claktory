@@ -156,6 +156,7 @@ const ALLOWED: &[&str] = &[
 
 /// Judges one of the host's CDP messages for a driven Chrome, with the
 /// lease live now or none, and no file staged for an upload.
+#[cfg(test)]
 pub(crate) fn judge(message: &[u8], leased: bool) -> Verdict {
     judge_with_uploads(message, leased, &|_| false)
 }

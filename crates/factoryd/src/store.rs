@@ -88,7 +88,7 @@ CREATE TABLE show_all (project TEXT PRIMARY KEY);
 /// Changes to the schema since `SCHEMA`, in order: database version n+1 has
 /// the first n+1 of them. Older backends (after a rollback) ignore tables they
 /// don't know.
-const MIGRATIONS: [&str; 185] = [
+const MIGRATIONS: [&str; 205] = [
     "
 -- Agents with a run that finished or failed since the person last opened them.
 CREATE TABLE unseen (agent TEXT PRIMARY KEY);
@@ -359,6 +359,26 @@ ALTER TABLE tasks ADD COLUMN deadline INTEGER;
     crate::vault::saved::TRIES,
     crate::browser_switches::STOPS,
     crate::extensions::checklist::CHAINS,
+    crate::sandbox::SCHEMA,
+    crate::notify::alerts::CONTAINMENT,
+    crate::notify::alerts::CONTAINMENT_NOTICE,
+    crate::sandbox::BEFORE_DEFAULT,
+    crate::capabilities::SCHEMA,
+    crate::extensions::docker::GRANTS,
+    crate::computers::org_create::SCHEMA,
+    crate::org::requests::SCHEMA,
+    crate::org::bootstrap::CHAT,
+    crate::org::chat::SCHEMA,
+    crate::extensions::ask::CLOSED,
+    crate::needs_you::CLOSED,
+    crate::feed::up::SCHEMA,
+    crate::sign_in_origins::SCHEMA,
+    crate::seats::org::SCHEMA,
+    crate::org::deploy::SCHEMA,
+    crate::seats::member::SCHEMA,
+    crate::extensions::resources::series::SCHEMA,
+    crate::heavy::TASKS_HEAVY,
+    crate::heavy::COMPUTERS_HEAVY,
 ];
 
 /// The database held (`Store::db`).
@@ -752,9 +772,28 @@ impl Store {
         Ok(runs)
     }
 
-    pub(crate) fn start_task(&self, agent: &str, task: &Task, origin: Option<&crate::activity::origin::Origin>) -> Result<(), rusqlite::Error> {
+    /// Records a task as it starts; a heavy job that waited for a build
+    /// slot (recorded with pid 0) is recorded again as it gets one and
+    /// starts, with its pid and the line it waited in (`heavy`).
+    pub(crate) fn start_task(
+        &self,
+        agent: &str,
+        task: &Task,
+        origin: Option<&crate::activity::origin::Origin>,
+        heavy: Option<factory_agent::tools::slots::Lane>,
+    ) -> Result<(), rusqlite::Error> {
+        let heavy = heavy.map(crate::heavy::lane_name);
+        if task.pid != 0 {
+            let waited = self.db().execute(
+                "UPDATE tasks SET pid = ?1, started = ?2, heavy = ?3 WHERE agent = ?4 AND task = ?5 AND pid = 0 AND ended IS NULL",
+                params![task.pid, now_ms(), heavy, agent, task.id],
+            )?;
+            if waited > 0 {
+                return Ok(());
+            }
+        }
         self.db().execute(
-            "INSERT INTO tasks (agent, task, command, pid, log, started, folder, origin, deadline) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO tasks (agent, task, command, pid, log, started, folder, origin, deadline, heavy) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 agent,
                 task.id,
@@ -764,10 +803,19 @@ impl Store {
                 now_ms(),
                 task.folder.to_string_lossy(),
                 origin.map(crate::activity::origin::Origin::to_json),
-                (task.deadline > 0).then(|| i64::try_from(task.deadline).unwrap_or(i64::MAX))
+                (task.deadline > 0).then(|| i64::try_from(task.deadline).unwrap_or(i64::MAX)),
+                heavy
             ],
         )?;
         Ok(())
+    }
+
+    /// The running tasks that hold a build slot, with the line each waited
+    /// in.
+    pub(crate) fn heavy_tasks(&self) -> Result<Vec<(String, String, factory_agent::tools::slots::Lane)>, rusqlite::Error> {
+        let rows: Vec<(String, String, String)> =
+            query(&self.db(), "SELECT agent, task, heavy FROM tasks WHERE ended IS NULL AND heavy IS NOT NULL", [], row3)?;
+        Ok(rows.into_iter().filter_map(|(agent, task, lane)| Some((agent, task, crate::heavy::lane_named(&lane)?))).collect())
     }
 
     /// The device the run that started `agent`'s task was asked from.

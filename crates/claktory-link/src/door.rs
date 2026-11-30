@@ -76,6 +76,41 @@ const REQUEST_LABEL: &[u8] = b"claktory door request v1\n";
 const REACH_LABEL: &[u8] = b"claktory door reach v1\n";
 /// What the organization's signature on a device's places covers first.
 pub const PLACES_LABEL: &[u8] = b"claktory places v1\n";
+/// What a member's statement on relay connect covers first (06 §C, S-1b),
+/// before the relay URL, the organization's key and the time, each on a
+/// line of its own.
+const MEMBER_LABEL: &[u8] = b"claktory door member v1\n";
+/// The `Authorization` scheme of a member's statement.
+pub const MEMBER_SCHEME: &str = "Claktory-Org";
+
+/// What a member's statements to `relay` (as written) for `org` say, apart
+/// from when: the same for every statement it makes there, and different
+/// for any other relay or organization. The relay config's tag, so one
+/// built again unchanged is the same config.
+pub fn member_tag(relay: &str, org: &Key) -> String {
+    format!("{MEMBER_SCHEME} {} {relay}", org.b64())
+}
+
+/// Whether an organization's Claktories and devices may use the relay at
+/// `relay`: over https, or over plain http only to an IP address of this
+/// machine itself written as one (127.0.0.0/8, ::1), since that never
+/// leaves it and a statement made for it holds for no other relay. Never
+/// to a name (localhost included), an IPv4-mapped address, 0.0.0.0 or
+/// [::], nor at a URL naming a user. factoryd and the app both ask this.
+pub fn org_relay_allowed(relay: &url::Url) -> bool {
+    if !relay.username().is_empty() || relay.password().is_some() {
+        return false;
+    }
+    match relay.scheme() {
+        "https" => true,
+        "http" => match relay.host() {
+            Some(url::Host::Ipv4(address)) => address.is_loopback(),
+            Some(url::Host::Ipv6(address)) => address.is_loopback(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
 /// What a seal of places to a device binds first, before the device's
 /// endpoint (hex), as HPKE's `info`. Nothing else seals to an endpoint's
 /// key under this label.
@@ -541,6 +576,54 @@ pub fn sign_reach(key: &SigningKey, method: &str, path: &str, time: u64, body: &
     ]
 }
 
+/// What a member's statement signs, after [`MEMBER_LABEL`]: the relay URL
+/// as its bytes are, the organization's key (base64url) and the time.
+fn member_message(relay: &str, org: &Key, time: u64) -> Vec<u8> {
+    format!("{relay}\n{}\n{time}", org.b64()).into_bytes()
+}
+
+/// The `Authorization` header value a Claktory or device in organization
+/// `org` sends when it connects to `relay` at `time` (Unix seconds), signed
+/// by its endpoint `key`: `Claktory-Org <org>.<time>.<signature>`. `relay`
+/// is the URL exactly as its own directory or link answer names it, never
+/// one a relay announces, so a statement sent to one door can't be
+/// replayed to another.
+pub fn member_statement(key: &SigningKey, relay: &str, org: &Key, time: u64) -> String {
+    let signature = signed::sign(MEMBER_LABEL, &member_message(relay, org, time), key);
+    format!("{MEMBER_SCHEME} {}.{time}.{}", org.b64(), signed::signature_header(&signature))
+}
+
+/// A member's statement whose signature holds: the organization it names
+/// and its time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberStatement {
+    pub org: Key,
+    pub time: u64,
+}
+
+/// Whether `value`, an `Authorization` header's, is a member statement for
+/// `relay` (the door's own URL, compared as exact bytes) signed by
+/// `endpoint` (the key the relay handshake proved). None when it's
+/// malformed (each part must read back to itself) or the signature doesn't
+/// hold. How old a statement the door takes (within `MAX_SKEW` of its
+/// clock, and newer than the last from that key) is the door's to check.
+pub fn verify_member_statement(value: &str, relay: &str, endpoint: &Key) -> Option<MemberStatement> {
+    let statement = value.strip_prefix(MEMBER_SCHEME)?.strip_prefix(' ')?;
+    let mut parts = statement.split('.');
+    let (org, time, signature) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let org = Key::from_b64(org)?;
+    let parsed: u64 = time.parse().ok()?;
+    if parsed.to_string() != time {
+        return None;
+    }
+    let signature = signed::signature_of_header(signature).filter(|read| signed::signature_header(read) == signature)?;
+    signed::verify(MEMBER_LABEL, &member_message(relay, &org, parsed), &signature, endpoint)
+        .then_some(MemberStatement { org, time: parsed })
+}
+
 /// A reach request's signature headers, as it came: [`ENDPOINT_HEADER`],
 /// [`TIME_HEADER`] and [`SIGNATURE_HEADER`].
 #[derive(Clone, Copy, Debug)]
@@ -883,6 +966,40 @@ mod tests {
     }
 
     #[test]
+    fn a_member_statement_holds_only_for_its_relay_its_endpoint_and_as_written() {
+        let (member, org) = (key(2), signed::public(&key(1)));
+        let relay = "https://r1.urcompany.claktory.com/";
+        let statement = member_statement(&member, relay, &org, 1_700_000_000);
+        assert!(statement.starts_with(&format!("Claktory-Org {}.1700000000.", org.b64())), "{statement}");
+        let endpoint = signed::public(&member);
+        assert_eq!(verify_member_statement(&statement, relay, &endpoint), Some(MemberStatement { org, time: 1_700_000_000 }));
+        // Another door's URL, even one that means the same place: exact bytes.
+        for other in ["https://r1.urcompany.claktory.com", "https://R1.urcompany.claktory.com/", "https://r1.urcompany.claktory.com:443/"] {
+            assert_eq!(verify_member_statement(&statement, other, &endpoint), None, "{other}");
+        }
+        assert_eq!(verify_member_statement(&statement, relay, &signed::public(&key(3))), None, "another endpoint");
+        // Changed or malformed.
+        let (head, signature) = statement.rsplit_once('.').unwrap();
+        let other_org = statement.replace(&org.b64(), &signed::public(&key(4)).b64());
+        let later = statement.replace(".1700000000.", ".1700000001.");
+        for bad in [
+            other_org.as_str(),
+            later.as_str(),
+            &statement.replace(".1700000000.", ".01700000000."),
+            &statement.replacen("Claktory-Org ", "Bearer ", 1),
+            &statement.replacen("Claktory-Org ", "Claktory-Org  ", 1),
+            &format!("{statement}.x"),
+            &format!("{head}.{signature}="),
+            head,
+        ] {
+            assert_eq!(verify_member_statement(bad, relay, &endpoint), None, "{bad}");
+        }
+        // Not a reach request's signature over other words.
+        let reach = sign_reach(&member, "POST", relay, 1_700_000_000, b"{}");
+        assert_eq!(verify_member_statement(&format!("{head}.{}", reach[2].1), relay, &endpoint), None);
+    }
+
+    #[test]
     fn a_reach_request_verifies_only_as_its_device_signed_it() {
         let device = key(2);
         let path = "/door/v1/reach";
@@ -903,5 +1020,37 @@ mod tests {
         let mut push_signature = signed.clone();
         push_signature[2].1 = as_push[2].1.clone();
         assert_eq!(headers(&push_signature), None, "a lists push's signature");
+    }
+
+    #[test]
+    fn an_organizations_relay_is_https_or_plain_http_to_this_machine_by_its_address_alone() {
+        let allowed = |text: &str| org_relay_allowed(&text.parse().expect(text));
+        for kept in
+            ["https://relay.acme.example/", "https://10.0.0.4/", "http://127.0.0.1:7842/", "http://127.9.0.1/", "http://[::1]:7842/"]
+        {
+            assert!(allowed(kept), "{kept}");
+        }
+        for dropped in [
+            "http://10.0.0.4/",
+            "http://192.168.1.2:7842/",
+            "http://relay.acme.example/",
+            "http://localhost:7842/",
+            "http://LOCALHOST/",
+            "http://127.0.0.1.nip.io/",
+            "http://localtest.me/",
+            "http://127.0.0.1@evil.example/",
+            "http://user@127.0.0.1/",
+            "http://user:pass@127.0.0.1/",
+            "https://user@relay.acme.example/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://0.0.0.0/",
+            "http://[::]/",
+            "ftp://127.0.0.1/",
+            "ws://127.0.0.1/",
+            "httpss://relay.acme.example/",
+        ] {
+            assert!(!allowed(dropped), "{dropped}");
+        }
     }
 }

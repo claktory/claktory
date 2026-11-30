@@ -895,7 +895,7 @@ dependencies = [
  "chacha20poly1305 0.11.0",
  "claktory-dm-crypto",
  "claktory-user-apps",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519-dalek",
  "form_urlencoded",
  "getrandom 0.4.3",
@@ -981,6 +981,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "url",
  "zeroize",
 ]
 
@@ -1693,9 +1694,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -1988,7 +1989,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "ed25519",
  "rand_core 0.10.1",
  "serde",
@@ -2186,7 +2187,7 @@ dependencies = [
  "claktory-lookup",
  "claktory-push",
  "claktory-user-apps",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "dom_smoothie",
  "ed25519-dalek",
  "factory-agent",
@@ -3506,7 +3507,7 @@ version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eff8f9146946feac461ef2e5fcf7b4b795eff44958ef6faa85cba3cecea62ab3"
 dependencies = [
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "data-encoding",
  "data-encoding-macro",
  "derive_more",

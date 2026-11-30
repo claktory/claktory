@@ -323,6 +323,12 @@ async fn refresh_now(
     Err(models_error(code, format!("OAuth refresh failed for {id}"), Some(&refreshed)))
 }
 
+/// Refreshes `current`, a sign-in kept outside the store (an
+/// organization's seat), now, as `refresh_now` does for a stored one.
+pub async fn refresh_held(oauth: &dyn OAuthFlow, id: &str, current: Credential, cancel: &CancellationToken) -> Result<Credential, Error> {
+    refresh_now(oauth, id, "held", current, "it's handed back", cancel).await
+}
+
 /// Tokens within five minutes of expiry refresh once under the store lock; the rotated credential is written before release.
 async fn resolve_stored_oauth(
     store: &FileCredentialStore,

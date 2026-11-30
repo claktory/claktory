@@ -111,7 +111,7 @@ impl ImageData {
         use base64::Engine as _;
         match self.repr() {
             Repr::Inline(data) => Some(data),
-            Repr::Stored { path, .. } => match std::fs::read(&path) {
+            Repr::Stored { path, name } => match read_stored(&path, &name) {
                 Ok(bytes) => Some(Arc::from(base64::engine::general_purpose::STANDARD.encode(bytes))),
                 Err(error) => {
                     tracing::warn!(path = %path.display(), %error, "an image's file can't be read");
@@ -127,7 +127,7 @@ impl ImageData {
         use base64::Engine as _;
         match self.repr() {
             Repr::Inline(data) => base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).ok(),
-            Repr::Stored { path, .. } => std::fs::read(&*path).ok(),
+            Repr::Stored { path, name } => read_stored(&path, &name).ok(),
             Repr::Named(_) => None,
         }
     }
@@ -176,6 +176,20 @@ impl ImageData {
     pub fn clear(&mut self) {
         *self = ImageData::default();
     }
+}
+
+/// A stored image's bytes, read from its file at `path`, when they're the
+/// image its name (`<sha256>.<ext>`) says: a file changed or replaced since
+/// is no image of the conversation's.
+pub fn read_stored(path: &Path, name: &str) -> std::io::Result<Vec<u8>> {
+    use sha2::Digest as _;
+    let bytes = std::fs::read(path)?;
+    let digest = name.split_once('.').map_or(name, |(digest, _)| digest);
+    let found: String = sha2::Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    if !found.eq_ignore_ascii_case(digest) {
+        return Err(std::io::Error::other("the image's file doesn't hold the image its name says"));
+    }
+    Ok(bytes)
 }
 
 impl Default for ImageData {

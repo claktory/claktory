@@ -424,7 +424,7 @@ fn withdraw(factory: &Arc<Factory>, agent: &str, args: WithdrawArgs) -> Result<T
 }
 
 /// The agent's pipe `wanted` names (by id or name), or its only one.
-pub(super) fn resolve(factory: &Factory, agent: &str, wanted: Option<&str>) -> Result<Record, String> {
+pub(crate) fn resolve(factory: &Factory, agent: &str, wanted: Option<&str>) -> Result<Record, String> {
     let mine: Vec<Record> =
         factory.pipes.all().into_iter().filter(|record| record.granted() && record.members.iter().any(|member| member == agent)).collect();
     if mine.is_empty() {
@@ -610,6 +610,7 @@ fn send(factory: &Arc<Factory>, agent: &str, args: SendArgs, attached: &Attached
         }
         let name = real.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let mut recorded = None;
+        let mut from_elsewhere = false;
         if !real.starts_with(&outbox_real) {
             match as_attached(factory, agent, attached, &path, &real) {
                 Some(&(size, sent_ms)) if quarantined => {
@@ -625,15 +626,21 @@ fn send(factory: &Arc<Factory>, agent: &str, args: SendArgs, attached: &Attached
                     if let Some(what) = never_through_a_pipe(&path).or_else(|| never_through_a_pipe(&real)) {
                         return Err(format!("Not sent: {} is {what}, which never goes through a pipe.", real.display()));
                     }
+                    from_elsewhere = true;
                     outside.push(files.len());
                 }
             }
         }
         // Read once, through no link: these bytes are scanned, kept, and
-        // what goes is them.
+        // what goes is them; never one of Claktory's keys while agents'
+        // commands are contained, checked on what was opened.
         let bytes = super::spool::read_own(&real, pipe_link::MAX_FILE)?;
         if recorded.is_some_and(|size| size != bytes.len() as u64) {
             return Err(format!("Not sent: {wanted} changed since it was attached."));
+        }
+        // A private key by its contents, as one by its name.
+        if from_elsewhere && super::key_shapes::private_key(&bytes) {
+            return Err(format!("Not sent: {} is a private key, which never goes through a pipe.", real.display()));
         }
         files.push(FileRecord { name, size: bytes.len() as u64, path: real, sha256: sha256(&bytes) });
         contents.push(bytes);
@@ -672,10 +679,15 @@ fn send(factory: &Arc<Factory>, agent: &str, args: SendArgs, attached: &Attached
         return Err(format!("Not sent: {over}"));
     }
     // What goes is a copy in the outbox, so the person and History see it.
+    let project = super::project_files(factory, &record);
     for index in copies {
-        std::fs::create_dir_all(&outbox).map_err(|error| format!("Couldn't copy into the outbox: {error}"))?;
+        let project = project.as_ref().ok_or("Couldn't copy into the outbox: its project is gone.")?;
+        project.create_dir_all(&outbox).map_err(|error| format!("Couldn't copy into the outbox: {error}"))?;
         let copy = crate::uploads::free_path(&outbox, &files[index].name);
-        std::fs::write(&copy, &contents[index]).map_err(|error| format!("Couldn't copy into the outbox: {error}"))?;
+        project
+            .create_new(&copy, 0o666)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &contents[index]))
+            .map_err(|error| format!("Couldn't copy into the outbox: {error}"))?;
         files[index].path = copy;
     }
     let base = Message { files, ..base };
@@ -978,7 +990,7 @@ pub(crate) fn hidden(hide: &factory_agent::Redactor, text: &str) -> String {
 }
 
 /// A random fence for untrusted pipe messages and forwarded reports.
-pub(super) fn boundary() -> String {
+pub(crate) fn boundary() -> String {
     const LETTERS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
     let mut random = [0u8; 8];
     getrandom::fill(&mut random).expect("the system's random source");

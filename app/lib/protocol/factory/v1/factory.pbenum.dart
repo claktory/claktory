@@ -14,6 +14,54 @@ import 'dart:core' as $core;
 
 import 'package:protobuf/protobuf.dart' as $pb;
 
+/// What a ContainmentNotice alert (Alert.containment_notice) is about.
+class ContainmentNotice extends $pb.ProtobufEnum {
+  static const ContainmentNotice CONTAINMENT_NOTICE_NONE =
+      ContainmentNotice._(0, _omitEnumNames ? '' : 'CONTAINMENT_NOTICE_NONE');
+
+  /// An existing Claktory's first start on a version that contains agents'
+  /// commands by default: "Claktory now contains agents' commands".
+  static const ContainmentNotice CONTAINMENT_NOTICE_TURNED_ON =
+      ContainmentNotice._(
+          1, _omitEnumNames ? '' : 'CONTAINMENT_NOTICE_TURNED_ON');
+
+  /// A new Claktory's, a day after its first start or the first time
+  /// Claktory refuses one of its agents' commands: "Agents' commands are
+  /// contained".
+  static const ContainmentNotice CONTAINMENT_NOTICE_ON =
+      ContainmentNotice._(2, _omitEnumNames ? '' : 'CONTAINMENT_NOTICE_ON');
+
+  /// Containment is on by default but this computer can't contain, so
+  /// agents' commands run as before (Settings.command_containment_
+  /// unavailable says why): calm, not an error. Claktory marks it read
+  /// itself once containment turns on here.
+  static const ContainmentNotice CONTAINMENT_NOTICE_NOT_HERE =
+      ContainmentNotice._(
+          3, _omitEnumNames ? '' : 'CONTAINMENT_NOTICE_NOT_HERE');
+
+  /// Agents' commands are contained, but can't use the person's gpg-agent
+  /// (they can't sign commits with gpg): gpg's settings are links or not
+  /// files of their own, which `text` names with the fix. Claktory marks it
+  /// read itself once that's fixed or containment is off.
+  static const ContainmentNotice CONTAINMENT_NOTICE_GPG =
+      ContainmentNotice._(4, _omitEnumNames ? '' : 'CONTAINMENT_NOTICE_GPG');
+
+  static const $core.List<ContainmentNotice> values = <ContainmentNotice>[
+    CONTAINMENT_NOTICE_NONE,
+    CONTAINMENT_NOTICE_TURNED_ON,
+    CONTAINMENT_NOTICE_ON,
+    CONTAINMENT_NOTICE_NOT_HERE,
+    CONTAINMENT_NOTICE_GPG,
+  ];
+
+  static final $core.List<ContainmentNotice?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 4);
+  static ContainmentNotice? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const ContainmentNotice._(super.value, super.name);
+}
+
 class DeviceKind extends $pb.ProtobufEnum {
   static const DeviceKind DEVICE_KIND_UNSPECIFIED =
       DeviceKind._(0, _omitEnumNames ? '' : 'DEVICE_KIND_UNSPECIFIED');
@@ -517,6 +565,78 @@ class UpdateSource extends $pb.ProtobufEnum {
       value < 0 || value >= _byValue.length ? null : _byValue[value];
 
   const UpdateSource._(super.value, super.name);
+}
+
+class OrgRequestKind extends $pb.ProtobufEnum {
+  static const OrgRequestKind ORG_REQUEST_KIND_UNSPECIFIED =
+      OrgRequestKind._(0, _omitEnumNames ? '' : 'ORG_REQUEST_KIND_UNSPECIFIED');
+
+  /// A device signed in with its person's Google account and waits for an
+  /// admin to let it in.
+  static const OrgRequestKind ORG_REQUEST_KIND_DEVICE =
+      OrgRequestKind._(1, _omitEnumNames ? '' : 'ORG_REQUEST_KIND_DEVICE');
+
+  /// A device waits signed in with another Google account than the one its
+  /// email's person joined with: Claktory only turns those away (DENY).
+  static const OrgRequestKind ORG_REQUEST_KIND_OTHER_ACCOUNT = OrgRequestKind._(
+      2, _omitEnumNames ? '' : 'ORG_REQUEST_KIND_OTHER_ACCOUNT');
+
+  /// The organization's door turned someone away and said why (DISMISS).
+  static const OrgRequestKind ORG_REQUEST_KIND_DOOR_NOTICE =
+      OrgRequestKind._(3, _omitEnumNames ? '' : 'ORG_REQUEST_KIND_DOOR_NOTICE');
+
+  /// Someone joined and holds owner on none of the organization's
+  /// Claktories yet (DISMISS). Goes by itself once they're given one.
+  static const OrgRequestKind ORG_REQUEST_KIND_JOINED =
+      OrgRequestKind._(4, _omitEnumNames ? '' : 'ORG_REQUEST_KIND_JOINED');
+
+  static const $core.List<OrgRequestKind> values = <OrgRequestKind>[
+    ORG_REQUEST_KIND_UNSPECIFIED,
+    ORG_REQUEST_KIND_DEVICE,
+    ORG_REQUEST_KIND_OTHER_ACCOUNT,
+    ORG_REQUEST_KIND_DOOR_NOTICE,
+    ORG_REQUEST_KIND_JOINED,
+  ];
+
+  static final $core.List<OrgRequestKind?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 4);
+  static OrgRequestKind? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const OrgRequestKind._(super.value, super.name);
+}
+
+class OrgRequestAnswer extends $pb.ProtobufEnum {
+  static const OrgRequestAnswer ORG_REQUEST_ANSWER_UNSPECIFIED =
+      OrgRequestAnswer._(
+          0, _omitEnumNames ? '' : 'ORG_REQUEST_ANSWER_UNSPECIFIED');
+
+  /// DEVICE only: let it in, under its person.
+  static const OrgRequestAnswer ORG_REQUEST_ANSWER_ALLOW =
+      OrgRequestAnswer._(1, _omitEnumNames ? '' : 'ORG_REQUEST_ANSWER_ALLOW');
+
+  /// DEVICE and OTHER_ACCOUNT: turn it away. It waits no more.
+  static const OrgRequestAnswer ORG_REQUEST_ANSWER_DENY =
+      OrgRequestAnswer._(2, _omitEnumNames ? '' : 'ORG_REQUEST_ANSWER_DENY');
+
+  /// DOOR_NOTICE and JOINED: it stays gone, on every device and after a
+  /// restart.
+  static const OrgRequestAnswer ORG_REQUEST_ANSWER_DISMISS =
+      OrgRequestAnswer._(3, _omitEnumNames ? '' : 'ORG_REQUEST_ANSWER_DISMISS');
+
+  static const $core.List<OrgRequestAnswer> values = <OrgRequestAnswer>[
+    ORG_REQUEST_ANSWER_UNSPECIFIED,
+    ORG_REQUEST_ANSWER_ALLOW,
+    ORG_REQUEST_ANSWER_DENY,
+    ORG_REQUEST_ANSWER_DISMISS,
+  ];
+
+  static final $core.List<OrgRequestAnswer?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 3);
+  static OrgRequestAnswer? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const OrgRequestAnswer._(super.value, super.name);
 }
 
 class ProtectedPlaceState extends $pb.ProtobufEnum {
@@ -1631,6 +1751,225 @@ class ProviderRequestState extends $pb.ProtobufEnum {
       value < 0 || value >= _byValue.length ? null : _byValue[value];
 
   const ProviderRequestState._(super.value, super.name);
+}
+
+class OrgCreateStepKind extends $pb.ProtobufEnum {
+  static const OrgCreateStepKind ORG_CREATE_STEP_KIND_UNSPECIFIED =
+      OrgCreateStepKind._(
+          0, _omitEnumNames ? '' : 'ORG_CREATE_STEP_KIND_UNSPECIFIED');
+
+  /// Checking the servers and joining them as hosts.
+  static const OrgCreateStepKind ORG_CREATE_STEP_KIND_CHECK =
+      OrgCreateStepKind._(
+          1, _omitEnumNames ? '' : 'ORG_CREATE_STEP_KIND_CHECK');
+
+  /// Starting the organization's Claktory.
+  static const OrgCreateStepKind ORG_CREATE_STEP_KIND_START =
+      OrgCreateStepKind._(
+          2, _omitEnumNames ? '' : 'ORG_CREATE_STEP_KIND_START');
+
+  /// Its door's first push: the organization's link answers.
+  static const OrgCreateStepKind ORG_CREATE_STEP_KIND_CONNECT =
+      OrgCreateStepKind._(
+          3, _omitEnumNames ? '' : 'ORG_CREATE_STEP_KIND_CONNECT');
+
+  /// Handing the servers over to the organization's Claktory.
+  static const OrgCreateStepKind ORG_CREATE_STEP_KIND_HAND_OVER =
+      OrgCreateStepKind._(
+          4, _omitEnumNames ? '' : 'ORG_CREATE_STEP_KIND_HAND_OVER');
+
+  static const $core.List<OrgCreateStepKind> values = <OrgCreateStepKind>[
+    ORG_CREATE_STEP_KIND_UNSPECIFIED,
+    ORG_CREATE_STEP_KIND_CHECK,
+    ORG_CREATE_STEP_KIND_START,
+    ORG_CREATE_STEP_KIND_CONNECT,
+    ORG_CREATE_STEP_KIND_HAND_OVER,
+  ];
+
+  static final $core.List<OrgCreateStepKind?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 4);
+  static OrgCreateStepKind? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const OrgCreateStepKind._(super.value, super.name);
+}
+
+class OrgCreateStepState extends $pb.ProtobufEnum {
+  static const OrgCreateStepState ORG_CREATE_STEP_STATE_UNSPECIFIED =
+      OrgCreateStepState._(
+          0, _omitEnumNames ? '' : 'ORG_CREATE_STEP_STATE_UNSPECIFIED');
+  static const OrgCreateStepState ORG_CREATE_STEP_STATE_WAITING =
+      OrgCreateStepState._(
+          1, _omitEnumNames ? '' : 'ORG_CREATE_STEP_STATE_WAITING');
+  static const OrgCreateStepState ORG_CREATE_STEP_STATE_DOING =
+      OrgCreateStepState._(
+          2, _omitEnumNames ? '' : 'ORG_CREATE_STEP_STATE_DOING');
+  static const OrgCreateStepState ORG_CREATE_STEP_STATE_DONE =
+      OrgCreateStepState._(
+          3, _omitEnumNames ? '' : 'ORG_CREATE_STEP_STATE_DONE');
+  static const OrgCreateStepState ORG_CREATE_STEP_STATE_FAILED =
+      OrgCreateStepState._(
+          4, _omitEnumNames ? '' : 'ORG_CREATE_STEP_STATE_FAILED');
+
+  static const $core.List<OrgCreateStepState> values = <OrgCreateStepState>[
+    ORG_CREATE_STEP_STATE_UNSPECIFIED,
+    ORG_CREATE_STEP_STATE_WAITING,
+    ORG_CREATE_STEP_STATE_DOING,
+    ORG_CREATE_STEP_STATE_DONE,
+    ORG_CREATE_STEP_STATE_FAILED,
+  ];
+
+  static final $core.List<OrgCreateStepState?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 4);
+  static OrgCreateStepState? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const OrgCreateStepState._(super.value, super.name);
+}
+
+class OrgCreateState extends $pb.ProtobufEnum {
+  static const OrgCreateState ORG_CREATE_STATE_UNSPECIFIED =
+      OrgCreateState._(0, _omitEnumNames ? '' : 'ORG_CREATE_STATE_UNSPECIFIED');
+  static const OrgCreateState ORG_CREATE_STATE_PENDING =
+      OrgCreateState._(1, _omitEnumNames ? '' : 'ORG_CREATE_STATE_PENDING');
+
+  /// Approved and under way: steps show how far.
+  static const OrgCreateState ORG_CREATE_STATE_APPROVED =
+      OrgCreateState._(2, _omitEnumNames ? '' : 'ORG_CREATE_STATE_APPROVED');
+  static const OrgCreateState ORG_CREATE_STATE_DONE =
+      OrgCreateState._(3, _omitEnumNames ? '' : 'ORG_CREATE_STATE_DONE');
+
+  /// Approved, but it couldn't be done: failure says what.
+  static const OrgCreateState ORG_CREATE_STATE_FAILED =
+      OrgCreateState._(4, _omitEnumNames ? '' : 'ORG_CREATE_STATE_FAILED');
+
+  /// The person declined it or replied, or cleared the conversation while
+  /// it waited.
+  static const OrgCreateState ORG_CREATE_STATE_DECLINED =
+      OrgCreateState._(5, _omitEnumNames ? '' : 'ORG_CREATE_STATE_DECLINED');
+
+  /// Superseded: the asker asked again; the newer card is in the same
+  /// conversation.
+  static const OrgCreateState ORG_CREATE_STATE_REPLACED =
+      OrgCreateState._(6, _omitEnumNames ? '' : 'ORG_CREATE_STATE_REPLACED');
+
+  static const $core.List<OrgCreateState> values = <OrgCreateState>[
+    ORG_CREATE_STATE_UNSPECIFIED,
+    ORG_CREATE_STATE_PENDING,
+    ORG_CREATE_STATE_APPROVED,
+    ORG_CREATE_STATE_DONE,
+    ORG_CREATE_STATE_FAILED,
+    ORG_CREATE_STATE_DECLINED,
+    ORG_CREATE_STATE_REPLACED,
+  ];
+
+  static final $core.List<OrgCreateState?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 6);
+  static OrgCreateState? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const OrgCreateState._(super.value, super.name);
+}
+
+class OrgCreateFailure extends $pb.ProtobufEnum {
+  static const OrgCreateFailure ORG_CREATE_FAILURE_NONE =
+      OrgCreateFailure._(0, _omitEnumNames ? '' : 'ORG_CREATE_FAILURE_NONE');
+
+  /// A server couldn't be reached or joined over ssh: error has ssh's words.
+  static const OrgCreateFailure ORG_CREATE_FAILURE_SSH =
+      OrgCreateFailure._(1, _omitEnumNames ? '' : 'ORG_CREATE_FAILURE_SSH');
+
+  /// Servers without Podman or Docker (OrgCreateServer.no_runtime): nothing
+  /// was started anywhere.
+  static const OrgCreateFailure ORG_CREATE_FAILURE_NO_RUNTIME =
+      OrgCreateFailure._(
+          2, _omitEnumNames ? '' : 'ORG_CREATE_FAILURE_NO_RUNTIME');
+
+  /// The door is held by another key already: stop, contact the provider,
+  /// and invite no one yet. Never tried again.
+  static const OrgCreateFailure ORG_CREATE_FAILURE_CLAIMED =
+      OrgCreateFailure._(3, _omitEnumNames ? '' : 'ORG_CREATE_FAILURE_CLAIMED');
+
+  /// The starter file changed since the card was read: nothing was done.
+  static const OrgCreateFailure ORG_CREATE_FAILURE_STARTER_CHANGED =
+      OrgCreateFailure._(
+          4, _omitEnumNames ? '' : 'ORG_CREATE_FAILURE_STARTER_CHANGED');
+
+  /// The vault couldn't keep the starter file: it was left where it was,
+  /// and nothing was done.
+  static const OrgCreateFailure ORG_CREATE_FAILURE_IMPORT_FAILED =
+      OrgCreateFailure._(
+          5, _omitEnumNames ? '' : 'ORG_CREATE_FAILURE_IMPORT_FAILED');
+  static const OrgCreateFailure ORG_CREATE_FAILURE_OTHER =
+      OrgCreateFailure._(6, _omitEnumNames ? '' : 'ORG_CREATE_FAILURE_OTHER');
+
+  /// The starter file's claim went unused too long: a new one is needed
+  /// from the provider.
+  static const OrgCreateFailure ORG_CREATE_FAILURE_CLAIM_EXPIRED =
+      OrgCreateFailure._(
+          7, _omitEnumNames ? '' : 'ORG_CREATE_FAILURE_CLAIM_EXPIRED');
+
+  static const $core.List<OrgCreateFailure> values = <OrgCreateFailure>[
+    ORG_CREATE_FAILURE_NONE,
+    ORG_CREATE_FAILURE_SSH,
+    ORG_CREATE_FAILURE_NO_RUNTIME,
+    ORG_CREATE_FAILURE_CLAIMED,
+    ORG_CREATE_FAILURE_STARTER_CHANGED,
+    ORG_CREATE_FAILURE_IMPORT_FAILED,
+    ORG_CREATE_FAILURE_OTHER,
+    ORG_CREATE_FAILURE_CLAIM_EXPIRED,
+  ];
+
+  static final $core.List<OrgCreateFailure?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 7);
+  static OrgCreateFailure? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const OrgCreateFailure._(super.value, super.name);
+}
+
+class DecideOrgCreateAction extends $pb.ProtobufEnum {
+  static const DecideOrgCreateAction DECIDE_ORG_CREATE_ACTION_UNSPECIFIED =
+      DecideOrgCreateAction._(
+          0, _omitEnumNames ? '' : 'DECIDE_ORG_CREATE_ACTION_UNSPECIFIED');
+  static const DecideOrgCreateAction DECIDE_ORG_CREATE_ACTION_APPROVE =
+      DecideOrgCreateAction._(
+          1, _omitEnumNames ? '' : 'DECIDE_ORG_CREATE_ACTION_APPROVE');
+  static const DecideOrgCreateAction DECIDE_ORG_CREATE_ACTION_DECLINE =
+      DecideOrgCreateAction._(
+          2, _omitEnumNames ? '' : 'DECIDE_ORG_CREATE_ACTION_DECLINE');
+
+  /// Nothing is done: the card closes DECLINED with replied, and the asker
+  /// gets the comment.
+  static const DecideOrgCreateAction DECIDE_ORG_CREATE_ACTION_REPLY =
+      DecideOrgCreateAction._(
+          3, _omitEnumNames ? '' : 'DECIDE_ORG_CREATE_ACTION_REPLY');
+  static const DecideOrgCreateAction DECIDE_ORG_CREATE_ACTION_CHOOSE_STARTER =
+      DecideOrgCreateAction._(
+          4, _omitEnumNames ? '' : 'DECIDE_ORG_CREATE_ACTION_CHOOSE_STARTER');
+
+  /// A FAILED NO_RUNTIME card, once the person installed a runtime: it runs
+  /// again from the check.
+  static const DecideOrgCreateAction DECIDE_ORG_CREATE_ACTION_CHECK_AGAIN =
+      DecideOrgCreateAction._(
+          5, _omitEnumNames ? '' : 'DECIDE_ORG_CREATE_ACTION_CHECK_AGAIN');
+
+  static const $core.List<DecideOrgCreateAction> values =
+      <DecideOrgCreateAction>[
+    DECIDE_ORG_CREATE_ACTION_UNSPECIFIED,
+    DECIDE_ORG_CREATE_ACTION_APPROVE,
+    DECIDE_ORG_CREATE_ACTION_DECLINE,
+    DECIDE_ORG_CREATE_ACTION_REPLY,
+    DECIDE_ORG_CREATE_ACTION_CHOOSE_STARTER,
+    DECIDE_ORG_CREATE_ACTION_CHECK_AGAIN,
+  ];
+
+  static final $core.List<DecideOrgCreateAction?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 5);
+  static DecideOrgCreateAction? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const DecideOrgCreateAction._(super.value, super.name);
 }
 
 class DevicePairingState extends $pb.ProtobufEnum {
@@ -3093,6 +3432,21 @@ class CommandWarningKind extends $pb.ProtobufEnum {
       CommandWarningKind._(
           6, _omitEnumNames ? '' : 'COMMAND_WARNING_KIND_SENSITIVE');
 
+  /// Runs what something else says, which the request doesn't show: a file
+  /// agents can change (docker compose, make, a script, npm run, brew
+  /// bundle, a local formula), or someone else's Homebrew tap or an app's
+  /// own installer (brew --cask).
+  static const CommandWarningKind COMMAND_WARNING_KIND_UNSEEN =
+      CommandWarningKind._(
+          7, _omitEnumNames ? '' : 'COMMAND_WARNING_KIND_UNSEEN');
+
+  /// A container given this computer: docker run --privileged, a mount of
+  /// / or the home folder or Docker's own socket, or the computer's
+  /// processes or network (--pid host, --network host).
+  static const CommandWarningKind COMMAND_WARNING_KIND_CONTAINER_HOST =
+      CommandWarningKind._(
+          8, _omitEnumNames ? '' : 'COMMAND_WARNING_KIND_CONTAINER_HOST');
+
   static const $core.List<CommandWarningKind> values = <CommandWarningKind>[
     COMMAND_WARNING_KIND_UNSPECIFIED,
     COMMAND_WARNING_KIND_ADMIN,
@@ -3101,10 +3455,12 @@ class CommandWarningKind extends $pb.ProtobufEnum {
     COMMAND_WARNING_KIND_SERVICES,
     COMMAND_WARNING_KIND_PIPE_TO_SHELL,
     COMMAND_WARNING_KIND_SENSITIVE,
+    COMMAND_WARNING_KIND_UNSEEN,
+    COMMAND_WARNING_KIND_CONTAINER_HOST,
   ];
 
   static final $core.List<CommandWarningKind?> _byValue =
-      $pb.ProtobufEnum.$_initByValueList(values, 6);
+      $pb.ProtobufEnum.$_initByValueList(values, 8);
   static CommandWarningKind? valueOf($core.int value) =>
       value < 0 || value >= _byValue.length ? null : _byValue[value];
 
@@ -3787,6 +4143,26 @@ class NeedsYouRecordKind extends $pb.ProtobufEnum {
       NeedsYouRecordKind._(
           32, _omitEnumNames ? '' : 'NEEDS_YOU_RECORD_KIND_PROVIDER_REQUEST');
 
+  /// Organizations: 100–199.
+  /// Something on the org Claktory that waited for an admin
+  /// (Workspace.org_requests), dealt with: outcome APPROVED (a device let
+  /// in), DENIED (turned away) or DISMISSED (a notice or a join); agent_id
+  /// the agent that decided through the org app, else empty, and
+  /// answered_on the device; org_request what it was.
+  static const NeedsYouRecordKind NEEDS_YOU_RECORD_KIND_ORG_REQUEST =
+      NeedsYouRecordKind._(
+          100, _omitEnumNames ? '' : 'NEEDS_YOU_RECORD_KIND_ORG_REQUEST');
+
+  /// An admin agent's request to create an organization
+  /// (OrgCreateRequest), decided: APPROVED (done, or under way), DENIED
+  /// (declined or replied to) or FAILED. agent_id the agent that asked,
+  /// whose conversation shows the card at seq; title Claktory's sentence
+  /// ("Rivet asked to create Acme"); agent_reason its why;
+  /// org_create_request the card as it ended.
+  static const NeedsYouRecordKind NEEDS_YOU_RECORD_KIND_ORG_CREATE_REQUEST =
+      NeedsYouRecordKind._(101,
+          _omitEnumNames ? '' : 'NEEDS_YOU_RECORD_KIND_ORG_CREATE_REQUEST');
+
   static const $core.List<NeedsYouRecordKind> values = <NeedsYouRecordKind>[
     NEEDS_YOU_RECORD_KIND_UNSPECIFIED,
     NEEDS_YOU_RECORD_KIND_QUESTION,
@@ -3820,12 +4196,13 @@ class NeedsYouRecordKind extends $pb.ProtobufEnum {
     NEEDS_YOU_RECORD_KIND_SIGN_UP,
     NEEDS_YOU_RECORD_KIND_UPDATE_REQUEST,
     NEEDS_YOU_RECORD_KIND_PROVIDER_REQUEST,
+    NEEDS_YOU_RECORD_KIND_ORG_REQUEST,
+    NEEDS_YOU_RECORD_KIND_ORG_CREATE_REQUEST,
   ];
 
-  static final $core.List<NeedsYouRecordKind?> _byValue =
-      $pb.ProtobufEnum.$_initByValueList(values, 32);
-  static NeedsYouRecordKind? valueOf($core.int value) =>
-      value < 0 || value >= _byValue.length ? null : _byValue[value];
+  static final $core.Map<$core.int, NeedsYouRecordKind> _byValue =
+      $pb.ProtobufEnum.initByValue(values);
+  static NeedsYouRecordKind? valueOf($core.int value) => _byValue[value];
 
   const NeedsYouRecordKind._(super.value, super.name);
 }
@@ -4761,6 +5138,39 @@ class SessionPath extends $pb.ProtobufEnum {
       value < 0 || value >= _byValue.length ? null : _byValue[value];
 
   const SessionPath._(super.value, super.name);
+}
+
+class HostedClaktoryState extends $pb.ProtobufEnum {
+  static const HostedClaktoryState HOSTED_CLAKTORY_STATE_UNSPECIFIED =
+      HostedClaktoryState._(
+          0, _omitEnumNames ? '' : 'HOSTED_CLAKTORY_STATE_UNSPECIFIED');
+  static const HostedClaktoryState HOSTED_CLAKTORY_STATE_RUNNING =
+      HostedClaktoryState._(
+          1, _omitEnumNames ? '' : 'HOSTED_CLAKTORY_STATE_RUNNING');
+
+  /// Not running though it should be: it stopped, or didn't start again.
+  static const HostedClaktoryState HOSTED_CLAKTORY_STATE_STOPPED =
+      HostedClaktoryState._(
+          2, _omitEnumNames ? '' : 'HOSTED_CLAKTORY_STATE_STOPPED');
+
+  /// Stopped on purpose, its data kept.
+  static const HostedClaktoryState HOSTED_CLAKTORY_STATE_ARCHIVED =
+      HostedClaktoryState._(
+          3, _omitEnumNames ? '' : 'HOSTED_CLAKTORY_STATE_ARCHIVED');
+
+  static const $core.List<HostedClaktoryState> values = <HostedClaktoryState>[
+    HOSTED_CLAKTORY_STATE_UNSPECIFIED,
+    HOSTED_CLAKTORY_STATE_RUNNING,
+    HOSTED_CLAKTORY_STATE_STOPPED,
+    HOSTED_CLAKTORY_STATE_ARCHIVED,
+  ];
+
+  static final $core.List<HostedClaktoryState?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 3);
+  static HostedClaktoryState? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const HostedClaktoryState._(super.value, super.name);
 }
 
 /// What a computer is for (Computer.role, AddComputer.role).

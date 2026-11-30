@@ -2188,7 +2188,7 @@ async fn keep_files(factory: &Factory, pipe: &str, seq: u64, metas: &[FileMeta],
         let mut kept = Vec::with_capacity(files.len());
         for (index, (meta, bytes)) in metas.iter().zip(files).enumerate() {
             let path = dir.join(format!("{index}"));
-            std::fs::write(&path, bytes)?;
+            crate::factory::replace_file(&path, &bytes, None)?;
             kept.push(InFile { name: meta.name.clone(), path });
         }
         Ok(kept)

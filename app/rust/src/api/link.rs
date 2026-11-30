@@ -152,7 +152,6 @@ pub async fn link_request(
     let device = tunnel::parse_key(&device_key).map_err(|error| bad(error.to_string()))?;
     let org = claktory_link::Key::from_b64(&org).ok_or_else(|| bad("That isn't an organization's key.".to_owned()))?;
     let to = claktory_link::Key::from_hex(endpoint.trim()).ok_or_else(|| bad("That isn't a Claktory's endpoint.".to_owned()))?;
-    let relays = tunnel::relay_urls(&relays);
     let lookup = link::org_lookup(&lookup).map_err(|error| bad(error.to_string()))?;
     let addresses = addresses
         .iter()

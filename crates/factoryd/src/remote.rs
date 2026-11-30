@@ -143,10 +143,13 @@ pub(crate) fn private_dir(path: &Path) -> std::io::Result<()> {
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    // Its own name per write, so two writers never rename each other's.
-    static WRITES: AtomicU64 = AtomicU64::new(0);
-    let partial = path.with_extension(format!("partial-{}-{}", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
-    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&partial)?;
+    // Its own name per write, so two writers never rename each other's, and
+    // one no one could guess, made new: a symlink
+    // planted at the name ahead of it isn't written through.
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).map_err(std::io::Error::other)?;
+    let partial = path.with_extension(format!("partial-{}", crate::encoding::hex(&random)));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&partial)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     std::fs::rename(partial, path)?;
@@ -1362,7 +1365,9 @@ impl Gate {
             return self.dms.admits(&connection.remote_id().to_string());
         }
         if connection.alpn() == crate::link::ALPN {
-            return self.factory.upgrade().is_some_and(|factory| factory.links.admits(&connection.remote_id().to_string()));
+            return self.factory.upgrade().is_some_and(|factory| {
+                crate::feed::traffic(&factory).is_ok() && factory.links.admits(&connection.remote_id().to_string())
+            });
         }
         // A computer's worker comes only on its own ALPN, and never as a
         // device, from this machine or not.
@@ -1501,6 +1506,9 @@ pub(crate) struct State {
     network: Mutex<Option<Network>>,
     /// How long a relay no longer used is kept; tests make it shorter.
     relay_grace: Mutex<Option<Duration>>,
+    /// How many relay configs the running tunnel has been given since it
+    /// started (`follow_relays`), each a change to its relay map.
+    relays_inserted: AtomicU64,
     /// Notified when a waiting device is allowed or its code ends.
     pairing: tokio::sync::Notify,
     /// How each code that let no device in ended, by its device's id, for
@@ -2163,6 +2171,17 @@ pub fn public_relays() -> Vec<String> {
 /// of one has a token for Claktory's relay.
 pub(crate) fn public_relay_map() -> RelayMap {
     iroh::defaults::prod::default_relay_map()
+}
+
+/// What a Claktory in organization `org` says when it connects to `relay`
+/// (the URL as its directory names it, byte for byte): its statement,
+/// signed by its endpoint key at that moment.
+fn member_statement(relay: String, org: claktory_link::Key) -> impl Fn(&SecretKey) -> String + Send + Sync + 'static {
+    move |key| {
+        let key = ed25519_dalek::SigningKey::from_bytes(&key.to_bytes());
+        let time = u64::try_from(now_ms() / 1000).unwrap_or_default();
+        claktory_link::door::member_statement(&key, &relay, &org, time)
+    }
 }
 
 /// Whether `url` is Claktory's own relay, however it's written (a dot
@@ -3411,6 +3430,19 @@ impl Factory {
         *lock(&self.remote.relay_grace) = Some(grace);
     }
 
+    /// How many relay configs the running tunnel has been given since it
+    /// started, each a change to its relay map: none while nothing changes.
+    pub fn tunnel_relays_inserted(&self) -> u64 {
+        self.remote.relays_inserted.load(Ordering::Relaxed)
+    }
+
+    /// Tests: the relays the tunnel would be given now, as URLs.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn tunnel_relays_for_tests(&self) -> Vec<String> {
+        self.relay_configs("").expect("relays").into_iter().map(|config| config.url.to_string()).collect()
+    }
+
     /// The relays the tunnel uses when config.json names none and it's
     /// signed in to claktory.com.
     fn default_relays(&self) -> Vec<String> {
@@ -3486,23 +3518,35 @@ impl Factory {
 
     /// `relay_plan` as iroh takes it: Claktory's relay with this
     /// Claktory's relay token for the tunnel key `endpoint_id`, if it has
-    /// one, and every other relay without.
+    /// one, and every other relay without. A Claktory in an organization
+    /// says which one at each connection to its relays instead (06 §C,
+    /// S-1b): a statement its endpoint key signs over the relay's URL as
+    /// the directory names it, the organization's key and the time, so a
+    /// door shared by several organizations knows whose it is; and only to
+    /// those over https, or in the clear only to this machine by its address
+    /// (`door::org_relay_allowed`).
     fn relay_configs(&self, endpoint_id: &str) -> Result<Vec<RelayConfig>, iroh::RelayUrlParseError> {
         // A Claktory in an organization gives its relays no token, even
         // one its directory names Claktory's.
-        let token = if self.in_organization() { None } else { crate::account::relay_token::current(self, endpoint_id) };
-        self.relay_plan()
-            .iter()
-            .map(|relay| {
-                let url = relay.parse::<RelayUrl>()?;
-                let ours = self.is_claktorys(&url);
-                let config = RelayConfig::from(url);
-                Ok(match &token {
-                    Some(token) if ours => config.with_auth_token(token.clone()),
-                    _ => config,
-                })
-            })
-            .collect()
+        let organization = crate::feed::pinned(self);
+        let token = if !matches!(organization, Ok(None)) { None } else { crate::account::relay_token::current(self, endpoint_id) };
+        let org = organization.ok().flatten().map(|membership| membership.org);
+        let mut configs = Vec::new();
+        for relay in self.relay_plan() {
+            let url = relay.parse::<RelayUrl>()?;
+            let ours = self.is_claktorys(&url);
+            if org.is_some() && !claktory_link::door::org_relay_allowed(&url) {
+                tracing::warn!(relay = %url, "an organization's relay that isn't https nor on this machine: not used");
+                continue;
+            }
+            let config = RelayConfig::from(url);
+            configs.push(match (&token, org) {
+                (_, Some(org)) => config.with_authorization(claktory_link::door::member_tag(&relay, &org), member_statement(relay, org)),
+                (Some(token), None) if ours => config.with_auth_token(token.clone()),
+                _ => config,
+            });
+        }
+        Ok(configs)
     }
 
     /// Pairs a new device, from the app: remote access turns on, and the
@@ -4053,6 +4097,7 @@ async fn follow_relays(factory: &Arc<Factory>, tunnel: &mut Tunnel) {
             // Its URL only: never the token.
             tracing::info!(relay = %config.url, token = config.auth_token.is_some(), "the tunnel uses a relay");
             endpoint.insert_relay(config.url.clone(), Arc::new(config.clone())).await;
+            factory.remote.relays_inserted.fetch_add(1, Ordering::Relaxed);
             tunnel.relays.retain(|kept| kept.url != config.url);
             tunnel.relays.push(config.clone());
         }
@@ -4495,9 +4540,10 @@ impl Factory {
         self.remote.wake.notify_one();
         self.recheck_members();
         crate::grants::changed(self);
+        let out = crate::feed::traffic(self).is_err();
         for connections in lock(&self.remote.links).values() {
             for (_, connection) in connections {
-                if connection.alpn() == crate::link::ALPN && !self.links.admits(&connection.remote_id().to_string()) {
+                if connection.alpn() == crate::link::ALPN && (out || !self.links.admits(&connection.remote_id().to_string())) {
                     connection.close(REFUSED.into(), b"not trusted");
                 }
             }

@@ -762,3 +762,30 @@ async fn a_wait_or_an_owner_reaches_only_an_agent_it_can_message() {
         assert!(events(&view, "Lead is waiting on you").is_empty(), "{unreached} heard of it");
     }
 }
+
+/// An open checklist shows a new question on its item at once, without
+/// being opened again.
+#[tokio::test]
+async fn an_open_checklist_shows_a_new_question_on_its_item() {
+    let dir = temp_dir();
+    let (addr, _factory) = start(&dir).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Worker", "")).await;
+    ack(apply_request(&mut client, &mut view, checklist_on("worker")).await);
+    call(&mut client, &mut view, "worker", "checklist_add", r#"{"items":["Deploy the site"]}"#).await;
+    let items = panel(&mut client, &mut view, "worker").await;
+    assert!(items[0].requests.is_empty());
+
+    // Asked about #1 while the panel stays open: no select, no reopening.
+    let ask = r#"call ask_person {"title":"Which host?","body":"For the site.","item":"1"}"#;
+    apply_request(&mut client, &mut view, send_message("worker", ask)).await;
+    let shown = |view: &View| match view.extension_view.as_ref().and_then(|view| view.body.as_ref()) {
+        Some(v1::extension_view::Body::Checklist(checklist)) => {
+            checklist.items.first().is_some_and(|item| item.requests.len() == 1 && item.asked_ms > 0)
+        }
+        _ => false,
+    };
+    view.follow(&mut client, shown).await;
+}

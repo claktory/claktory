@@ -4,8 +4,11 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/widgets.dart';
 
+import '../backend.dart' show RequestFailure;
 import '../controls.dart';
 import '../explorer.dart' show openFile;
 import '../files_on.dart';
@@ -29,15 +32,23 @@ import '../share_files.dart'
         shareFrom;
 import '../visible_codes.dart' show shownName;
 import 'image.dart' show ImageViewer;
+import 'loading_progress.dart';
+import 'previews.dart' show previewScreen;
 import 'registry.dart';
+import 'video.dart' show VideoControls, VideoLoading, VideoViewer;
 
 /// The pictures a Markdown file shows in place, by extension: what
 /// every app's decoder reads. Anything else it points to is a link, never
 /// read until the person opens it.
 const markdownPictureTypes = {'png', 'jpg', 'jpeg', 'gif', 'webp'};
 
-/// The videos a Markdown file shows in place, as a card that opens them.
+/// The videos a Markdown file shows in place: their first frame, playing
+/// there.
 const markdownVideoTypes = {'mp4', 'mov', 'm4v'};
+
+/// Whether a Markdown file's video plays in place on this device: not on
+/// Windows, which has no player of Claktory's own yet (windows_video.dart).
+bool get playsHere => defaultTargetPlatform != TargetPlatform.windows;
 
 /// The most a `data:` picture may hold, decoded; a bigger one shows as its
 /// words.
@@ -596,9 +607,14 @@ class _MarkdownDataPictureState extends State<MarkdownDataPicture> {
   }
 }
 
-/// A video in a Markdown file: a card with Play and its name, which opens
-/// it in the video viewer to play. Only its first bytes are read, to know
-/// it's there and is a video; the video itself comes when it's opened.
+/// A video in a Markdown file: its first frame, as the Claktory made it
+/// for this screen, with Play over it; a Claktory that can't make one
+/// shows a card with Play and its name. Play plays it in place: it comes
+/// as the video viewer brings one (this device's copy when it's still the
+/// file, a preview made for this screen on a slow link), with the
+/// viewer's play, time and timeline under it. A click on it plays or
+/// pauses; Open, at its corner, and the menu on a right click or a touch
+/// and hold, open it in its own pane.
 class MarkdownVideo extends StatefulWidget {
   const MarkdownVideo({
     super.key,
@@ -617,15 +633,37 @@ class MarkdownVideo extends StatefulWidget {
   State<MarkdownVideo> createState() => _MarkdownVideoState();
 }
 
-class _MarkdownVideoState extends State<MarkdownVideo> {
-  /// Null while its first bytes are on their way; whether they're a video.
+class _MarkdownVideoState extends State<MarkdownVideo>
+    with FileLoading<MarkdownVideo>, VideoLoading<MarkdownVideo> {
+  @override
+  String get path => widget.path;
+
+  @override
+  Widget sealedViewer(FileSeal sealed) =>
+      VideoViewer(path: path, sealed: sealed);
+
+  @override
+  String get loadingLabel => 'Loading video…';
+
+  /// Play was pressed: the video comes, and plays here.
+  var _wanted = false;
+
+  /// Null while its first frame, or first bytes, are on their way; then
+  /// whether the file is there and is a video.
   bool? _found;
+
+  /// Its first frame, when the Claktory made one, and the video's size
+  /// in its own pixels.
+  Uint8List? _still;
+  Size? _stillSize;
+
+  /// How wide [_still]'s bytes are, in pixels.
+  var _stillPixels = 0.0;
 
   @override
   void initState() {
     super.initState();
     widget.reloads?.addListener(_again);
-    unawaited(_check());
   }
 
   @override
@@ -643,74 +681,279 @@ class _MarkdownVideoState extends State<MarkdownVideo> {
     super.dispose();
   }
 
-  void _again() => unawaited(_check());
+  void _again() => unawaited(reload());
 
-  Future<void> _check() async {
+  @override
+  Future<void> reload() async {
+    if (_wanted) return super.reload();
     try {
       final read = await AppScope.of(context)
-          .readFile(widget.path, computerId: FilesOn.at(context), maxBytes: 64);
-      if (!mounted) return;
-      setState(() => _found = read.error.isEmpty && looksLikeVideo(read.data));
-    } on Exception {
-      if (mounted) setState(() => _found = false);
+          .readStill(path, computerId: computer, preview: previewScreen());
+      if (!mounted || _wanted) return;
+      if (read.error.isNotEmpty) {
+        setState(() => _found = false);
+        return;
+      }
+      if (read.isPreview && pictureType(read.data) != null) {
+        return await _measure(read, Uint8List.fromList(read.data));
+      }
+      // No frame: a Claktory that couldn't make one says so; one from
+      // before stills sent the file's first bytes.
+      setState(() {
+        failure = null;
+        _found =
+            read.preview == FilePreview.FILE_PREVIEW_UNAVAILABLE ||
+            looksLikeVideo(read.data);
+        _still = null;
+      });
+    } on RequestFailure catch (error) {
+      if (mounted) setState(() => failure = error.message);
     }
+  }
+
+  Future<void> _measure(FileContent read, Uint8List bytes) async {
+    try {
+      final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      final descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final pixels = Size(
+        descriptor.width.toDouble(),
+        descriptor.height.toDouble(),
+      );
+      descriptor.dispose();
+      buffer.dispose();
+      if (!mounted || _wanted) return;
+      setState(() {
+        failure = null;
+        _found = true;
+        _still = pixels.isEmpty ? null : bytes;
+        _stillPixels = pixels.width;
+        _stillSize = read.originalPixelWidth > 0 && read.originalPixelHeight > 0
+            ? Size(
+                read.originalPixelWidth.toDouble(),
+                read.originalPixelHeight.toDouble(),
+              )
+            : pixels;
+      });
+    } on Exception {
+      if (mounted && !_wanted) setState(() => _found = true);
+    }
+  }
+
+  /// Play: the first time, it comes and then plays.
+  void _play() {
+    if (_wanted) return togglePlaying();
+    setState(() => _wanted = true);
+    unawaited(
+      reload().then((_) {
+        final playback = this.playback;
+        if (mounted && playback != null && problem == null) {
+          unawaited(playback.play());
+        }
+      }),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
-    final type = TypeScale.of(context);
-    final name = _nameOf(widget.path);
-    final found = _found;
-    if (found == false) {
+    final name = _nameOf(path);
+    final label = widget.alt.isEmpty ? name : widget.alt;
+    final state = playbackState;
+    final failure = this.failure;
+    final waitsForConnection =
+        failure != null &&
+        failure != lostWhileReading &&
+        lostWithConnection(failure);
+    final file = this.file;
+    if (_found == false ||
+        (failure != null && !waitsForConnection) ||
+        (file != null && file.error.isNotEmpty) ||
+        problem != null ||
+        state.error != null) {
       return MarkdownMediaProblem(alt: widget.alt, name: name);
     }
-    if (found == null) return _Loading(name: name);
-    final label = widget.alt.isEmpty ? name : widget.alt;
-    return _MediaPress(
-      path: widget.path,
-      label: 'Play $label',
-      child: _Sized(
-        size: const Size(480, 270),
-        builder: (width, height) => Container(
-          width: width,
-          height: height,
-          decoration: BoxDecoration(
-            color: palette.sidebar,
-            borderRadius: BorderRadius.circular(Radii.panel),
-            border: Border.all(color: palette.hairline),
-          ),
-          padding: const EdgeInsets.all(Space.m),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Container(
-                width: 56,
-                height: 56,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: palette.canvas,
-                  border: Border.all(color: palette.hairline),
-                ),
-                alignment: Alignment.center,
-                child: ExtensionGlyph(
-                  icon: 'play',
-                  name: 'Play',
-                  color: palette.text,
-                  size: 24,
-                ),
-              ),
-              const SizedBox(height: Space.s),
-              Text(
-                label,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: type.caption.copyWith(color: palette.textMuted),
-              ),
-            ],
+    if (_found == null) return _Loading(name: name);
+    final still = _still;
+    final size = state.ready && state.size != Size.zero
+        ? state.size
+        : _stillSize ?? const Size(480, 270);
+    final Widget picture;
+    if (state.ready) {
+      picture = playback?.view() ?? const SizedBox.shrink();
+    } else if (still != null) {
+      picture = Builder(
+        builder: (context) => LayoutBuilder(
+          builder: (context, constraints) => Image.memory(
+            still,
+            fit: BoxFit.cover,
+            cacheWidth: _decodeWidth(
+              context,
+              constraints.maxWidth,
+              _stillPixels,
+            ),
+            gaplessPlayback: true,
+            filterQuality: FilterQuality.medium,
           ),
         ),
+      );
+    } else {
+      picture = _VideoCard(label: label);
+    }
+    final loading = _wanted && !state.ready;
+    final frame = Stack(
+      fit: StackFit.expand,
+      children: [
+        ColoredBox(color: palette.sidebar, child: picture),
+        if (loading)
+          ColoredBox(
+            color: palette.canvas.withValues(alpha: 0.85),
+            child: LoadingProgress(
+              label: loadingLabel,
+              received: received,
+              size: this.size,
+              connected: AppScope.of(context).connected,
+              note: noPreview
+                  ? "Full size: this Claktory can't make a smaller copy."
+                  : null,
+            ),
+          )
+        else if (!state.playing)
+          const Center(child: _PlayOver()),
+        if (state.ready)
+          if (previewBadge() case final badge?)
+            Positioned(left: Space.s, bottom: Space.s, child: badge),
+        Positioned(
+          top: Space.xs,
+          right: Space.xs,
+          // Playing on here while it plays there would be heard twice.
+          child: _OpenButton(
+            onTap: () {
+              unawaited(playback?.pause());
+              openFromMarkdown(context, path);
+            },
+          ),
+        ),
+      ],
+    );
+    return _Sized(
+      size: size,
+      builder: (width, height) => Container(
+        width: width,
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: palette.canvas,
+          borderRadius: BorderRadius.circular(Radii.panel),
+          border: Border.all(color: palette.hairline),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SizedBox(
+              height: height,
+              // Windows has no player of Claktory's own: a click opens
+              // its pane, which opens it in the person's player.
+              child: playsHere
+                  ? _MediaPress(
+                      path: path,
+                      label: state.playing ? 'Pause $label' : 'Play $label',
+                      onTap: _play,
+                      child: frame,
+                    )
+                  : _MediaPress(path: path, label: 'Open $label', child: frame),
+            ),
+            if (state.ready)
+              VideoControls(
+                state: state,
+                onPlay: togglePlaying,
+                onSeek: (seconds) => playback?.seek(seconds),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// A video with no frame to show: Play's place, and its words or name.
+class _VideoCard extends StatelessWidget {
+  const _VideoCard({required this.label});
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    return Padding(
+      padding: const EdgeInsets.all(Space.m),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          // Play shows over it, where this keeps its room.
+          const SizedBox(height: 56),
+          const SizedBox(height: Space.s),
+          Text(
+            label,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: TypeScale.of(context).caption
+                .copyWith(color: palette.textMuted),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Play, in the middle of a video that isn't playing.
+class _PlayOver extends StatelessWidget {
+  const _PlayOver();
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    return IgnorePointer(
+      child: Container(
+        width: 56,
+        height: 56,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: palette.sidebar.withValues(alpha: 0.92),
+          border: Border.all(color: palette.hairline),
+        ),
+        alignment: Alignment.center,
+        child: ExtensionGlyph(
+          icon: 'play',
+          name: 'Play',
+          color: palette.text,
+          size: 24,
+        ),
+      ),
+    );
+  }
+}
+
+/// Open, at a video's corner: in its own pane.
+class _OpenButton extends StatelessWidget {
+  const _OpenButton({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: palette.sidebar.withValues(alpha: 0.92),
+      ),
+      child: GlyphButton(
+        label: 'Open',
+        active: false,
+        onTap: onTap,
+        glyph: (color) =>
+            ExtensionGlyph(icon: 'maximize-2', name: 'Open', color: color),
       ),
     );
   }
@@ -814,11 +1057,15 @@ class _MediaPress extends StatelessWidget {
     required this.path,
     required this.label,
     required this.child,
+    this.onTap,
   });
 
   final String path;
   final String label;
   final Widget child;
+
+  /// What a click or tap does: opens it in its own pane unless given.
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -852,7 +1099,7 @@ class _MediaPress extends StatelessWidget {
       child: GestureDetector(
         onLongPress: () => unawaited(menu()),
         child: Pressable(
-          onTap: open,
+          onTap: onTap ?? open,
           onSecondaryTap: () => unawaited(menu()),
           builder: (context, hovered) => child,
         ),

@@ -302,6 +302,9 @@ struct Inner {
     /// every check-in.
     waiting: Vec<String>,
     waiting_asked: Option<Instant>,
+    /// What the account page asks that waits for a device's approval: the
+    /// same bell, asked for every `BELL_WHILE_PAGE_WAITS` while there's one.
+    page_approvals: Vec<v1::AccountPageApproval>,
     /// Moves to another computer the person approved with this Claktory as
     /// their source (`moves`): when they were last asked for, until when
     /// they're asked for often (a device of the person's just asked for
@@ -574,6 +577,7 @@ impl State {
             removals_asked: None,
             waiting: Vec::new(),
             waiting_asked: None,
+            page_approvals: Vec::new(),
             moves_asked: None,
             moves_soon_until: None,
             moves_turned_down: Vec::new(),
@@ -1019,6 +1023,7 @@ impl State {
                 .filter(|pending| pending.approval.is_some())
                 .map_or(0, |pending| pending.expires_ms),
             authorizations_waiting: if saved.signed_in() && !saved.revoked { inner.waiting.clone() } else { Vec::new() },
+            page_approvals_waiting: if saved.signed_in() && !saved.revoked { inner.page_approvals.clone() } else { Vec::new() },
             approval_ended: if inner.pending.is_none() && !saved.signed_in() { inner.approval_ended } else { v1::ClaktoryApprovalEnded::Unspecified }
                 .into(),
         })
@@ -1555,6 +1560,15 @@ const NOT_APPROVED_IN_TIME: &str = "This Claktory wasn't approved in time. Ask a
 /// connected; check-ins bring it too.
 const BELL_EVERY: Duration = Duration::from_secs(60);
 
+/// How often the bell is asked for while the account page waits for a
+/// device's approval: the person is usually waiting there.
+const BELL_WHILE_PAGE_WAITS: Duration = Duration::from_secs(10);
+
+/// How often the bell is asked for now.
+fn bell_every(inner: &Inner) -> Duration {
+    if inner.page_approvals.is_empty() { BELL_EVERY } else { BELL_WHILE_PAGE_WAITS }
+}
+
 /// Asks the service which computers wait for the person's approval, while
 /// this Claktory is signed in and an app is connected to hear the bell.
 /// Called with `busy` held.
@@ -1562,7 +1576,7 @@ async fn ring_bell(factory: &Arc<Factory>) {
     let account = &factory.account;
     let (service, service_key, token) = {
         let mut inner = account.lock();
-        if !inner.saved.signed_in() || inner.saved.revoked || inner.waiting_asked.is_some_and(|asked| asked.elapsed() < BELL_EVERY) {
+        if !inner.saved.signed_in() || inner.saved.revoked || inner.waiting_asked.is_some_and(|asked| asked.elapsed() < bell_every(&inner)) {
             return;
         }
         if factory.clients() == 0 {
@@ -1581,6 +1595,7 @@ async fn ring_bell(factory: &Arc<Factory>) {
         Ok(heard) => {
             let before = factory.account.lock().waiting.clone();
             heard_waiting(factory, heard.waiting.clone());
+            heard_page_approvals(factory, &heard.web_waiting);
             keep_ended(factory, &before, &heard);
         }
         Err(failure) => tracing::debug!(%failure, "couldn't ask which computers wait for approval"),
@@ -1619,6 +1634,32 @@ fn heard_waiting(factory: &Factory, mut waiting: Vec<String>) {
     if changed_now {
         changed(factory);
     }
+}
+
+/// What the account page asks that waits for a device's approval, as the
+/// service said: told to every device when it changed.
+fn heard_page_approvals(factory: &Factory, heard: &[api::WebWaiting]) {
+    let waiting: Vec<v1::AccountPageApproval> = heard
+        .iter()
+        .filter(|asked| !asked.id.is_empty() && asked.id.len() <= 200 && asked.action.len() <= 40)
+        .take(10)
+        .map(|asked| v1::AccountPageApproval { id: asked.id.clone(), action: asked.action.clone() })
+        .collect();
+    let changed_now = {
+        let mut inner = factory.account.lock();
+        let changed_now = inner.page_approvals != waiting;
+        inner.page_approvals = waiting;
+        changed_now
+    };
+    if changed_now {
+        changed(factory);
+    }
+}
+
+/// Tests: the account's problem, as the person sees it.
+#[cfg(feature = "test-hooks")]
+pub fn set_problem_for_tests(factory: &Factory, problem: &str) {
+    factory.account.set_problem(problem);
 }
 
 /// Tests only: asks the service for the bell at once, rather than within
@@ -2328,6 +2369,7 @@ async fn check_in(factory: &Arc<Factory>) {
             // else is awaited (and broadcast).
             account.save();
             heard_waiting(factory, checked.authorizations_waiting.clone());
+            heard_page_approvals(factory, &checked.web_waiting);
             moves::heard_waiting(factory, &checked.moves_waiting);
             removed_heard(factory, &checked).await;
             reseal(factory, checked.epoch).await;
@@ -2862,7 +2904,7 @@ async fn tick(factory: &Arc<Factory>) -> Duration {
     }
     // The bell, asked again while an app is connected.
     if factory.clients() > 0 {
-        next = next.min(inner.waiting_asked.map_or(Duration::ZERO, |asked| BELL_EVERY.saturating_sub(asked.elapsed())));
+        next = next.min(inner.waiting_asked.map_or(Duration::ZERO, |asked| bell_every(&inner).saturating_sub(asked.elapsed())));
     }
     if let Some(due) = moves::next_due(&inner, factory.clients() > 0) {
         next = next.min(due);

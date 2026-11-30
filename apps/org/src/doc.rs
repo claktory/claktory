@@ -438,10 +438,17 @@ pub fn endpoint(text: &str) -> Result<String, String> {
     Ok(key)
 }
 
-/// `directory` with one more Claktory, `name`, whose endpoint key is `key`;
-/// never the organization's own (`here`), nor one listed already, by key or
-/// by name.
-pub fn add_place(body: &Value, key: &str, name: &str, here: &str) -> Result<Value, String> {
+/// The roles a Claktory can be added with: a member's, or the
+/// organization's chat Claktory, which hosts its rooms.
+pub const ADDED_ROLES: [&str; 2] = ["member", "chat"];
+
+/// `directory` with one more Claktory, `name`, whose endpoint key is `key`,
+/// in `role` (member or chat); never the organization's own (`here`), nor
+/// one listed already, by key or by name, nor a second chat Claktory.
+pub fn add_place(body: &Value, key: &str, name: &str, role: &str, here: &str) -> Result<Value, String> {
+    if !ADDED_ROLES.contains(&role) {
+        return Err(format!("A Claktory is added as one of {}.", ADDED_ROLES.join(", ")));
+    }
     let key = endpoint(key)?;
     let name = name.trim();
     if name.is_empty() {
@@ -460,9 +467,15 @@ pub fn add_place(body: &Value, key: &str, name: &str, here: &str) -> Result<Valu
     if places.iter().any(|place| place.name.to_lowercase() == name.to_lowercase()) {
         return Err(format!("A Claktory called {name} is listed already."));
     }
+    if role == "chat"
+        && let Some(chat) = places.iter().find(|place| place.role == "chat" && !place.archived)
+    {
+        let org = body.get("name").and_then(Value::as_str).filter(|name| !name.trim().is_empty()).unwrap_or("The organization");
+        return Err(format!("{org}'s groups already run on {}.", chat.name));
+    }
     let mut next = object(body);
     let mut listed = list(body, "places").to_vec();
-    listed.push(json!({"id": key, "name": name, "role": "member", "addresses": [], "archived": false}));
+    listed.push(json!({"id": key, "name": name, "role": role, "addresses": [], "archived": false}));
     next.insert("places".into(), Value::Array(listed));
     Ok(Value::Object(next))
 }

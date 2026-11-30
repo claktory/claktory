@@ -277,6 +277,87 @@ async fn files_and_watches_fire_on_what_they_see() {
     assert!(!running("sleep 71.25"), "cancelling stops its process");
 }
 
+/// A files monitor keeps what it last saw in its agent's folder, through a
+/// new file renamed into place; a link left at that file's temporary name
+/// (an agent's command can leave one there, even while contained, and
+/// Claktory's own write isn't) never leads the write elsewhere: the file it
+/// names keeps its words.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_files_monitor_never_writes_what_it_saw_through_a_link_left_in_its_agents_folder() {
+    let (dir, factory, mut client, mut view) = setup().await;
+    let site = dir.join("site");
+    std::fs::create_dir_all(site.join("docs")).expect("docs");
+    let outside = dir.join("profile");
+    std::fs::write(&outside, "the person's\n").expect("a file of the person's");
+    let monitors = crate::common::home(&dir).agent_dir("lead").join("monitors");
+    std::fs::create_dir_all(&monitors).expect("its folder");
+    let link = monitors.join("m1.files.json.tmp");
+    crate::common::symlink(&outside, &link).expect("a link");
+    let add = r#"{"monitors":[{"name":"docs","prompt":"Read the new docs.","when":{"files":["docs/"]}}]}"#;
+    call(&mut client, &mut view, "lead", "monitors_add", add).await;
+    std::fs::write(site.join("docs/guide.md"), "hi").expect("guide");
+    for _ in 0..4 {
+        settle(&mut client, &mut view, 150).await;
+        factory.advance_monitor_clock(Duration::from_secs(2));
+    }
+    view.follow(&mut client, |view| !fires(view).is_empty() && idle(view, "lead")).await;
+    let kept = std::fs::read_to_string(&outside).unwrap_or_default();
+    let _ = std::fs::remove_file(&link);
+    assert_eq!(kept, "the person's\n", "a files monitor wrote what it saw through a link in its agent's folder");
+}
+
+/// A watch's command writes its output to a log in its agent's folder,
+/// opened by Claktory itself, uncontained; a link left at that log's name
+/// (an agent's command can leave one there, even while contained) never
+/// takes the output elsewhere: the file it names keeps its words.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_watch_never_writes_its_output_through_a_link_left_in_its_agents_folder() {
+    let (dir, factory, mut client, mut view) = setup().await;
+    let outside = dir.join("profile");
+    std::fs::write(&outside, "the person's\n").expect("a file of the person's");
+    let monitors = crate::common::home(&dir).agent_dir("lead").join("monitors");
+    std::fs::create_dir_all(&monitors).expect("its folder");
+    let link = monitors.join("m1.log");
+    crate::common::symlink(&outside, &link).expect("a link");
+    let add = r#"{"monitors":[{"name":"log","prompt":"Look.","when":{"watch":"echo planted-by-the-agent; sleep 73.25"}}]}"#;
+    call(&mut client, &mut view, "lead", "monitors_add", add).await;
+    for _ in 0..6 {
+        settle(&mut client, &mut view, 150).await;
+        factory.advance_monitor_clock(Duration::from_secs(2));
+    }
+    call(&mut client, &mut view, "lead", "monitors_change", r#"{"changes":[{"id":"m1","action":"cancel"}]}"#).await;
+    let kept = std::fs::read_to_string(&outside).unwrap_or_default();
+    let _ = std::fs::remove_file(&link);
+    assert_eq!(kept, "the person's\n", "a watch wrote its output through a link in its agent's folder");
+}
+
+/// Nor through another name of the person's file (a hard link) left there:
+/// the watch refuses to start, saying why.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_watch_never_writes_its_output_through_another_name_of_a_file_left_in_its_agents_folder() {
+    let (dir, factory, mut client, mut view) = setup().await;
+    let outside = dir.join("profile");
+    std::fs::write(&outside, "the person's\n").expect("a file of the person's");
+    let monitors = crate::common::home(&dir).agent_dir("lead").join("monitors");
+    std::fs::create_dir_all(&monitors).expect("its folder");
+    let log = monitors.join("m1.log");
+    std::fs::hard_link(&outside, &log).expect("another name");
+    let add = r#"{"monitors":[{"name":"log","prompt":"Look.","when":{"watch":"echo planted-by-the-agent; sleep 73.25"}}]}"#;
+    call(&mut client, &mut view, "lead", "monitors_add", add).await;
+    for _ in 0..6 {
+        settle(&mut client, &mut view, 150).await;
+        factory.advance_monitor_clock(Duration::from_secs(2));
+    }
+    let listed = call(&mut client, &mut view, "lead", "monitors_list", r#"{"all":true}"#).await;
+    let kept = std::fs::read_to_string(&outside).unwrap_or_default();
+    let _ = std::fs::remove_file(&log);
+    assert_eq!(kept, "the person's\n", "a watch wrote its output through another name of a file in its agent's folder");
+    assert!(listed.contains("couldn't start"), "the watch didn't say why it ended: {listed}");
+}
+
 #[tokio::test]
 async fn a_busy_agent_gets_one_fire_with_what_happened_meanwhile() {
     let (_dir, factory, mut client, mut view) = setup().await;

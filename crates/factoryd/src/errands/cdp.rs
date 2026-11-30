@@ -297,6 +297,7 @@ pub(crate) fn find_chrome() -> Option<PathBuf> {
 pub(crate) struct Local {
     pipe: Mutex<Option<Pipe>>,
     group: i32,
+    profile: std::path::PathBuf,
     _child: tokio::process::Child,
 }
 
@@ -405,7 +406,7 @@ impl Local {
                 kept.extend_from_slice(rest);
             }
         });
-        Ok(Local { pipe: Mutex::new(Some(Pipe { send, receive })), group, _child: child })
+        Ok(Local { pipe: Mutex::new(Some(Pipe { send, receive })), group, profile: profile.to_owned(), _child: child })
     }
 }
 
@@ -419,6 +420,7 @@ impl Transport for Local {
 
 impl Drop for Local {
     fn drop(&mut self) {
+        let socket = singleton_folder(&self.profile);
         #[cfg(unix)]
         if self.group > 0 {
             // SAFETY: a plain signal to the group Chrome leads.
@@ -426,7 +428,30 @@ impl Drop for Local {
                 libc::killpg(self.group, libc::SIGKILL);
             }
         }
+        // Chrome removes it only when it quits by itself, never when killed.
+        if let Some(folder) = socket {
+            let _ = std::fs::remove_dir_all(folder);
+        }
     }
+}
+
+/// The folder in the temporary folder that holds the socket Chrome keeps
+/// for `profile` (its `SingletonSocket` links there, since a socket's path
+/// can't be long), when it's one of Chrome's own: nothing else is removed.
+fn singleton_folder(profile: &Path) -> Option<std::path::PathBuf> {
+    let socket = std::fs::read_link(profile.join("SingletonSocket")).ok()?;
+    let linked = socket.parent()?;
+    if !std::fs::symlink_metadata(linked).is_ok_and(|meta| meta.is_dir()) {
+        return None;
+    }
+    let folder = linked.canonicalize().ok()?;
+    let name = folder.file_name()?.to_str()?;
+    let chromes = ["com.google.chrome.for.testing.", "com.google.Chrome.", "org.chromium.Chromium."];
+    if !chromes.iter().any(|chrome| name.trim_start_matches('.').starts_with(chrome)) {
+        return None;
+    }
+    let temp = std::env::temp_dir().canonicalize().ok()?;
+    (folder.parent() == Some(temp.as_path())).then_some(folder)
 }
 
 #[cfg(test)]
@@ -511,8 +536,7 @@ mod tests {
             eprintln!("no Chrome here: skipped");
             return;
         };
-        let profile = std::env::temp_dir().join(format!("factoryd-cdp-{}", std::process::id()));
-        std::fs::create_dir_all(&profile).unwrap();
+        let profile = crate::test_dir::create(&std::env::temp_dir());
         let local = Local::start(&chrome, &profile).unwrap();
         let cdp = Cdp::new(local.connect().unwrap());
         assert!(local.connect().is_err());
@@ -543,7 +567,9 @@ mod tests {
         let wrong = cdp.call("No.suchMethod", json!({}), None).await;
         assert!(matches!(wrong, Err(Error::Refused(..))), "{wrong:?}");
         let group = local.group;
+        let socket = singleton_folder(&profile).expect("Chrome's socket folder");
         drop(local);
+        assert!(!socket.exists(), "Chrome's socket folder outlived it: {}", socket.display());
         assert_eq!(cdp.call("Browser.getVersion", json!({}), None).await, Err(Error::Closed));
         // SAFETY: signal 0 only asks whether the group is still there.
         let gone = (0..50).any(|_| {

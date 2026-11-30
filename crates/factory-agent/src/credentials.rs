@@ -290,6 +290,67 @@ fn accounts_value(accounts: &[Account]) -> Result<Option<Value>, Error> {
     Ok(Some(value))
 }
 
+/// Adds `more` after `provider_id`'s accounts in `all`: sign-ins kept
+/// elsewhere (an organization's seats, kept apart in a Claktory's vault)
+/// to be used as its own while they're loaded.
+pub fn add_accounts(all: &mut Map<String, Value>, provider_id: &str, more: Vec<Account>) -> Result<(), Error> {
+    if more.is_empty() {
+        return Ok(());
+    }
+    let mut accounts = parse_accounts(all.get(provider_id))?;
+    accounts.extend(more);
+    if let Some(value) = accounts_value(&accounts)? {
+        all.insert(provider_id.to_owned(), value);
+    }
+    Ok(())
+}
+
+/// Takes `provider_id`'s accounts whose ids are in `ids` out of `all`, to
+/// be kept elsewhere again (`add_accounts`): those taken, as they are now.
+pub fn take_accounts(all: &mut Map<String, Value>, provider_id: &str, ids: &[String]) -> Result<Vec<Account>, Error> {
+    let accounts = parse_accounts(all.get(provider_id))?;
+    let (taken, kept): (Vec<Account>, Vec<Account>) = accounts.into_iter().partition(|account| ids.contains(&account.id));
+    if taken.is_empty() {
+        return Ok(taken);
+    }
+    match accounts_value(&kept)? {
+        Some(value) => all.insert(provider_id.to_owned(), value),
+        None => all.remove(provider_id),
+    };
+    Ok(taken)
+}
+
+/// Takes every account whose id starts with `mark` out of `all`, whatever
+/// its provider: (provider id, account). An entry that can't be read as
+/// accounts is left, unless it names an id with the mark, which fails.
+pub fn take_marked(all: &mut Map<String, Value>, mark: &str) -> Result<Vec<(String, Account)>, Error> {
+    let mut taken = Vec::new();
+    let providers: Vec<String> = all.keys().cloned().collect();
+    for provider_id in providers {
+        let accounts = match parse_accounts(all.get(&provider_id)) {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                let text = all.get(&provider_id).map(Value::to_string).unwrap_or_default();
+                if text.contains(&format!("\"{mark}")) {
+                    return Err(error);
+                }
+                continue;
+            }
+        };
+        let ids: Vec<String> = accounts.iter().filter(|account| account.id.starts_with(mark)).map(|account| account.id.clone()).collect();
+        if ids.is_empty() {
+            continue;
+        }
+        taken.extend(take_accounts(all, &provider_id, &ids)?.into_iter().map(|account| (provider_id.clone(), account)));
+    }
+    Ok(taken)
+}
+
+/// Whether `provider_id`'s accounts in `all` include one with the id `id`.
+pub fn has_account(all: &Map<String, Value>, provider_id: &str, id: &str) -> bool {
+    parse_accounts(all.get(provider_id)).is_ok_and(|accounts| accounts.iter().any(|account| account.id == id))
+}
+
 /// The fields of a stored credential that are no secret, nor made from one:
 /// what an outline keeps.
 const OUTLINED: [&str; 10] = [

@@ -41,22 +41,24 @@ Future<TunnelHandle> openTunnel({
   lookup: lookup,
 );
 
-/// Opens a tunnel to one of an organization's Claktories, [endpoint_id]
-/// (its relays [relays] and [lookup], from the organization's link, and
-/// its direct [addresses]), as the organization identity whose key is
-/// [device_key]: on an endpoint of that identity's own, homed only on the
+/// Opens a tunnel to one of the organization [org]'s (base64url) Claktories,
+/// [endpoint_id] (its relays [relays] and [lookup], from the organization's
+/// link answer as it writes them, and its direct [addresses]), as the
+/// organization identity whose key is [device_key]: on an endpoint of that identity's own, homed only on the
 /// organization's relays and looking Claktories up only in its lookup
 /// (none when the link names none), never Claktory's or n0's, so nothing of
 /// the personal identity meets the organization's. Otherwise the same as
 /// [open_tunnel].
 Future<TunnelHandle> openOrgTunnel({
   required String deviceKey,
+  required String org,
   required String endpointId,
   required List<String> relays,
   required List<String> addresses,
   required String lookup,
 }) => RustLib.instance.api.crateApiTunnelOpenOrgTunnel(
   deviceKey: deviceKey,
+  org: org,
   endpointId: endpointId,
   relays: relays,
   addresses: addresses,

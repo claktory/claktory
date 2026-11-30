@@ -4,6 +4,7 @@ import 'package:factory_app/connections.dart';
 import 'package:factory_app/controls.dart' show Field;
 import 'package:factory_app/drafts.dart';
 import 'package:factory_app/main.dart';
+import 'package:factory_app/name_step.dart' show StepCard;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/rail.dart';
 import 'package:factory_app/setup.dart';
@@ -110,6 +111,16 @@ void main() {
     );
     expect(find.byType(ConnectStep), findsOneWidget);
     expect(find.text('Connect to your Claktory'), findsOneWidget);
+    // On the canvas, with no Claktory behind it to dim.
+    final ground = tester.widget<ColoredBox>(
+      find
+          .descendant(
+            of: find.byType(StepCard),
+            matching: find.byType(ColoredBox),
+          )
+          .first,
+    );
+    expect(ground.color.a, 1.0);
 
     await tester.enterText(_field, 'nonsense');
     await pumpFrames(tester);
@@ -235,6 +246,27 @@ void main() {
         'install': const InstallResult(result: 'installed'),
       },
     );
+    channel.appOnlyMark = true;
+    await tester.tap(find.text('Set up Claktory on this Mac'));
+    await pumpFrames(tester);
+    expect(channel.appOnlyMark, isFalse);
+    expect(channel.runs, ['install --check', 'install']);
+    expect(find.byType(ConnectStep), findsNothing);
+  });
+
+  testWidgets("the email view also offers Set up Claktory on this Mac, the "
+      'way back from choosing another computer by mistake', (tester) async {
+    final (channel, _) = await showApp(
+      tester,
+      local: false,
+      results: {
+        'install --check': const InstallResult(result: 'not_installed'),
+        'install': const InstallResult(result: 'installed'),
+      },
+    );
+    await tester.tap(find.text('Sign in with your email instead'));
+    await pumpFrames(tester);
+    expect(find.text('Use a code instead'), findsOneWidget);
     channel.appOnlyMark = true;
     await tester.tap(find.text('Set up Claktory on this Mac'));
     await pumpFrames(tester);

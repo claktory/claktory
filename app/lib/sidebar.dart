@@ -42,7 +42,7 @@ import 'computers.dart'
 import 'controls.dart';
 import 'forms.dart';
 import 'highlights.dart';
-import 'inbox.dart' show needsYouCount, needsYouLabel;
+import 'inbox.dart' show needsYouCount, needsYouLabel, openNeedsYouHistory;
 import 'identity.dart';
 import 'loopback_forward.dart' show ForwardingsLine;
 import 'markdown.dart';
@@ -64,7 +64,9 @@ import 'people/people_view.dart' show peopleAvailable, showPeople;
 import 'phone.dart' show PhoneProjects;
 import 'pinned_agents.dart';
 import 'pipe_groups.dart';
-import 'places_search.dart' show Found, FoundKind;
+import 'focus_mode.dart' show focusModeOf, setFocusMode;
+import 'primary_key.dart' show primaryIsMeta, primaryPressed;
+import 'places_search.dart' show Found, FoundKind, needsYouHistoryPlace;
 import 'search_box.dart' show SidebarSearchField;
 import 'app_dock.dart' show openApp;
 import 'mobile/device.dart' show hardwareKeyboard;
@@ -161,12 +163,14 @@ class Sidebar extends StatelessWidget {
                 const SizedBox(height: Space.s),
               ],
               // Everything that waits for the person in one place, on a
-              // Mac and in a phone's drawer alike: there only while
-              // something does.
-              if (needsYouCount(workspace) case final count when count > 0) ...[
-                _NeedsYouRow(count: count),
-                SizedBox(height: phone ? Space.m : Space.s),
-              ],
+              // Mac and in a phone's drawer alike, always there: a badge
+              // while a request waits, none for an item no one has asked
+              // about yet, and with nothing at all, its way to History.
+              _NeedsYouRow(
+                count: needsYouCount(workspace),
+                quiet: workspace.unaskedItems.isEmpty,
+              ),
+              SizedBox(height: phone ? Space.m : Space.s),
               if (topAgents.isNotEmpty)
                 _Place(
                   projectId: focused == null ? '' : rivetBeside!.projectId,
@@ -458,18 +462,22 @@ class Sidebar extends StatelessWidget {
         ),
       ),
     );
-    // ⌘1 to ⌘9 open the pins and ⌘Z undoes a move on a Mac; an iPad lists
-    // them in its own commands.
-    return defaultTargetPlatform == TargetPlatform.macOS
-        ? _PinKeys(child: sidebar)
-        : sidebar;
+    // ⌘1 to ⌘9 open the pins and ⌘Z undoes a move on a Mac, with Ctrl on
+    // Windows and Linux; an iPad lists them in its own commands.
+    return switch (defaultTargetPlatform) {
+      TargetPlatform.macOS ||
+      TargetPlatform.windows ||
+      TargetPlatform.linux => _PinKeys(child: sidebar),
+      _ => sidebar,
+    };
   }
 }
 
 /// ⌘1 to ⌘9 open the pins' conversations in order, as Messages does its
 /// pinned conversations: wherever the keys are, a field's or nothing's,
 /// but not under a dialog or a page opened over the window. ⌘Z undoes a
-/// move in the sidebar while it's offered; ⌘, opens Settings.
+/// move in the sidebar while it's offered; ⌘, opens Settings. Ctrl for ⌘
+/// on Windows and Linux.
 class _PinKeys extends StatefulWidget {
   const _PinKeys({required this.child});
 
@@ -507,16 +515,20 @@ class _PinKeysState extends State<_PinKeys> {
   bool _key(KeyEvent event) {
     if (event is! KeyDownEvent) return false;
     final keys = HardwareKeyboard.instance;
-    if (!keys.isMetaPressed ||
+    // This system's own modifier: ⌘ on a Mac, Ctrl on Windows and Linux.
+    if (!primaryPressed ||
         keys.isShiftPressed ||
         keys.isAltPressed ||
-        keys.isControlPressed) {
+        (primaryIsMeta ? keys.isControlPressed : keys.isMetaPressed)) {
       return false;
     }
     if (event.logicalKey == LogicalKeyboardKey.keyZ) return _undoMove();
     if (event.logicalKey == LogicalKeyboardKey.comma) {
       if (!mounted || modalOpen) return false;
       if (ModalRoute.of(context)?.isCurrent == false) return false;
+      // Out of focus mode first, as the Mac's Settings… menu item does.
+      final backend = AppScope.of(context);
+      if (focusModeOf(backend).value) setFocusMode(backend, false);
       AppScope.openPage(context, AppPage.settings);
       return true;
     }
@@ -599,6 +611,10 @@ void openFound(BuildContext context, Found found, {bool? focusComposer}) {
       openApp(context, app, found.id.split('/').last);
     case _ when found.kind == FoundKind.settings:
       AppScope.openSettingsAt(context, found.section, setting: found.setting);
+    case _ when found.kind == FoundKind.needsYou:
+      found.id == needsYouHistoryPlace
+          ? openNeedsYouHistory(context)
+          : AppScope.openPage(context, AppPage.inbox);
   }
 }
 
@@ -6252,9 +6268,12 @@ class _PipeGroupRow extends StatelessWidget {
 /// iPad; in a phone's drawer a tap pushes the page,
 /// the row in the drawer's sizes as its footer's places.
 class _NeedsYouRow extends StatelessWidget {
-  const _NeedsYouRow({required this.count});
+  const _NeedsYouRow({required this.count, required this.quiet});
 
   final int count;
+
+  /// No item waits either, so with no [count] it opens on History.
+  final bool quiet;
 
   @override
   Widget build(BuildContext context) {
@@ -6266,8 +6285,12 @@ class _NeedsYouRow extends StatelessWidget {
       height: phone ? 40 : 28,
       selected: !phone && AppScope.pageShown(context, AppPage.inbox),
       // On a computer and a wide iPad, focus mode at once, full window; a
-      // narrow window, the page.
-      onTap: phone
+      // narrow window, the page. With nothing waiting, History.
+      onTap: count == 0 && quiet
+          ? !phone && AppScope.pageShown(context, AppPage.inbox)
+                ? () => AppScope.togglePage(context, AppPage.inbox)
+                : () => openNeedsYouHistory(context)
+          : phone
           ? () => AppScope.openPage(context, AppPage.inbox)
           : needsYouIsFocusMode(context)
           ? () => openFocusMode(context)
@@ -6343,7 +6366,7 @@ class _NeedsYouRow extends StatelessWidget {
                 },
               ),
             ),
-            onFirstLine(_needsYou(needsYouLabel(count), count)),
+            if (count > 0) onFirstLine(_needsYou(needsYouLabel(count), count)),
           ],
         );
       },

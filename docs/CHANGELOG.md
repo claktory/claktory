@@ -6,6 +6,54 @@ Every change adds a line under `## Unreleased`: "Added …", "Fixed …", "Chang
 
 ## Unreleased
 
+## v0.1.35
+Released 2026-11-30 11:17 UTC.
+Organizations come to Claktory, agents' commands stay contained wherever your computer can, and sound files play beside the conversation.
+- Added: Join your organization: open the link your admin shares and sign in with your work Google account. Claktory then shows its people, Claktories and devices, and you work with agents on the Claktory your admin started for you. A new device waits until one you already use allows it.
+- Added: Groups in your organization: talk with several people in one conversation, and add people, make admins or leave in Members. Groups is under Chats in the sidebar on a Mac or iPad, and in the menu on iPhone and Android; New group is there when your organization lets you make groups.
+- Added: Rivet can create your organization on a server you reach over ssh, from the starter file your organization's provider gave you. You approve it in one request, and it shows each step as it goes.
+- Added: Your organization's admins can start a Claktory for someone on one of the organization's computers: in Claktories, choose Start a new Claktory, then give it a name, a computer and a size. Started from here shows where each one is, and why one didn't start. Only an admin can start one, from their own device; agents can't.
+- Added: Settings → Security → Contain agents' commands keeps what agents run away from Claktory's keys, your clipboard, your account settings and anything that would run later as you. While it's on, only an admin agent such as Rivet can change Claktory's settings, and only you can turn it on or off.
+- Added: Agents working on another computer have their commands contained there too, so they can't read Claktory's keys or other projects' files there. A computer that can't contain them says what it needs in Settings → Computers and runs none of their commands until it can.
+- Added: On a Mac, agents can use Docker or podman: turn on Docker in an agent's settings, or approve the agent's request (Rivet can ask for another agent). An agent's containers reach only that agent's own folders, and turning Docker off stops and removes them.
+- Added: With containment on, an agent can install with Homebrew once you allow it: turn on Homebrew in the agent's settings, or approve the agent's request. The agent can upgrade or remove only what it installed.
+- Added: Sound files such as MP3, M4A, WAV and FLAC open beside the conversation in a player of their own. Click or drag along it to jump to any part; it keeps playing while you switch agents, lock your phone or leave Claktory. On an iPad, Panes marks the one that's playing. Settings → Display → How windows open has a row for them, to have them fill the window.
+- Added: A lead's checklist has a Team switch, showing the whole team's items in one place: what waits for you first, with how far each request has got, the commits that landed for work in progress, and what's blocked, grouped by what it waits on.
+- Added: In a wide pane, the checklist shows each item on one line, with what it waits for and its goal. Open one (click it, or J, K and Return) for its details, history and a reply; in the whole window, ⌘B shows a board.
+- Added: On a phone, the checklist's page has More at its top, with How to read the checklist and Add goal…, as the checklist has beside a conversation on a Mac.
+- Added: Codes that let someone in, such as a new device's code, a pipe's invite or a computer's join code, are hidden from agents as secrets are, wherever they show up.
+- Added: When claktory.com/account asks for your approval before deleting your account or removing a Claktory or device, your devices get a request in Needs you and a notification, and nothing changes until you allow it.
+- Added: Rivet can tell you whether agents' commands are contained, and turn containment on when you ask. Turning it off always takes your approval.
+- Added: When an agent asks you to run a command, the request now warns you if it runs what's in files agents can change, such as a Makefile, a compose file, a project's build or install scripts or git's settings and hooks, and when it gives a container your whole computer.
+- Added: Claktory now notices when anything else adds lines to an agent's conversation, leaves them out and tells you in Needs you. With containment on, an agent's commands also can't change another agent's conversation or tasks.
+- Added: Rivet hears when a computer your agents work on runs low on memory or disk space, or its processors stay busy, as it does for this Mac, and the Resources tool shows every computer. Each computer's processors, memory and disk are kept for 90 days, so you can ask Rivet for charts of them over time.
+- Added: Agents can start builds and test suites as heavy jobs, which take turns for a few build slots instead of all running at once and slowing your computer down. An agent sees its place in the queue, and a lead can move one to the front, as you can in the Tasks panel. Choose how many run at once in Settings → Resources, and for each computer in Settings → Computers.
+- Changed: Claktory now keeps agents' commands contained wherever your computer can, unless you turn it off in Settings → Security, and tells you once in Needs you. It works on Linux too: on Ubuntu, the installer asks for your password once to allow it.
+- Changed: Needs you is always in the sidebar, so you can look back at what you answered at any time: with nothing waiting, it opens on History. Search finds Needs you and History too.
+- Changed: On iPad, the checklist and other panels sit beside the conversation whenever both fit, as on an 11-inch iPad in portrait, in Stage Manager or in half of Split View, instead of waiting behind a Conversation and Checklist switch.
+- Changed: On Windows, Claktory's window has no separate title bar any more: its top bar reaches the top of the window, with Minimize, Maximize and Close at its right as in other Windows apps, Snap layouts included.
+- Changed: In Needs you's focus mode, the conversation beside a request now has its own header, Conversation, lined up with the request's.
+- Changed: When an agent asks for a secret it already has, it's first told to check the error it got. If it asks again, the request says so and lets you paste a new value, which replaces it for every agent that has it, or ask the agent what failed. Pasting a secret's value also warns when it looks like a whole NAME=value line, has quotes round it, or is an API key saved as a file.
+- Fixed: On Windows and Linux, Ctrl+=, Ctrl+- and Ctrl+0 zoom Claktory even when nothing in the window has focus, such as on an agent that can't run.
+- Fixed: Right-clicking a link in an agent's words or in a request, inside a sentence or alone, offers Open Link and Copy Link, which copies the whole address instead of the one word under the pointer.
+- Fixed: When Rivet asks again for an app's access while its earlier request for that app is still waiting, the new request replaces the old one, so Needs you no longer shows both. History lists the earlier one as withdrawn and says why.
+- Fixed: Videos in Markdown files show their first frame instead of a blank box, and play right where they are, also from another computer. Open, at the video's corner, still opens it in its own pane; on Windows, a click opens it there.
+- Fixed: In focus mode, Done on a step after pressing Can't do this with nothing typed (which asks what's in the way) now shows the next step, instead of moving on to another request.
+- Fixed: Your agents' browsers read a long label or title in full again, such as a site's agreement next to its tick box, and a long page's text up to the length they asked for, while still never showing any part of one of your secrets where the text was cut.
+- Fixed: On Windows, an organization's join link opened from your browser or another app now opens Join an organization in Claktory, instead of only bringing Claktory to the front.
+- Fixed: On Windows and Linux, Ctrl+, opens Settings, from focus mode too, and Ctrl+1 to Ctrl+9 open your pinned agents, as ⌘ does on a Mac.
+- Fixed: The first launch's choices can be reached with Tab and opened with Enter or Space, and this computer no longer shows a red dot in the rail before it's set up.
+- Fixed: Claktory never reads or writes your files through a link an agent leaves in its own folder or a project's folder, such as at a monitor's log, a background task's log, an upload, its database or a pipe's inbox.
+- Fixed: Rivet's request to let an app read your data says where the data could go only once, instead of again under sources that already say it.
+- Fixed: In focus mode, Claktory's own alerts and other requests with no conversation behind them no longer show Conversation beside them repeating the request, and their row in the list shows Claktory's cog instead of a question mark.
+- Fixed: A checklist item's history names agents as you know them, such as Owner: Lea, instead of by their ids.
+- Fixed: Questions and requests still waiting when you clear an agent's conversation now show in Needs you's History as withdrawn, with why, so you can see they were asked.
+- Fixed: Setting up Claktory or connecting to one for the first time now starts on a clean window, not over an empty, dimmed Claktory that looked broken.
+- Fixed: An agent can't send a private key from elsewhere on your computer through a pipe by giving its file another name: Claktory recognises the key inside the file and refuses to send it.
+- Fixed: When the only things waiting are checklist items no agent has asked you about yet, Needs you stays in the sidebar, with no number, and opens with them listed.
+- Fixed: On a wide Android window, Back closes the checklist's help before it changes the pane, and goes from an opened item back to the list.
+- Fixed: On an iPad, the checklist's goals, items, All goals and Show fewer are a finger's height, as on a phone. At the largest text sizes a goal's number no longer breaks across lines, headings and an item's details stay whole, and an item opens in the list's place until there's room beside it.
+
 ## v0.1.34
 Released 2026-11-30 07:09 UTC.
 Rivet can install updates and manage sign-ins with your approval, Search finds agents and places in Claktory, and agents use websites more as you do.
@@ -13,7 +61,7 @@ Rivet can install updates and manage sign-ins with your approval, Search finds a
 - Added: Settings → Devices shows this Claktory's key with Copy, to tell someone which Claktory you mean, and How devices find this Claktory lets you choose the public directory, not publishing, or a server of your own.
 - Changed: The checklist reads as a to-do list. What waits for you comes first, with Answer, then what's in progress, blocked and open; parked and done items fold away. Click a goal to see only its items, and ? explains each mark.
 - Changed: On Windows, Claktory's installer no longer sets up agents on your PC by itself: the first time you open Claktory, choose Set up on this PC, Join an organization or Use a Claktory on another computer.
-- Changed: Rivet asks you before letting an agent send to a pipe, in the same request as adding agents to it. An agent limited to a pipe stays limited after it's taken out of the pipe, until you let it go in the pipe's settings or clear its conversation.
+- Changed: Rivet asks you before letting an agent send to a pipe, in a request of its own like the one for adding agents. An agent limited to a pipe stays limited after leaving it, until you let the agent go in the pipe's settings or clear the agent's conversation.
 - Changed: Your agents use websites more as you do. Their mouse moves along a curve, starts scrolling where it already is, and on a Mac lands between pixels as a Mac's does. They type with their fingers rolling from one key to the next, a key now and then resting a moment longer, and in a message or a post they sometimes hit a key's neighbour and take it back. Logins Claktory types never slip.
 - Fixed: On Windows, a secret you copy in Settings → Secrets now stays out of clipboard history (Win+V) and the cloud clipboard, and is cleared after a minute unless you've copied something else.
 - Fixed: Websites no longer take your agents' browsers for a virtual machine where they run without graphics hardware, such as on a Linux server: they show no 3D graphics there, as your own Chrome on that computer would.

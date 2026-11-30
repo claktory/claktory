@@ -119,7 +119,10 @@ pub(crate) fn take(
         if size > most {
             return Err(refused("too_large"));
         }
-        let bytes = std::fs::read(&path).map_err(|_| refused("invalid"))?;
+        // Read from what was opened, never one of Claktory's keys while
+        // agents' commands are contained, whatever was swapped in after the
+        // walk.
+        let bytes = crate::sandbox::read_unless_key(&path, most).map_err(|_| refused("invalid"))?;
         if bytes.len() as u64 > most {
             return Err(refused("too_large"));
         }

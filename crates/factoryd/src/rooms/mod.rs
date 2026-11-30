@@ -1,7 +1,11 @@
-//! Rooms: messaging on a Claktory that hosts them (`rooms.host`, off unless
-//! set), for principals it can verify over links (`crate::link`). The
-//! organization's chat Claktory is one whose bootstrap turns it on; nothing
-//! here knows about organizations beyond whom a room record may name.
+//! Rooms: messaging on a Claktory that hosts them, for principals it can
+//! verify over links (`crate::link`). In an organization the one Claktory
+//! that hosts them is the chat Claktory its signed directory names, whatever
+//! any Claktory's settings say: a member that turned `rooms.host` on still
+//! sends its people's devices to the chat Claktory, and serves no room
+//! itself. Outside one, `rooms.host` (off unless set) says whether this one
+//! hosts. Beyond that, nothing here knows about organizations but whom a
+//! room record may name.
 //!
 //! - **Who's in a room** is the host's room records (`room_records`): each
 //!   `room_member` or `room_admin` on one room of this host, for one person
@@ -110,9 +114,27 @@ fn failed(error: rusqlite::Error) -> Refusal {
     Refusal { status: claktory_link::envelope::Status::Error, code: "internal".to_owned(), message: String::new() }
 }
 
+/// Whether this Claktory is in an organization: one it trusts as its own,
+/// or one it's pinned to, or it can't tell yet.
+fn in_organization(factory: &Factory) -> bool {
+    link::organization(factory).is_some() || crate::feed::pinned_as_read(factory) != Some(false)
+}
+
+/// The Claktory that hosts this one's rooms: in an organization the chat
+/// Claktory its directory names, else this one when `setting`
+/// (`rooms.host`) is on.
+fn rooms_host(factory: &Factory, setting: bool) -> Option<claktory_link::Key> {
+    if in_organization(factory) {
+        return live::chat(factory);
+    }
+    if setting { link::here(factory) } else { None }
+}
+
 /// Whether this Claktory hosts rooms now.
 fn hosting(factory: &Factory) -> bool {
-    factory.lock().config.rooms.host
+    let setting = factory.lock().config.rooms.host;
+    let here = link::here(factory);
+    here.is_some() && rooms_host(factory, setting) == here
 }
 
 /// Who a room record may name (M13-3): a person of this host's
@@ -373,6 +395,10 @@ pub(crate) fn trust_changed(factory: &Factory) {
 /// The organization's chat Claktory, as its directory lists it: the first
 /// place with the role chat that isn't archived.
 fn chat_claktory(factory: &Factory) -> Option<claktory_link::Key> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(chat) = *crate::locking::lock(&factory.links.rooms().chat_for_tests) {
+        return Some(chat);
+    }
     let directory = crate::feed::documents(factory)
         .into_iter()
         .find(|document| document.topic == "directory" && document.scope == claktory_link::document::Scope::Everyone)?;
@@ -381,12 +407,10 @@ fn chat_claktory(factory: &Factory) -> Option<claktory_link::Key> {
     claktory_link::Key::from_hex(&chat.id)
 }
 
-/// Where this person's rooms are (Workspace.rooms): this Claktory while it
-/// hosts them, else its organization's chat Claktory; None where there are
-/// none.
+/// Where this person's rooms are (Workspace.rooms): `rooms_host`; None
+/// where there are none.
 pub(crate) fn view(factory: &Factory, config: &crate::config::Config) -> Option<factory_protocol::v1::Rooms> {
-    let host = if config.rooms.host { link::here(factory) } else { live::chat(factory) };
-    host.map(|host| factory_protocol::v1::Rooms { host: host.hex(), push_relay: String::new() })
+    rooms_host(factory, config.rooms.host).map(|host| factory_protocol::v1::Rooms { host: host.hex(), push_relay: String::new() })
 }
 
 /// room.list: the rooms the caller is in (every room, for one that may
@@ -852,6 +876,23 @@ pub async fn host_for_tests(factory: &Arc<Factory>, host: bool) {
         Ok(())
     });
     set.await.expect("rooms.host set");
+}
+
+/// Tests: the chat Claktory the organization's directory names, as if it
+/// had been read there.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn directory_chat_for_tests(factory: &Factory, chat: Option<claktory_link::Key>) {
+    *crate::locking::lock(&factory.links.rooms().chat_for_tests) = chat;
+    live::set_chat(factory, chat_claktory(factory));
+}
+
+/// Tests: Workspace.rooms's host, as this Claktory's devices are told.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn shown_host_for_tests(factory: &Factory) -> Option<String> {
+    let inner = factory.lock();
+    view(factory, &inner.config).map(|rooms| rooms.host)
 }
 
 /// Tests: the host's room records, as stored, written straight into the

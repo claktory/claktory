@@ -157,6 +157,9 @@ pub struct ClientBuilder {
     /// Sent as an `Authorization: Bearer` header on native targets and as
     /// a `?token=` query parameter under Wasm. See [`ClientBuilder::auth_token`].
     auth_token: Option<String>,
+    /// Claktory: the `Authorization` header made at each connection, in
+    /// place of the auth token's (see [`crate::relay_map::Authorization`]).
+    authorization: Option<crate::relay_map::Authorization>,
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
     /// Cache for public keys of remote endpoints.
@@ -180,6 +183,7 @@ impl ClientBuilder {
             dns_resolver,
             key_cache: KeyCache::new(128),
             auth_token: None,
+            authorization: None,
         }
     }
 
@@ -243,6 +247,14 @@ impl ClientBuilder {
     /// headers on WebSocket requests.
     pub fn auth_token(mut self, token: impl Into<String>) -> Self {
         self.auth_token = Some(token.into());
+        self
+    }
+
+    /// Claktory: sends `Authorization:` with the value `authorization` makes
+    /// from the secret key at each connection, instead of the auth token's
+    /// `Bearer` (native targets only).
+    pub fn authorization(mut self, authorization: crate::relay_map::Authorization) -> Self {
+        self.authorization = Some(authorization);
         self
     }
 
@@ -320,7 +332,14 @@ impl ClientBuilder {
             // `Sink::send` (which calls `Sink::flush`) in the `ActiveRelayActor`.
             .config(tokio_websockets::Config::default().flush_threshold(usize::MAX));
 
-        if let Some(token) = self.auth_token.as_ref() {
+        // Claktory: one made now from the secret key, in place of a token.
+        if let Some(authorization) = self.authorization.as_ref() {
+            let value = HeaderValue::from_str(&authorization.header_value(&self.secret_key))
+                .map_err(|_| e!(ConnectError::InvalidAuthToken))?;
+            builder = builder
+                .add_header(AUTHORIZATION, value)
+                .expect("valid header name");
+        } else if let Some(token) = self.auth_token.as_ref() {
             let value = HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|_| e!(ConnectError::InvalidAuthToken))?;
             builder = builder

@@ -2,11 +2,14 @@
 //! device enrolls (`org.enroll`) with Google's proof of who they are.
 
 pub mod bootstrap;
+pub mod chat;
+pub mod deploy;
 pub mod door;
 pub mod enroll;
 pub mod history;
 pub(crate) mod members;
 pub mod oidc;
+pub mod requests;
 
 /// What the org Claktory keeps while it runs: Google's keys and the
 /// tokens used, and one enrollment at a time.
@@ -16,7 +19,11 @@ pub(crate) struct State {
     pub(crate) enrolling: tokio::sync::Mutex<()>,
     /// One deployed member listed in the directory at a time.
     pub(crate) deploying: std::sync::Mutex<()>,
+    /// Whether the chat Claktory's grants are being built again now
+    /// (`chat`): one at a time.
+    pub(crate) chat_visitors: std::sync::atomic::AtomicBool,
     pub(crate) door: door::State,
+    pub(crate) requests: requests::State,
 }
 
 /// Tests: takes sign-ins from `iss`, signed by `jwks`' keys, in place of

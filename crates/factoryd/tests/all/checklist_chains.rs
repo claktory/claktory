@@ -153,6 +153,10 @@ async fn an_item_passes_along_its_chain_each_step_told_and_the_maker_copied() {
         (v1::ChecklistStatus::Open, "reviewer", 1),
         "open again, at the next step"
     );
+    // The person reads its history by the agents' names.
+    let history: Vec<&str> = items[0].log.iter().map(|change| change.text.as_str()).collect();
+    assert!(history.contains(&"Handoff chain: Builder → Reviewer → Tester"), "{history:?}");
+    assert!(history.iter().any(|line| line.starts_with("Owner: Reviewer")), "{history:?}");
 
     // Reviewer, then Tester: the last step's done ends it.
     call(&mut client, &mut view, "reviewer", "checklist_update", r#"{"agent":"Maker","updates":[{"id":1,"status":"done","note":"Looks right."}]}"#).await;
@@ -185,6 +189,14 @@ async fn a_chain_reaches_only_agents_its_maker_can_message_and_an_item_stays_its
     assert!(refused.contains("Give owner or chain, not both"), "{refused}");
     let refused = call(&mut client, &mut view, "maker", "checklist_add", r#"{"items":["Fix it"],"chain":["Builder","Rivet"]}"#).await;
     assert!(!refused.starts_with("Added"), "never through an admin agent: {refused}");
+    let off = v1::ExtensionChange { id: "checklist".into(), enabled: Some(false), ..Default::default() };
+    let off = client_message::Body::UpdateAgent(v1::UpdateAgent { agent_id: "tester".into(), extension: Some(off), ..Default::default() });
+    apply_request(&mut client, &mut view, off).await;
+    let refused = call(&mut client, &mut view, "maker", "checklist_add", r#"{"items":["Fix it"],"chain":["Builder","Tester"]}"#).await;
+    assert!(
+        refused.contains("Tester doesn't have the Checklist on, so Tester couldn't take the item: the person turns the Checklist on in Tester's settings."),
+        "{refused}"
+    );
     assert!(panel(&mut client, &mut view, "maker").await.is_empty(), "nothing was added");
 }
 

@@ -6,8 +6,8 @@ import 'package:flutter/widgets.dart';
 
 import 'identity.dart';
 
-/// The title bar drawn into the window on Windows (an experiment, with
-/// CLAKTORY_TITLE_BAR=integrated; app/windows/README.md, "Title bar"):
+/// The title bar drawn into the window on Windows (unless
+/// CLAKTORY_TITLE_BAR=system; app/windows/README.md, "Title bar"):
 /// Windows' own title bar goes, the band reaches the window's top, and the
 /// app draws Minimize, Maximize and Close at its right. The window answers
 /// Windows for them as for its own, so Snap Layouts opens from Maximize, and

@@ -222,6 +222,25 @@ fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(2).collect();
         return factoryd::audio_main(&args);
     }
+    // An agent's command, contained: a fresh, single-threaded
+    // process that applies its sandbox and becomes the command, before
+    // anything else starts.
+    if std::env::args().nth(1).as_deref() == Some("sandboxed") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return factoryd::sandbox::run_sandboxed(&args);
+    }
+    // The file tools' helper, inside an agent's sandbox: one read
+    // or write, as `factory_agent::tools::fileio` asks.
+    if std::env::args().nth(1).as_deref() == Some(factory_agent::tools::fileio::HELPER) {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return factory_agent::tools::fileio::serve(&args);
+    }
+    // A contained command's brew, asking its Claktory to run Homebrew for
+    // it: lean, as `redact` is.
+    if std::env::args().nth(1).as_deref() == Some("brew") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return factoryd::capabilities::homebrew::client_main(&args);
+    }
     // Claktory's browser runner (#435): its stdout is the wire to factoryd,
     // and it makes its own namespaces while it's still a single thread.
     if std::env::args().nth(1).as_deref() == Some("browser-runner") {
@@ -252,6 +271,12 @@ fn main() -> ExitCode {
                 ExitCode::from(3)
             }
         };
+    }
+    // The version this binary is, for an update to read from the copy it
+    // checked rather than from the release's folder.
+    if args.iter().map(String::as_str).filter(|arg| *arg != "--dev").eq(["version"]) {
+        println!("{}", update::VERSION);
+        return ExitCode::SUCCESS;
     }
     if let Some(at) = args.iter().position(|arg| arg != "--dev")
         && (args[at] == "install" || args[at] == "uninstall")

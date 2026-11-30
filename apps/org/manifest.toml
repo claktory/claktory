@@ -30,7 +30,7 @@ tools = ["org_status", "org_get", "org_waiting_devices"]
 [[scopes]]
 id = "write"
 label = "Change the organization"
-tools = ["org_status", "org_get", "org_waiting_devices", "org_put", "org_decide_device", "org_admission", "org_people", "org_admin", "org_claktory", "org_agent_access"]
+tools = ["org_status", "org_get", "org_waiting_devices", "org_put", "org_decide_device", "org_admission", "org_people", "org_admin", "org_claktory", "org_agent_access", "org_chat_visitors"]
 
 [[tools]]
 name = "org_status"
@@ -79,6 +79,11 @@ parameters = { type = "object", required = ["claktory"], properties = { claktory
 name = "org_agent_access"
 description = "Sets what an agent of this Claktory may do with one piece: off, read, or change. Only a person can give an agent more; an agent can only take away."
 parameters = { type = "object", required = ["agent", "piece", "access"], properties = { agent = { type = "string" }, piece = { type = "string", enum = ["people", "admission", "devices", "grants", "deploy", "pipes", "providers", "usage", "updates"] }, access = { type = "string", enum = ["off", "read", "change"] } } }
+
+[[tools]]
+name = "org_chat_visitors"
+description = "Builds the chat Claktory's grants again, so its visitors are exactly the organization's admins. Every change of grants does this already; use it only when the person asks."
+parameters = { type = "object", properties = {} }
 
 [[views]]
 id = "main"

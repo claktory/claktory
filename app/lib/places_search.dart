@@ -9,7 +9,11 @@ import 'settings_search.dart' show SearchableSection;
 
 /// What a search finds, by kind, in the order a tie between two equally
 /// good matches is broken: an agent before anything else.
-enum FoundKind { agent, project, pipe, chat, app, settings }
+enum FoundKind { agent, project, pipe, chat, app, settings, needsYou }
+
+/// Needs you's two places Search finds: what waits, and History.
+const needsYouPlace = 'waiting';
+const needsYouHistoryPlace = 'history';
 
 /// How well something matched: the better the lower. Agents come first
 /// within a tier, then what was opened most recently.
@@ -112,7 +116,7 @@ class FoundGroup {
   final List<Found> found;
 
   /// The heading: "Agents", "Projects", "Pipes", "Chats", "Apps",
-  /// "Settings".
+  /// "Settings", "Needs you".
   String get title => switch (kind) {
     FoundKind.agent => 'Agents',
     FoundKind.project => 'Projects',
@@ -120,6 +124,7 @@ class FoundGroup {
     FoundKind.chat => 'Chats',
     FoundKind.app => 'Apps',
     FoundKind.settings => 'Settings',
+    FoundKind.needsYou => 'Needs you',
   };
 }
 
@@ -228,6 +233,17 @@ List<Found> placesOf(
           detail: 'App',
           item: app,
         ),
+    const Found(
+      kind: FoundKind.needsYou,
+      id: needsYouPlace,
+      label: 'Needs you',
+    ),
+    const Found(
+      kind: FoundKind.needsYou,
+      id: needsYouHistoryPlace,
+      label: 'History',
+      detail: 'Needs you',
+    ),
     for (final section in settings) ...[
       Found(
         kind: FoundKind.settings,

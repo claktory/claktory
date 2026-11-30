@@ -204,8 +204,7 @@ pub(crate) struct Sealed {
 /// SHA-256 of exactly what was copied.
 fn copy_hashed(factory: &Factory, file: &Path) -> std::io::Result<(PathBuf, String)> {
     let staging = crate::ink::staging(&factory.home)?;
-    let partial = staging.join(format!("seal-{}-{}.partial", std::process::id(), now_ms()));
-    let mut out = std::fs::File::create(&partial)?;
+    let (partial, mut out) = crate::factory::fresh_partial(&staging.join("seal"))?;
     let mut input = std::fs::File::open(file)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 1 << 20];

@@ -95,6 +95,9 @@ pub(crate) enum Refused {
     Pass(&'static str),
     /// Its person holds no grant to be here.
     NoGrant,
+    /// This Claktory is out of its organization for now
+    /// (`crate::feed::traffic`), and its person isn't its own: why.
+    Out(String),
 }
 
 impl Refused {
@@ -108,6 +111,7 @@ impl Refused {
             Refused::NoGrant => {
                 (v1::ErrorCode::NoGrant, "You don't have access to this Claktory. Your organization's admin can give it to you.")
             }
+            Refused::Out(why) => (v1::ErrorCode::Unreachable, why.as_str()),
         };
         v1::Error { code: code.into(), message: message.to_owned(), ..Default::default() }
     }
@@ -136,6 +140,13 @@ pub(crate) fn check(factory: &Factory, endpoint: &str, pass: &str) -> Result<Mem
     if crate::grants::caller_may(factory, &person, NEEDED, &Place::Claktory(here)) != Decision::Allowed {
         return Err(Refused::NoGrant);
     }
+    // Out of its organization, only its own person comes in: another's
+    // grant never reaches agents whose commands aren't contained.
+    if let Err(out) = crate::feed::traffic(factory)
+        && !owns(factory, &person, here)
+    {
+        return Err(Refused::Out(out.said(factory)));
+    }
     let expires = match &person {
         Principal::Person { issuer: claktory_link::Issuer::Org(org), .. } => {
             DevicePass::verify(pass, org, &device, now).ok().and_then(|pass| pass.exp)
@@ -144,6 +155,15 @@ pub(crate) fn check(factory: &Factory, endpoint: &str, pass: &str) -> Result<Mem
     };
     let person_name = if listing.person.is_empty() { listing.email.clone() } else { listing.person.clone() };
     Ok(Member { person, person_name, device_name: listing.name, expires })
+}
+
+/// Whether `person` is this Claktory's own: given `owner` on it.
+fn owns(factory: &Factory, person: &Principal, here: Key) -> bool {
+    link::granted(factory).iter().any(|grant| {
+        grant.who == *person
+            && grant.what == crate::grants::What::Bundle(crate::grants::Bundle::Owner)
+            && grant.place == Place::Claktory(here)
+    })
 }
 
 /// What a device let in by its pass is told it can't approve: what's the

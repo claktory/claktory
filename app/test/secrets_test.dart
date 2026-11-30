@@ -432,6 +432,77 @@ void main() {
     expect(made.entries.single.value, 'cf-token-value-1234');
   });
 
+  group('notes under a value as it is pasted', () {
+    Future<Finder> addForm(WidgetTester tester, Harness harness) async {
+      await _show(tester, harness, const SecretsSettings());
+      await tester.tap(find.text('Add a secret…'));
+      await pumpFrames(tester);
+      return find.byType(EditableText);
+    }
+
+    testWidgets('a whole NAME=value line: Keep only the value keeps what '
+        'follows the first =, and names the variable when it has none', (
+      tester,
+    ) async {
+      final harness = Harness(_workspace(secrets: []));
+      final fields = await addForm(tester, harness);
+      await tester.enterText(fields.at(0), 'OpenAI');
+      await tester.enterText(fields.at(3), 'OPENAI_API_KEY=sk-abc=def');
+      await tester.pump();
+      expect(find.byKey(const ValueKey('value-note-line')), findsOneWidget);
+      expect(
+        find.textContaining('OPENAI_API_KEY=…', findRichText: true),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Keep only the value'));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('value-note-line')), findsNothing);
+      await tester.tap(find.text('Add'));
+      await pumpFrames(tester);
+      final made = _sent(
+        harness,
+        (m) => m.hasCreateSecret(),
+      ).single.createSecret;
+      expect(made.entries.single.variable, 'OPENAI_API_KEY');
+      expect(made.entries.single.value, 'sk-abc=def');
+    });
+
+    testWidgets('quotes round it: Remove the quotes; nothing stops adding '
+        'it as it is', (tester) async {
+      final harness = Harness(_workspace(secrets: []));
+      final fields = await addForm(tester, harness);
+      await tester.enterText(fields.at(0), 'Stripe');
+      await tester.enterText(fields.at(2), 'STRIPE_KEY');
+      await tester.enterText(fields.at(3), "'sk-live-1'");
+      await tester.pump();
+      expect(find.byKey(const ValueKey('value-note-quotes')), findsOneWidget);
+      await tester.tap(find.text('Remove the quotes'));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('value-note-quotes')), findsNothing);
+      await tester.enterText(fields.at(3), '"sk-live-2"');
+      await tester.tap(find.text('Add'));
+      await pumpFrames(tester);
+      final made = _sent(
+        harness,
+        (m) => m.hasCreateSecret(),
+      ).single.createSecret;
+      expect(made.entries.single.value, '"sk-live-2"');
+    });
+
+    testWidgets("an API key's name saved as a file: a note under the "
+        'switch, none for a path', (tester) async {
+      final harness = Harness(_workspace(secrets: []));
+      final fields = await addForm(tester, harness);
+      await tester.enterText(fields.at(2), 'OPENAI_API_KEY');
+      await tester.tap(_labeled('Save as a file'));
+      await pumpFrames(tester);
+      expect(find.byKey(const ValueKey('value-note-file')), findsOneWidget);
+      await tester.enterText(fields.at(2), 'ASC_KEY_PATH');
+      await tester.pump();
+      expect(find.byKey(const ValueKey('value-note-file')), findsNothing);
+    });
+  });
+
   testWidgets('a key file saved as a file keeps every line', (tester) async {
     final harness = Harness(_workspace(secrets: []));
     await _show(tester, harness, const SecretsSettings());
@@ -863,6 +934,119 @@ void main() {
     expect(decided.secretId, 's1');
     expect(decided.entries, isEmpty);
     expect(decided.name, isEmpty);
+  });
+
+  group('one the agent already has', () {
+    Workspace holding({SecretExport? export}) => _workspace(
+      secrets: [
+        SecretInfo(
+          id: 'oa',
+          name: 'OpenAI key',
+          variables: [SecretVariable(name: 'OPENAI_API_KEY')],
+          grants: [SecretGrant(agentId: 'june')],
+          export: export,
+        ),
+      ],
+    );
+    SecretRequest again() => SecretRequest(
+      id: 'r9',
+      agentId: 'june',
+      newSecret: NewSecret(
+        name: 'OpenAI key',
+        variables: [SecretVariable(name: 'OPENAI_API_KEY')],
+      ),
+      reason: "The pilot can't read the key.",
+      state: SecretRequestState.SECRET_REQUEST_STATE_PENDING,
+      fittingSecretId: 'oa',
+      fittingSecretName: 'OpenAI key',
+      link: 'https://platform.openai.com/api-keys',
+      linkHost: 'platform.openai.com',
+    );
+
+    testWidgets('it says June has it and offers a new value, never the same '
+        'one again; Replace and give waits for it', (tester) async {
+      final harness = Harness(holding());
+      await _show(tester, harness, SecretRequestCard(again()));
+      expect(find.text('June has it'), findsOneWidget);
+      expect(find.byKey(const ValueKey('secret-already-has')), findsOneWidget);
+      expect(find.text('Get a new one on platform.openai.com'), findsOneWidget);
+      expect(find.text('New value for OPENAI_API_KEY'), findsOneWidget);
+      expect(find.text('Give OpenAI key to June'), findsNothing);
+      expect(find.text('Add a new one'), findsNothing);
+      await tester.tap(find.text('Replace and give to June'));
+      await pumpFrames(tester);
+      expect(_sent(harness, (m) => m.hasDecideSecretRequest()), isEmpty);
+      await tester.enterText(field('Paste it here'), 'sk-new');
+      await tester.pump();
+      await tester.tap(find.text('Replace and give to June'));
+      await pumpFrames(tester);
+      final decided = _sent(
+        harness,
+        (m) => m.hasDecideSecretRequest(),
+      ).single.decideSecretRequest;
+      expect(decided.approve, isTrue);
+      expect(decided.secretId, 'oa');
+      expect(decided.entries.single.variable, 'OPENAI_API_KEY');
+      expect(decided.entries.single.value, 'sk-new');
+      expect(decided.askWhatFailed, isFalse);
+    });
+
+    testWidgets('Ask June what failed sends her back to the error, with the '
+        "person's words", (tester) async {
+      final harness = Harness(holding());
+      await _show(tester, harness, SecretRequestCard(again()));
+      await tester.enterText(field(_comment), 'Check the org id');
+      await tester.pump();
+      await tester.tap(find.text('Ask June what failed'));
+      await pumpFrames(tester);
+      final decided = _sent(
+        harness,
+        (m) => m.hasDecideSecretRequest(),
+      ).single.decideSecretRequest;
+      expect(decided.approve, isFalse);
+      expect(decided.askWhatFailed, isTrue);
+      expect(decided.comment, 'Check the org id');
+    });
+
+    testWidgets("one made from a connection, whose value is Claktory's: "
+        'only Ask June what failed', (tester) async {
+      final harness = Harness(holding(export: SecretExport()));
+      await _show(tester, harness, SecretRequestCard(again()));
+      expect(find.text('June has it'), findsOneWidget);
+      expect(find.text('New value for OPENAI_API_KEY'), findsNothing);
+      expect(find.text('Replace and give to June'), findsNothing);
+      await tester.tap(find.text('Ask June what failed'));
+      await pumpFrames(tester);
+      expect(
+        _sent(
+          harness,
+          (m) => m.hasDecideSecretRequest(),
+        ).single.decideSecretRequest.askWhatFailed,
+        isTrue,
+      );
+    });
+
+    test('how it ended: replaced, or June asked what failed', () {
+      expect(
+        secretOutcome(
+          again()
+            ..state = SecretRequestState.SECRET_REQUEST_STATE_DISMISSED
+            ..askedWhatFailed = true,
+          agent: 'June',
+        ),
+        'Asked June what failed with OpenAI key',
+      );
+      expect(
+        secretOutcome(
+          again()
+            ..state = SecretRequestState.SECRET_REQUEST_STATE_GRANTED
+            ..givenSecretName = 'OpenAI key'
+            ..replaced = true,
+          agent: 'June',
+        ),
+        'Replaced OpenAI key and gave it to June',
+      );
+    });
   });
 
   SecretRequest cloudflare() => SecretRequest(

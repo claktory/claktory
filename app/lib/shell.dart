@@ -268,7 +268,11 @@ class _ShellState extends State<Shell> {
               left: rail,
               child: BlockSemantics(
                 blocking: isPhoneLayout(context),
-                child: NameStepBarrier(child: step),
+                child: NameStepBarrier(
+                  child: setupStep != null || question is ConnectStep
+                      ? StepOnCanvas(child: step)
+                      : step,
+                ),
               ),
             ),
             // A phone has no rail: the step's page (StepCard) has the way

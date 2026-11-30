@@ -10,6 +10,8 @@ use crate::windows::positioned::FileExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+use crate::own_files::{How, OwnFolder};
+
 /// The most a background task's log keeps.
 pub const CAP: u64 = 50 * 1024 * 1024;
 /// What a cut keeps of its start: the first lines, up to this much.
@@ -27,6 +29,13 @@ pub const PRUNED: &str = "pruned";
 
 const CUT: &str = "[Claktory cut ";
 
+/// The folder a task's log is in (its agent's tasks folder), whose files
+/// Claktory opens only as files of their own, never through a link an
+/// agent's command left there.
+pub fn own_folder_of(log: &Path) -> OwnFolder {
+    OwnFolder::new(log.parent().unwrap_or(log))
+}
+
 /// The line a cut leaves, with all the output cut so far.
 fn cut_line(cut: u64) -> String {
     format!("{CUT}{cut} bytes of this task's output here, to keep its log under 50 MB: its start is above, its most recent output below.]\n")
@@ -39,7 +48,7 @@ fn cut_line(cut: u64) -> String {
 /// writes in the moment between the last copy and the end being set can be
 /// lost.
 pub fn cap(log: &Path, pid: u32) -> std::io::Result<bool> {
-    let file = std::fs::OpenOptions::new().read(true).write(true).open(log)?;
+    let file = own_folder_of(log).open(log, How::ReadWrite)?;
     let length = file.metadata()?.len();
     if length <= CAP || !appends(pid) {
         return Ok(false);
@@ -56,7 +65,7 @@ pub fn cap_finished(log: &Path, pid: u32) -> std::io::Result<bool> {
     if pid != 0 && super::bash::group_alive(pid) {
         return Ok(false);
     }
-    let file = std::fs::OpenOptions::new().read(true).write(true).open(log)?;
+    let file = own_folder_of(log).open(log, How::ReadWrite)?;
     let length = file.metadata()?.len();
     if length <= CAP {
         return Ok(false);
@@ -180,6 +189,7 @@ pub enum Ended {
 /// removed is kept in [`PRUNED`]. A finished task's newer log still past
 /// [`CAP`] is cut. How many went.
 pub fn prune(dir: &Path, now: SystemTime, ended: impl Fn(&str) -> Ended) -> usize {
+    let own = OwnFolder::new(dir);
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     let mut removed = 0;
     let mut newest = pruned(dir);
@@ -201,21 +211,21 @@ pub fn prune(dir: &Path, now: SystemTime, ended: impl Fn(&str) -> Ended) -> usiz
             }
             continue;
         }
-        if std::fs::remove_file(&path).is_ok() {
+        if own.remove_file(&path).is_ok() {
             removed += 1;
             newest = newest.max(number);
-            let _ = std::fs::remove_file(path.with_extension("status"));
+            let _ = own.remove_file(&path.with_extension("status"));
         }
     }
     if removed > 0 {
-        let _ = std::fs::write(dir.join(PRUNED), format!("{newest}\n"));
+        let _ = own.replace(&dir.join(PRUNED), format!("{newest}\n").as_bytes(), None);
     }
     removed
 }
 
 /// The newest task number whose log was removed from `dir`, or 0.
 pub fn pruned(dir: &Path) -> u64 {
-    std::fs::read_to_string(dir.join(PRUNED)).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0)
+    OwnFolder::new(dir).read_to_string(&dir.join(PRUNED)).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0)
 }
 
 /// N, for a file named task-N.<anything>.
@@ -354,6 +364,42 @@ mod tests {
         assert!(std::fs::metadata(dir.join("task-2.log")).unwrap().len() <= HEAD + TAIL + 200);
         assert_eq!(std::fs::metadata(dir.join("task-3.log")).unwrap().len(), big.len() as u64);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A link, or another name of the person's file, an agent's command
+    /// leaves at a log's name or at `pruned` is never cut or written
+    /// through: the person's files stay as they were.
+    #[cfg(unix)]
+    #[test]
+    fn no_cut_or_count_goes_through_a_link_left_among_the_logs() {
+        let base = std::env::temp_dir().join(format!("task-logs-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("tasks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = base.join("big");
+        let text = "the person's\n".repeat((CAP / 13 + 100) as usize);
+        std::fs::write(&big, &text).unwrap();
+        let small = base.join("profile");
+        std::fs::write(&small, "the person's\n").unwrap();
+        std::os::unix::fs::symlink(&big, dir.join("task-1.log")).unwrap();
+        std::fs::hard_link(&big, dir.join("task-2.log")).unwrap();
+        std::os::unix::fs::symlink(&small, dir.join(PRUNED)).unwrap();
+        for name in ["task-1.status", "task-2.status", "task-3.log"] {
+            std::fs::write(dir.join(name), "0\n").unwrap();
+        }
+        for log in ["task-1.log", "task-2.log"] {
+            assert_eq!(cap_finished(&dir.join(log), 0).unwrap_err().kind(), std::io::ErrorKind::InvalidInput, "{log}");
+            assert_eq!(cap(&dir.join(log), std::process::id()).unwrap_err().kind(), std::io::ErrorKind::InvalidInput, "{log}");
+        }
+        let later = SystemTime::now() + KEPT_FOR + Duration::from_secs(60);
+        let ended = |id: &str| if id == "task-3" { Ended::At(SystemTime::now() - KEPT_FOR - Duration::from_secs(60)) } else { Ended::Running };
+        assert_eq!(prune(&dir, SystemTime::now(), ended), 1);
+        assert_eq!(prune(&dir, later, |_| Ended::Unknown), 2, "the links go, never what they lead to");
+        assert_eq!(std::fs::metadata(&big).unwrap().len(), text.len() as u64, "cut through a link");
+        assert_eq!(std::fs::read_to_string(&small).unwrap(), "the person's\n", "counted through a link");
+        assert!(std::fs::symlink_metadata(dir.join(PRUNED)).unwrap().file_type().is_file());
+        assert_eq!(pruned(&dir), 3);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

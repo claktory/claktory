@@ -33,6 +33,8 @@ data class PushTarget(
     val kind: String = "",
     /** An alert kept in Needs you, which a tap opens (Notify.alert_id). */
     val alert: String = "",
+    /** An account page request waiting for this device to allow it, which a tap opens in Needs you. */
+    val accountApproval: String = "",
 ) {
     fun map(claktory: String): Map<String, Any> = mapOf(
         "claktory" to claktory,
@@ -43,6 +45,7 @@ data class PushTarget(
         "deviceId" to device,
         "kind" to kind,
         "alertId" to alert,
+        "accountApprovalId" to accountApproval,
     )
 }
 
@@ -260,6 +263,7 @@ object PushOpener {
                 device = target.optString("device"),
                 kind = json.optString("kind"),
                 alert = target.optString("alert"),
+                accountApproval = target.optString("account_approval"),
             ),
         )
     }

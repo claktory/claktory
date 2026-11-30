@@ -83,6 +83,10 @@ class AgentBrowserSetupView extends StatelessWidget {
   }
 }
 
+/// A command to run in a terminal, with Copy: Settings → Security's steps
+/// show theirs the same way.
+typedef CopyableCommand = _Copyable;
+
 class _Copyable extends StatefulWidget {
   const _Copyable(this.text);
 

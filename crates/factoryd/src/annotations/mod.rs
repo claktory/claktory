@@ -41,6 +41,7 @@ use sha2::{Digest, Sha256};
 
 use self::anchor::{Doc, Mapping, Quote, Space};
 use crate::factory::{Factory, RequestError, host_event};
+use factory_agent::own_files::{How, OwnFolder};
 use crate::locking::lock as guard;
 use crate::transcript::now_ms;
 
@@ -274,19 +275,29 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
 }
 
 fn read(path: &Path) -> Content {
-    let Ok(metadata) = std::fs::metadata(path) else { return Content::Gone };
+    // Opened once and read from what was opened; never one of Claktory's
+    // keys while agents' commands are contained, since a comment's quote
+    // tells an agent what the file says.
+    let Ok(mut file) = crate::sandbox::open_unless_key(path) else { return Content::Gone };
+    let Ok(metadata) = file.metadata() else { return Content::Gone };
     if !metadata.is_file() {
         return Content::Gone;
     }
     // Too big to be text (an image, a video): only its hash, kept while
     // the file is unchanged; files over 2 GB are gone.
     if metadata.len() > TEXT_LIMIT {
-        return match crate::extensions::viewer::whole_sha256(path) {
+        // Hashed from what was opened, never by its path again.
+        return match crate::extensions::viewer::whole_sha256_of(path, &mut file) {
             Ok(sha) => Content::Bytes { sha },
             Err(_) => Content::Gone,
         };
     }
-    let Ok(bytes) = std::fs::read(path) else { return Content::Gone };
+    // At most the limit and a byte, as the size said: a file that grew
+    // since is read no further than that.
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    if std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, TEXT_LIMIT + 1), &mut bytes).is_err() {
+        return Content::Gone;
+    }
     of_bytes(bytes)
 }
 
@@ -362,7 +373,7 @@ pub(crate) fn absolute(path: &str) -> Result<String, RequestError> {
     if !expanded.is_absolute() {
         return Err(RequestError::RelativePath(path.to_owned()));
     }
-    Ok(std::fs::canonicalize(&expanded).unwrap_or(expanded).display().to_string())
+    Ok(resolved(expanded).display().to_string())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1538,17 +1549,37 @@ fn counted(count: usize, what: &str) -> String {
     if count == 1 { format!("1 {what}") } else { format!("{count} {what}s") }
 }
 
-/// Writes a file whole or not at all, keeping its permissions.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    let name = path.file_name().map_or_else(|| "file".to_owned(), |name| name.to_string_lossy().into_owned());
-    let temporary = path.with_file_name(format!(".{name}.claktory-{}", std::process::id()));
-    std::fs::write(&temporary, text)?;
-    if let Ok(metadata) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&temporary, metadata.permissions());
+/// Writes a file whole or not at all, keeping its permissions: from "/",
+/// never through a link. A thread's path has none when it's made, so a
+/// link found now is one an agent swapped in since, and is refused, as is
+/// a file with another name.
+fn write_atomic(path: &Path, text: &str) -> Result<(), RequestError> {
+    let root = OwnFolder::new(path.ancestors().last().unwrap_or(path));
+    let refused = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::InvalidInput => RequestError::Comments(
+            "This file's path goes through a link to a folder agents can't change, so the suggestion wasn't applied.".to_owned(),
+        ),
+        _ => RequestError::from(error),
+    };
+    let file = root.open(path, How::Read).map_err(refused)?;
+    #[cfg(unix)]
+    let mode = Some(std::os::unix::fs::PermissionsExt::mode(&file.metadata()?.permissions()) & 0o7777);
+    #[cfg(not(unix))]
+    let mode = None;
+    drop(file);
+    root.replace(path, text.as_bytes(), mode).map_err(refused)
+}
+
+/// `path` with its links resolved, as threads keep it; a file not made yet
+/// is where its folder really is, under its own name.
+fn resolved(path: PathBuf) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(&path) {
+        return real;
     }
-    std::fs::rename(&temporary, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temporary);
-    })
+    match (path.parent().and_then(|parent| std::fs::canonicalize(parent).ok()), path.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => path,
+    }
 }
 
 fn file_name(path: &str) -> String {
@@ -1801,7 +1832,7 @@ pub(crate) fn written(factory: &Factory, agent: &str, folder: &Path, path: &str)
         }
         return;
     }
-    let file = FileAt::here(std::fs::canonicalize(&path).unwrap_or(path).display().to_string());
+    let file = FileAt::here(resolved(path).display().to_string());
     let path = file.path.clone();
     let shown = FILE_PANES.iter().any(|kind| factory.viewer.files(kind).contains(&(String::new(), path.clone())));
     let _work = factory.comments_lock();
@@ -2174,7 +2205,7 @@ pub(crate) fn agents_file(factory: &Factory, agent: &str, path: &str) -> Result<
     };
     let asked = Path::new(path.trim());
     let path = if asked.is_absolute() { asked.to_path_buf() } else { folder.join(asked) };
-    let Some(there) = there else { return Ok(FileAt::here(std::fs::canonicalize(&path).unwrap_or(path).display().to_string())) };
+    let Some(there) = there else { return Ok(FileAt::here(resolved(path).display().to_string())) };
     let mut plain = PathBuf::new();
     for part in path.components() {
         match part {

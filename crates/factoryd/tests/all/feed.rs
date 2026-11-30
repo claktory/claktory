@@ -125,3 +125,89 @@ async fn a_claktory_joins_only_with_organizations_on_and_stays_in_once_pinned() 
     let people = serde_json::json!({"people": [{"email": "ana@urcompany.com", "sub": "1077"}]});
     assert_eq!(feed::publish(&org_claktory, "people", Scope::Everyone, people), Ok(1), "still the organization's Claktory");
 }
+
+/// A document a member can't read (a newer org Claktory's with a field it
+/// doesn't know, or one that breaks a rule) leaves the one before it in
+/// force, and the member stays behind on it; one of a topic it doesn't
+/// know is kept and not used, and it isn't behind on it; one kept before
+/// an update taught it the topic is used only if it reads; and the next
+/// one it reads is taken as ever.
+#[tokio::test]
+async fn a_document_a_member_cant_read_leaves_the_one_before_in_force_and_it_stays_behind() {
+    let (org_claktory, org_endpoint, org_home) = claktory().await;
+    let (member, member_endpoint, member_home) = claktory().await;
+    let org = feed::found_for_tests(&org_claktory).expect("founded");
+    let org_addresses = reached(&org_claktory).await;
+    feed::join_for_tests(&member, org, org_endpoint, org_addresses.clone()).expect("joined");
+    let member_addresses = reached(&member).await;
+    let directory = serde_json::json!({"places": [
+        {"id": org_endpoint.hex(), "role": "org", "addresses": org_addresses},
+        {"id": member_endpoint.hex(), "role": "member", "addresses": member_addresses}
+    ]});
+    assert_eq!(feed::publish(&org_claktory, "directory", Scope::Everyone, directory), Ok(1));
+    let ana = serde_json::json!({"people": [{"email": "ana@urcompany.com", "sub": "1077"}]});
+    assert_eq!(feed::publish(&org_claktory, "people", Scope::Everyone, ana.clone()), Ok(2));
+    holds(&member, "people", "*", 2).await;
+    let behind = |topic: &str, version: u64| feed::behind(&org_claktory, topic, &Scope::Everyone, version);
+    let member_holds = |version: u64, behind: &[feed::Behind]| {
+        behind.iter().any(|behind| behind.claktory == member_endpoint.hex() && behind.holds == version && behind.seen_at > 0)
+    };
+
+    // A field this Claktory doesn't know: signed, but it doesn't read here.
+    let newer = serde_json::json!({"people": [{"email": "ana@urcompany.com", "sub": "1077"}], "seats": 3});
+    assert_eq!(feed::publish_unchecked_for_tests(&org_claktory, "people", Scope::Everyone, newer), Ok(3));
+    assert_eq!(feed::pull(&member).await, Ok(0), "nothing kept");
+    assert_eq!(feed::document_for_tests(&member, "people", &Scope::Everyone), Some(ana.clone()), "the one before stays in force");
+    assert!(feed::held_for_tests(&member).contains(&("people".to_owned(), "*".to_owned(), 2)));
+    assert!(member_holds(2, &behind("people", 3)), "{:?}", behind("people", 3));
+
+    // One that reads but breaks a rule: the same.
+    let twice = serde_json::json!({"people": [
+        {"email": "ana@urcompany.com", "sub": "1077"}, {"email": "ana@urcompany.com", "sub": "1078"}
+    ]});
+    assert_eq!(feed::publish_unchecked_for_tests(&org_claktory, "people", Scope::Everyone, twice), Ok(4));
+    assert_eq!(feed::pull(&member).await, Ok(0), "nothing kept");
+    assert_eq!(feed::document_for_tests(&member, "people", &Scope::Everyone), Some(ana));
+
+    // A topic this Claktory doesn't know: kept, unused, and not behind.
+    let rooms = serde_json::json!({"rooms": [{"name": "Launch"}]});
+    assert_eq!(feed::publish_unchecked_for_tests(&org_claktory, "rooms", Scope::Everyone, rooms), Ok(5));
+    holds(&member, "rooms", "*", 5).await;
+    until_not_behind(|| behind("rooms", 5)).await;
+
+    // Kept before an update taught it the topic (here, a people document
+    // put in place as if it had been): used only if it reads, so not this
+    // one, and the member is behind on people until a good one comes.
+    let signed: String = rusqlite::Connection::open(org_home.join("factory.db"))
+        .expect("the org's db")
+        .query_row("SELECT text FROM feed_docs WHERE topic = 'people'", [], |row| row.get(0))
+        .expect("the org's people");
+    rusqlite::Connection::open(member_home.join("factory.db"))
+        .expect("the member's db")
+        .execute("UPDATE feed_docs SET version = 4, text = ?1 WHERE topic = 'people'", [&signed])
+        .expect("kept as if before");
+    assert_eq!(feed::document_for_tests(&member, "people", &Scope::Everyone), None, "not used");
+    assert!(!feed::held_for_tests(&member).iter().any(|(topic, _, _)| topic == "people"), "{:?}", feed::held_for_tests(&member));
+    assert_eq!(feed::pull(&member).await, Ok(0), "nothing kept");
+    assert!(member_holds(0, &behind("people", 4)), "{:?}", behind("people", 4));
+
+    // The next one it reads is taken, and the member is behind no more.
+    let ana_and_ben = serde_json::json!({"people": [
+        {"email": "ana@urcompany.com", "sub": "1077"}, {"email": "ben@urcompany.com", "sub": "2088"}
+    ]});
+    assert_eq!(feed::publish(&org_claktory, "people", Scope::Everyone, ana_and_ben.clone()), Ok(6));
+    holds(&member, "people", "*", 6).await;
+    assert_eq!(feed::document_for_tests(&member, "people", &Scope::Everyone), Some(ana_and_ben));
+    until_not_behind(|| behind("people", 6)).await;
+}
+
+/// Waits until `behind` lists no one.
+async fn until_not_behind(behind: impl Fn() -> Vec<feed::Behind>) {
+    for _ in 0..200 {
+        if behind().is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("still behind: {:?}", behind());
+}

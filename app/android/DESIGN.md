@@ -1354,8 +1354,11 @@ on a phone, still owed for every item.
   `src/prod/AndroidManifest.xml` (`*.claktory.com`, the path `/join`), so
   its host and path don't combine with the pairing page's. Android verifies
   a wildcard host against the assetlinks.json at the bare domain, the same
-  file as the pairing page's, which needs no change; the bare claktory.com
-  isn't matched. `JoinLinks` passes only https, one label of letters,
+  file as the pairing page's, which needs no change. The wildcard doesn't
+  match the bare claktory.com, so its own `/join` (Join an organization's
+  form, with no link yet) is a second path on the pairing page's filter.
+  `JoinLinks` passes it (https, exactly claktory.com, the path `/join`), and
+  otherwise only https, one label of letters,
   digits and hyphens before `.claktory.com`, no port or user, and the path
   `/join`; which labels are an organization's (none of the reserved names)
   and that the rest is exactly right is the app's one check, in Dart

@@ -52,6 +52,12 @@ impl Home {
         self.root.join("agents").join(agent_id)
     }
 
+    /// The agent's folder, whose files Claktory opens only as files of
+    /// their own, never through a link its commands left there.
+    pub fn agent_files(&self, agent_id: &str) -> factory_agent::own_files::OwnFolder {
+        factory_agent::own_files::OwnFolder::new(self.agent_dir(agent_id))
+    }
+
     /// The installed backend, which updates replace.
     pub fn backend(&self) -> PathBuf {
         self.root.join("bin").join(program("factoryd"))

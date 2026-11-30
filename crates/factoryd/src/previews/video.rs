@@ -188,7 +188,10 @@ fn maker() -> Option<Maker> {
         .into_iter()
         .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
         .map(|folder| folder.join("ffmpeg"))
-        .find(|path| path.is_file())
+        // While agents' commands are contained, only one only an
+        // administrator could have put there (`crate::programs`):
+        // Homebrew's could be an agent's.
+        .find(|path| path.is_file() && (!crate::sandbox::containing() || crate::programs::trusted(path)))
         .map(Maker::Ffmpeg)
 }
 

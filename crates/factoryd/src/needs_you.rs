@@ -15,9 +15,12 @@
 //! What the other side of a pipe wrote never becomes a title: a held
 //! message's text goes only in `excerpt`, for the app to frame; an ask
 //! keeps its taint, as on its card; a pipe start is named by its kind, and
-//! an app grant by its app and agent, never by Rivet's reason. A card /clear
-//! closed unseen ('cleared') was never the person's decision, and isn't
-//! listed.
+//! an app grant by its app and agent, never by Rivet's reason. A question
+//! or request closed unseen with its agent's conversation ('cleared':
+//! /clear, going back to before it, or the agent it would clear deleted)
+//! was never the person's decision: it's listed withdrawn, with
+//! Claktory's words for why (`closed_reason`), so the person can see it
+//! was asked.
 
 use factory_protocol::v1::{self, NeedsYouOutcome as Outcome, NeedsYouRecordKind as Kind, entry::Kind as Entry};
 use std::collections::{BTreeSet, HashMap};
@@ -164,6 +167,22 @@ pub(crate) fn pipe_decided(
     }
 }
 
+/// The grants that each show some of History without `use`.
+pub(crate) const SHOWN_BY_GRANT: [crate::grants::Permission; 2] = [
+    crate::grants::Permission::Org(crate::grants::OrgPiece::Devices, crate::grants::Access::Write),
+    crate::grants::Permission::Org(crate::grants::OrgPiece::People, crate::grants::Access::Write),
+];
+
+/// The grant a record's decision needed, which shows it to whoever holds it
+/// without `use`; None for a record only `use` shows (an agent's card, a
+/// setting of this Claktory's).
+fn shown_by(row: &Row) -> Option<crate::grants::Permission> {
+    match row.kind {
+        Kind::OrgRequest => row.org_request.as_ref().map(|request| crate::org::requests::needs(request.kind())),
+        _ => None,
+    }
+}
+
 /// The most cards read from one table for a page; past it, `more` says so.
 const MAX_SCAN: u32 = 5000;
 
@@ -232,8 +251,16 @@ struct Row {
     provider_request: Option<v1::ProviderRequest>,
     /// SIGN_UP: the account made.
     sign_up: Option<v1::SignUpRecord>,
+    /// ORG_CREATE_REQUEST: the card as it ended.
+    org_create_request: Option<v1::OrgCreateRequest>,
+    /// ORG_REQUEST: the request as it was.
+    org_request: Option<v1::OrgRequest>,
     /// Its agent's name when it happened, for one deleted since.
     name_then: String,
+    /// QUESTION, REVIEW and COMMAND closed with its agent's conversation
+    /// (state 'cleared'), and why when that was kept.
+    cleared: bool,
+    closed: Option<crate::extensions::ask::Closed>,
     /// All the text a search looks in, lowercase.
     search: String,
 }
@@ -413,7 +440,11 @@ impl Row {
             update_request: None,
             provider_request: None,
             sign_up: None,
+            org_create_request: None,
+            org_request: None,
             name_then: String::new(),
+            cleared: false,
+            closed: None,
             search: String::new(),
         }
     }
@@ -460,6 +491,46 @@ fn outcome(
 /// How many times a card was changed, from its version.
 fn updates(revision: i64) -> u32 {
     u32::try_from(revision - 1).unwrap_or(0)
+}
+
+/// The migration that kept why the other cards /clear closes unseen
+/// closed ('cleared' or 'went_back', as `crate::extensions::ask::Closed`
+/// names them), for History to say: '' for every other state, and for
+/// those closed before.
+pub(crate) const CLOSED: &str = "
+ALTER TABLE provider_requests ADD COLUMN closed TEXT NOT NULL DEFAULT '';
+ALTER TABLE update_requests ADD COLUMN closed TEXT NOT NULL DEFAULT '';
+ALTER TABLE computer_requests ADD COLUMN closed TEXT NOT NULL DEFAULT '';
+ALTER TABLE app_access_proposals ADD COLUMN closed TEXT NOT NULL DEFAULT '';
+ALTER TABLE app_grant_proposals ADD COLUMN closed TEXT NOT NULL DEFAULT '';
+ALTER TABLE org_create_requests ADD COLUMN closed TEXT NOT NULL DEFAULT '';
+";
+
+/// Why a question closed with no one's decision (state 'cleared'), in
+/// Claktory's words: `asker`, its agent's name, or "The agent" for one
+/// Claktory can't name; `None` for one closed before why was kept.
+fn closed_reason(closed: Option<crate::extensions::ask::Closed>, asker: Option<&str>) -> String {
+    use crate::extensions::ask::Closed;
+    let whose = asker.map_or_else(|| "The agent's".to_owned(), |name| format!("{name}'s"));
+    match closed {
+        Some(Closed::Cleared) => format!("{whose} conversation was cleared."),
+        Some(Closed::WentBack) => format!("{whose} conversation went back to before this was asked."),
+        // The agent it would clear is gone, and its name with it.
+        Some(Closed::TargetDeleted) => "The agent was deleted, so there's no conversation to clear.".to_owned(),
+        Some(Closed::Replaced) => format!("{} asked again with a newer version.", asker.unwrap_or("The agent")),
+        None => format!("{whose} conversation was cleared or went back to before this was asked."),
+    }
+}
+
+/// A card /clear closed unseen (state 'cleared'): withdrawn, with why
+/// from its `closed` column, at `closed`.
+fn cleared(row: &rusqlite::Row<'_>, state: &str, closed: usize, found: &mut Row) -> rusqlite::Result<()> {
+    if state == "cleared" {
+        found.outcome = Outcome::Withdrawn;
+        found.cleared = true;
+        found.closed = crate::extensions::ask::Closed::of(&row.get::<_, String>(closed)?);
+    }
+    Ok(())
 }
 
 /// A card its agent withdrew (state 'withdrawn') wins over `decided`,
@@ -545,8 +616,8 @@ fn from_factory(
 ) -> rusqlite::Result<()> {
     found.add(rows(
         db,
-        "SELECT id, agent, title, answer, state, created, decided, taint, review, body, replied, reason, revision, resolved, steps, action, action_error, choice FROM asks
-         WHERE state IN ('answered', 'dismissed', 'withdrawn') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
+        "SELECT id, agent, title, answer, state, created, decided, taint, review, body, replied, reason, revision, resolved, steps, action, action_error, choice, closed FROM asks
+         WHERE state IN ('answered', 'dismissed', 'withdrawn', 'cleared') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
         window,
         |row| {
             let review: String = row.get(8)?;
@@ -563,7 +634,13 @@ fn from_factory(
             let outcome = withdrawn(row, 4, outcome(row, 4, 10, ("answered", answered), Outcome::Dismissed)?)?;
             // Talked through on its card and ended with Resolve.
             let outcome = if row.get::<_, bool>(13)? { Outcome::Resolved } else { outcome };
+            // Closed with its agent's conversation, or the agent it would
+            // clear: withdrawn, with Claktory's words for why.
+            let cleared = row.get::<_, String>(4)? == "cleared";
+            let outcome = if cleared { Outcome::Withdrawn } else { outcome };
             let mut found = Row::new(kind, id.to_string(), row.get(1)?, outcome, row.get(5)?, row.get(6)?);
+            found.closed = crate::extensions::ask::Closed::of(&row.get::<_, String>(18)?).filter(|_| cleared);
+            found.cleared = cleared;
             let agents_title = hide.redact(&row.get::<_, String>(2)?).into_owned();
             let answer = hide.redact(&row.get::<_, String>(3)?).into_owned();
             found.title = cut(hide, &command.as_ref().map_or_else(|| agents_title.clone(), crate::command_cards::heading), MAX_TITLE);
@@ -679,8 +756,8 @@ fn from_factory(
     )?);
     found.add(rows(
         db,
-        "SELECT id, agent, grantee, app, state, created, decided, comment, reason, replied FROM app_grant_proposals
-         WHERE state IN ('granted', 'declined', 'failed') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
+        "SELECT id, agent, grantee, app, state, created, decided, comment, reason, replied, closed FROM app_grant_proposals
+         WHERE state IN ('granted', 'declined', 'failed', 'cleared') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
         window,
         |row| {
             let outcome = match row.get::<_, String>(4)?.as_str() {
@@ -690,6 +767,7 @@ fn from_factory(
                 _ => Outcome::Failed,
             };
             let mut found = Row::new(Kind::AppGrant, row.get(0)?, row.get(1)?, outcome, row.get(5)?, row.get(6)?);
+            cleared(row, &row.get::<_, String>(4)?, 10, &mut found)?;
             let grantee: String = row.get(2)?;
             let grantee = names.get(&grantee).cloned().unwrap_or(grantee);
             let app: String = row.get(3)?;
@@ -766,9 +844,11 @@ fn from_factory(
     from_browser_switches(db, hide, window, names, found)?;
     from_seals(db, hide, window, names, found)?;
     from_server_joins(db, hide, window, found)?;
+    from_org_requests(db, hide, window, found)?;
     from_computer_requests(db, hide, window, names, found)?;
     from_update_requests(db, hide, window, names, found)?;
     from_provider_requests(db, hide, window, names, found)?;
+    from_org_create_requests(db, hide, window, names, found)?;
     Ok(())
 }
 
@@ -778,8 +858,8 @@ fn from_factory(
 fn from_provider_requests(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
     found.add(self::rows(
         db,
-        "SELECT id, agent, card, state, created, decided, comment, replied, error, device, outcome FROM provider_requests
-         WHERE state IN ('approved', 'done', 'declined', 'failed') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
+        "SELECT id, agent, card, state, created, decided, comment, replied, error, device, outcome, closed FROM provider_requests
+         WHERE state IN ('approved', 'done', 'declined', 'failed', 'cleared') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
         window,
         |row| {
             let state: String = row.get(3)?;
@@ -794,6 +874,7 @@ fn from_provider_requests(db: &Connection, hide: &Redactor, window: &Window, nam
             };
             let id: String = row.get(0)?;
             let mut found = Row::new(Kind::ProviderRequest, id, row.get(1)?, outcome, row.get(4)?, row.get(5)?);
+            cleared(row, &state, 11, &mut found)?;
             let card: Vec<u8> = row.get(2)?;
             let mut card = <v1::ProviderRequest as prost::Message>::decode(card.as_slice()).unwrap_or_default();
             card.state = crate::provider_requests::state_of(&state).into();
@@ -820,8 +901,8 @@ fn from_provider_requests(db: &Connection, hide: &Redactor, window: &Window, nam
 fn from_update_requests(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
     found.add(self::rows(
         db,
-        "SELECT id, agent, card, state, created, decided, comment, replied, error, device FROM update_requests
-         WHERE state IN ('approved', 'installed', 'declined', 'failed') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
+        "SELECT id, agent, card, state, created, decided, comment, replied, error, device, closed FROM update_requests
+         WHERE state IN ('approved', 'installed', 'declined', 'failed', 'cleared') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
         window,
         |row| {
             let state: String = row.get(3)?;
@@ -836,6 +917,7 @@ fn from_update_requests(db: &Connection, hide: &Redactor, window: &Window, names
             };
             let id: String = row.get(0)?;
             let mut found = Row::new(Kind::UpdateRequest, id, row.get(1)?, outcome, row.get(4)?, row.get(5)?);
+            cleared(row, &state, 10, &mut found)?;
             let card: Vec<u8> = row.get(2)?;
             let mut card = <v1::UpdateRequest as prost::Message>::decode(card.as_slice()).unwrap_or_default();
             card.state = crate::update::requests::state_of(&state).into();
@@ -855,13 +937,61 @@ fn from_update_requests(db: &Connection, hide: &Redactor, window: &Window, names
     Ok(())
 }
 
+/// Admin agents' requests to create an organization, decided: Claktory's
+/// sentence, the agent's reason apart, and the card as it ended (or as its
+/// run is now).
+fn from_org_create_requests(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
+    found.add(self::rows(
+        db,
+        "SELECT id, agent, card, state, created, decided, comment, replied, error, first_admin, closed FROM org_create_requests
+         WHERE state IN ('approved', 'done', 'declined', 'failed', 'cleared') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
+        window,
+        |row| {
+            let state: String = row.get(3)?;
+            let outcome = if row.get::<_, bool>(7)? {
+                Outcome::Replied
+            } else {
+                match state.as_str() {
+                    "approved" | "done" => Outcome::Approved,
+                    "failed" => Outcome::Failed,
+                    _ => Outcome::Denied,
+                }
+            };
+            let id: String = row.get(0)?;
+            let mut found = Row::new(Kind::OrgCreateRequest, id, row.get(1)?, outcome, row.get(4)?, row.get(5)?);
+            cleared(row, &state, 10, &mut found)?;
+            let card: Vec<u8> = row.get(2)?;
+            let mut card = <v1::OrgCreateRequest as prost::Message>::decode(card.as_slice()).unwrap_or_default();
+            card.state = match state.as_str() {
+                "approved" => v1::OrgCreateState::Approved,
+                "done" => v1::OrgCreateState::Done,
+                "failed" => v1::OrgCreateState::Failed,
+                _ => v1::OrgCreateState::Declined,
+            }
+            .into();
+            card.error = hide.redact(&row.get::<_, String>(8)?).into_owned();
+            card.reason = hide.redact(&card.reason).into_owned();
+            if card.first_admin.is_empty() {
+                card.first_admin = row.get(9)?;
+            }
+            found.title = cut(hide, &crate::computers::org_create::title(&card, names), MAX_TITLE);
+            found.reply = cut(hide, &row.get::<_, String>(6)?, MAX_REPLY);
+            found.reason = cut(hide, &card.reason, MAX_REPLY);
+            let targets: Vec<&str> = card.servers.iter().map(|server| server.target.as_str()).collect();
+            let found = found.searched(&[&card.org_name, &card.link_host, &targets.join(" "), &card.reason]);
+            Ok(Row { org_create_request: Some(card), ..found })
+        },
+    )?);
+    Ok(())
+}
+
 /// Agents' requests to add a computer or move an agent, decided:
 /// Claktory's sentence, the agent's reason apart, and the card as it ended.
 fn from_computer_requests(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
     found.add(self::rows(
         db,
-        "SELECT id, agent, card, state, created, decided, comment, replied, error, computer FROM computer_requests
-         WHERE state IN ('approved', 'declined', 'failed') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
+        "SELECT id, agent, card, state, created, decided, comment, replied, error, computer, closed FROM computer_requests
+         WHERE state IN ('approved', 'declined', 'failed', 'cleared') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
         window,
         |row| {
             let state: String = row.get(3)?;
@@ -876,6 +1006,7 @@ fn from_computer_requests(db: &Connection, hide: &Redactor, window: &Window, nam
             };
             let id: String = row.get(0)?;
             let mut found = Row::new(Kind::ComputerRequest, id, row.get(1)?, outcome, row.get(4)?, row.get(5)?);
+            cleared(row, &state, 10, &mut found)?;
             let card: Vec<u8> = row.get(2)?;
             let mut card = <v1::ComputerRequest as prost::Message>::decode(card.as_slice()).unwrap_or_default();
             card.state = match state.as_str() {
@@ -931,6 +1062,24 @@ fn from_server_joins(db: &Connection, hide: &Redactor, window: &Window, found: &
         let record = &join.record;
         let row = row.searched(&[&record.name, &record.platform, &record.network, &record.place, &record.answered_by]);
         Row { server_join: Some(join.record), ..row }
+    });
+    Ok(())
+}
+
+/// What waited for an admin on the org Claktory, dealt with
+/// (`org::requests`): Claktory's sentence, the request as it was, and the
+/// device it was answered on, or the agent that decided through the org app.
+fn from_org_requests(db: &Connection, hide: &Redactor, window: &Window, found: &mut Found) -> rusqlite::Result<()> {
+    let done = crate::org::requests::between(db, window.since, window.before, i64::from(window.most) + 1)?;
+    found.changes(window, done, |done| {
+        let mut row = Row::new(Kind::OrgRequest, format!("org:{}", done.n), done.agent.clone(), done.outcome, done.asked, done.decided);
+        row.title = cut(hide, &crate::org::requests::title(&done), MAX_TITLE);
+        if !done.device.is_empty() {
+            row.on = Some(v1::AnsweredOn { device_id: done.device.clone(), device_name: done.device_name.clone(), at_ms: done.decided });
+        }
+        let request = &done.request;
+        let row = row.searched(&[&request.email, &request.person_name, &request.device_name, &request.notice]);
+        Row { org_request: Some(done.request), ..row }
     });
     Ok(())
 }
@@ -1140,13 +1289,14 @@ fn from_app_access(db: &Connection, hide: &Redactor, window: &Window, names: &Ha
     found.add((rows.collect(), capped));
     found.add(self::rows(
         db,
-        "SELECT id, agent, app, card, state, created, decided, comment, replied FROM app_access_proposals
-         WHERE state IN ('declined', 'failed') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
+        "SELECT id, agent, app, card, state, created, decided, comment, replied, closed FROM app_access_proposals
+         WHERE state IN ('declined', 'failed', 'cleared') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
         window,
         |row| {
             let outcome = outcome(row, 4, 8, ("declined", Outcome::Denied), Outcome::Failed)?;
             let id: String = row.get(0)?;
             let mut found = Row::new(Kind::AppAccess, id.clone(), row.get(1)?, outcome, row.get(5)?, row.get(6)?);
+            cleared(row, &row.get::<_, String>(4)?, 9, &mut found)?;
             let card: Vec<u8> = row.get(3)?;
             let card = <v1::AppAccessProposal as prost::Message>::decode(card.as_slice()).unwrap_or_default();
             found.title = cut(hide, &crate::apps::access::title(&card, &names), MAX_TITLE);
@@ -1382,6 +1532,7 @@ fn card<'a>(entries: impl DoubleEndedIterator<Item = &'a v1::Entry>, row: &Row) 
             (Some(Entry::ComputerRequest(request)), Kind::ComputerRequest) if request.id == row.id => Vec::new(),
             (Some(Entry::UpdateRequest(request)), Kind::UpdateRequest) if request.id == row.id => Vec::new(),
             (Some(Entry::ProviderRequest(request)), Kind::ProviderRequest) if request.id == row.id => Vec::new(),
+            (Some(Entry::OrgCreateRequest(request)), Kind::OrgCreateRequest) if request.id == row.id => Vec::new(),
             (Some(Entry::AppAccess(proposal)), Kind::AppAccess) if !row.app.card.is_empty() && proposal.id == row.app.card => Vec::new(),
             (Some(Entry::ToolCall(call)), Kind::AppAccess)
                 if row.app.card.is_empty()
@@ -1466,8 +1617,15 @@ impl Factory {
         }
     }
 
-    /// ListNeedsYouHistory.
-    pub(crate) async fn needs_you_history(&self, request: &v1::ListNeedsYouHistory) -> Result<v1::NeedsYouHistory, RequestError> {
+    /// ListNeedsYouHistory, for someone who holds what `may` says here: with
+    /// `use`, every record; without it, those whose decision needed a
+    /// grant they hold (`shown_by`).
+    pub(crate) async fn needs_you_history(
+        &self,
+        request: &v1::ListNeedsYouHistory,
+        may: &(dyn Fn(crate::grants::Permission) -> bool + Sync),
+    ) -> Result<v1::NeedsYouHistory, RequestError> {
+        let every = may(crate::grants::Permission::Use);
         let query: String = request.query.trim().chars().take(MAX_QUERY).collect::<String>().to_lowercase();
         let limit = match request.limit {
             0 => DEFAULT_LIMIT,
@@ -1501,7 +1659,8 @@ impl Factory {
         // Rows kept before values were hidden, or with a value saved since,
         // show and search hidden too.
         let hide = self.redaction.current();
-        let keep = |row: &Row| query.is_empty() || row.search.contains(&query) || agents.contains(&row.agent);
+        let shown = |row: &Row| every || shown_by(row).is_some_and(may);
+        let keep = |row: &Row| shown(row) && (query.is_empty() || row.search.contains(&query) || agents.contains(&row.agent));
         let (mut rows, unscanned) = gather(window, limit, keep, |window| {
             let mut found = Found::default();
             from_factory(&self.store.db(), &hide, window, &names, &projects, &mut found)?;
@@ -1554,6 +1713,11 @@ impl Factory {
                         })
                     })
                     .unwrap_or_default();
+                // Named as it is now, or was when deleted, never by its id.
+                let asker = (!chat)
+                    .then(|| inner.config.agent(&row.agent).map(|agent| agent.name.clone()).unwrap_or_else(|| row.name_then.clone()))
+                    .filter(|name| !name.is_empty());
+                let closed_reason = if row.cleared { closed_reason(row.closed, asker.as_deref()) } else { String::new() };
                 v1::NeedsYouRecord {
                     kind: row.kind.into(),
                     agent_id: if chat { String::new() } else { row.agent.clone() },
@@ -1576,6 +1740,8 @@ impl Factory {
                     undone: row.app.undone || row.model.undone,
                     app_id: row.app.app,
                     agent_reason: match row.kind {
+                        // Closed unseen: the words why are Claktory's, below.
+                        _ if row.cleared => String::new(),
                         _ if row.outcome == Outcome::Withdrawn => row.reason,
                         // Closed by its agent as settled in the talk.
                         _ if row.outcome == Outcome::Resolved => row.reason,
@@ -1589,7 +1755,8 @@ impl Factory {
                         | Kind::UpdateRequest
                         | Kind::ProviderRequest
                         | Kind::SignUp
-                        | Kind::Browser => row.reason,
+                        | Kind::Browser
+                        | Kind::OrgCreateRequest => row.reason,
                         _ => row.app.reason,
                     },
                     model_change_id: row.model.change,
@@ -1631,6 +1798,9 @@ impl Factory {
                     computer_request: row.computer_request,
                     update_request: row.update_request,
                     provider_request: row.provider_request,
+                    org_create_request: row.org_create_request,
+                    org_request: row.org_request,
+                    closed_reason,
                 }
             })
             .collect();
@@ -1641,6 +1811,19 @@ impl Factory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_closed_with_its_conversation_says_why_naming_its_agent() {
+        use crate::extensions::ask::Closed;
+        assert_eq!(closed_reason(Some(Closed::Cleared), Some("June")), "June's conversation was cleared.");
+        assert_eq!(closed_reason(Some(Closed::WentBack), Some("June")), "June's conversation went back to before this was asked.");
+        assert_eq!(closed_reason(Some(Closed::TargetDeleted), Some("June")), "The agent was deleted, so there's no conversation to clear.");
+        assert_eq!(closed_reason(None, Some("June")), "June's conversation was cleared or went back to before this was asked.");
+        assert_eq!(closed_reason(Some(Closed::Cleared), None), "The agent's conversation was cleared.");
+        assert_eq!(closed_reason(Some(Closed::Replaced), Some("Rivet")), "Rivet asked again with a newer version.");
+        assert_eq!(Closed::of("went_back"), Some(Closed::WentBack));
+        assert_eq!(Closed::of(""), None);
+    }
 
     fn decided(at: &[i64]) -> Vec<Row> {
         at.iter().map(|&at| Row::new(Kind::Question, at.to_string(), String::new(), Outcome::Answered, at, at)).collect()

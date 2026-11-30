@@ -809,8 +809,24 @@ final class Links: NSObject, FlutterSceneLifeCycleDelegate {
   /// app.
   static func isPairPage(_ url: URL) -> Bool {
     guard url.scheme?.lowercased() == "https", url.host?.lowercased() == "claktory.com",
-      url.path == "/pair", url.user == nil, url.password == nil, url.port == nil,
+      exactPath(url) == "/pair", url.user == nil, url.password == nil, url.port == nil,
       url.query == nil, let fragment = url.fragment, !fragment.isEmpty
+    else { return false }
+    return true
+  }
+
+  /// [url]'s path as written: URL.path drops a trailing slash, so
+  /// "/join/" would read as "/join".
+  private static func exactPath(_ url: URL) -> String? {
+    URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath
+  }
+
+  /// Whether [url] is https, [host] and the path /join, with nothing else
+  /// (no user, port, query or fragment).
+  private static func isJoin(_ url: URL, host matches: (String) -> Bool) -> Bool {
+    guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased(),
+      matches(host), exactPath(url) == "/join", url.user == nil,
+      url.password == nil, url.port == nil, url.query == nil, url.fragment == nil
     else { return false }
     return true
   }
@@ -821,16 +837,23 @@ final class Links: NSObject, FlutterSceneLifeCycleDelegate {
   /// to say; one it turns away comes back through `browse`.
   static func isJoinLink(_ url: URL) -> Bool {
     let suffix = ".claktory.com"
-    guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased(),
-      host.hasSuffix(suffix), url.path == "/join", url.user == nil,
-      url.password == nil, url.port == nil, url.query == nil, url.fragment == nil
-    else { return false }
-    let label = host.dropLast(suffix.count)
-    return !label.isEmpty && !label.contains(".")
+    return isJoin(url) { host in
+      guard host.hasSuffix(suffix) else { return false }
+      let label = host.dropLast(suffix.count)
+      return !label.isEmpty && !label.contains(".")
+    }
+  }
+
+  /// Whether [url] is claktory.com/join, the join path with no organization
+  /// in it: the app opens Join for the person to paste their link.
+  static func isBareJoinLink(_ url: URL) -> Bool {
+    isJoin(url) { $0 == "claktory.com" }
   }
 
   /// A web page the app takes: the pairing page or a join link.
-  static func isOurPage(_ url: URL) -> Bool { isPairPage(url) || isJoinLink(url) }
+  static func isOurPage(_ url: URL) -> Bool {
+    isPairPage(url) || isJoinLink(url) || isBareJoinLink(url)
+  }
 
   /// Opens a web page in Safari. A Universal Link the app opens itself goes
   /// to Safari, never back to the app.

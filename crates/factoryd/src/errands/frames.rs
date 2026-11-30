@@ -21,7 +21,7 @@ use crate::errands::pace::Point;
 /// The most frames listed with a page.
 const FRAMES_MOST: usize = 10;
 /// The most text read from one frame, in bytes, and its whole answer.
-const FRAME_TEXT: usize = 4096;
+pub(super) const FRAME_TEXT: usize = 4096;
 const FRAME_BUDGET: usize = 16 * 1024;
 /// How much of the page a frame of another site covers to be an overlay:
 /// most of it, or a tenth while the page can't scroll.
@@ -296,7 +296,8 @@ impl Page {
     /// Adds the page's frames to `page` as it was read: shown ones, at
     /// most [`FRAMES_MOST`]. A frame that covers the page is an overlay of
     /// the page's too.
-    pub(super) async fn read_frames(&self, page: &mut schema::Page) {
+    /// `tail` as the page's read (`Op::Read`).
+    pub(super) async fn read_frames(&self, page: &mut schema::Page, tail: usize) {
         self.forget_frames().await;
         let Ok(top) = self.frame().await else { return };
         let Ok(listed) = self.listed().await else { return };
@@ -332,7 +333,7 @@ impl Page {
             if super::untouched(&listed.url) {
                 frame.not_read = Some(UNTOUCHED_WHY.to_owned());
             } else if frame.same_site {
-                match self.read_frame(&listed, &page.document).await {
+                match self.read_frame(&listed, &page.document, tail).await {
                     Ok(read) => {
                         frame.title = Some(read.title);
                         frame.text = Some(read.text);
@@ -360,14 +361,15 @@ impl Page {
     }
 
     /// A frame of the page's site, read as the page is.
-    async fn read_frame(&self, listed: &Listed, document: &str) -> Result<schema::Page, (String, String)> {
+    async fn read_frame(&self, listed: &Listed, document: &str, tail: usize) -> Result<schema::Page, (String, String)> {
         let (place, loader) = self.enter(listed).await.map_err(gone)?;
-        let json = self.ask_on(place.session.as_deref(), place.context, json!({"op": "read", "limit": FRAME_TEXT, "budget": FRAME_BUDGET})).await?;
+        let limit = FRAME_TEXT + tail;
+        let json = self.ask_on(place.session.as_deref(), place.context, json!({"op": "read", "limit": limit, "tail": tail, "budget": FRAME_BUDGET})).await?;
         let mut value: Value = serde_json::from_str(&json).map_err(|_| unreadable())?;
         if value.get("error").is_none() {
             value["document"] = Value::String(document.to_owned());
         }
-        let Answer::Page(mut read) = schema::answer(&Op::Read { limit: FRAME_TEXT }, &value.to_string()).map_err(|_| unreadable())? else {
+        let Answer::Page(mut read) = schema::answer(&Op::Read { limit, tail }, &value.to_string()).map_err(|_| unreadable())? else {
             return Err(unreadable());
         };
         let origin = origin_of(&listed.url);

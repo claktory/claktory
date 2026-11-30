@@ -8,7 +8,7 @@ import 'package:flutter/widgets.dart';
 
 import '../app_views/app_view.dart' show ChromeNamesApp;
 import '../app_views/tab_strip.dart' show AppTabsKeys;
-import '../controls.dart' show Pressable;
+import '../controls.dart' show ExtensionGlyph, Pressable;
 import '../highlights.dart' show HighlightGlow, HighlightStore;
 import '../identity.dart';
 import '../layout.dart';
@@ -25,6 +25,7 @@ import '../scope.dart' show AppPage, AppScope;
 import '../search_box.dart' show PlaceSearch, openSearch;
 import '../selection.dart' show Unselectable;
 import '../sidebar.dart' show sidebarMove, undoSidebarMove;
+import '../viewers/audio.dart' show AudioFileController;
 import 'columns.dart';
 import 'columns.dart' as columns show project;
 import 'commands.dart';
@@ -104,12 +105,25 @@ class WorkbenchFocus extends ChangeNotifier {
   /// focused, else the first; null when the layout is just the
   /// conversation.
   ViewNode? documentIn(String agentId, ViewNode root) {
+    // A panel shown beside the conversation is in sight already: the
+    // switch is for what one pane's room can't show with it.
+    final focused = focusedIn(agentId, root);
+    final hidden = _projections[agentId]?.hidden;
+    final all = leaves(root);
+    final chatHidden =
+        hidden == null ||
+        all.any(
+          (leaf) => leaf.leaf.kind == chatKind && hidden.contains(leaf.id),
+        );
     final others = [
-      for (final leaf in leaves(root))
-        if (leaf.leaf.kind != chatKind) leaf,
+      for (final leaf in all)
+        if (leaf.leaf.kind != chatKind &&
+            (hidden == null ||
+                hidden.contains(leaf.id) ||
+                (leaf.id == focused && chatHidden)))
+          leaf,
     ];
     if (others.isEmpty) return null;
-    final focused = focusedIn(agentId, root);
     for (final id in [focused, _documents[agentId]]) {
       for (final leaf in others) {
         if (leaf.id == id) return leaf;
@@ -1045,15 +1059,28 @@ class _PaneRow extends StatelessWidget {
   final bool shown;
   final VoidCallback onTap;
 
+  /// Whether this pane's sound file is the one playing now.
+  bool _playing(AudioFileController? now) =>
+      now != null &&
+      leaf.leaf.kind == 'audio' &&
+      now.source == leaf.leaf.path &&
+      now.computerId == leaf.leaf.computerId;
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: AudioFileController.nowPlaying,
+    builder: (context, now, _) => _build(context, playing: _playing(now)),
+  );
+
+  Widget _build(BuildContext context, {required bool playing}) {
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
     final title = paneTitle(leaf.leaf, _workspace(context));
+    final state = [if (playing) 'playing', if (!shown) 'not shown'];
     return Semantics(
       button: true,
       selected: focused,
-      label: shown ? title : '$title, not shown',
+      label: [title, ...state].join(', '),
       onTap: onTap,
       excludeSemantics: true,
       child: Pressable(
@@ -1079,6 +1106,20 @@ class _PaneRow extends StatelessWidget {
                   ),
                 ),
               ),
+              if (playing) ...[
+                ExtensionGlyph(
+                  icon: 'audio-lines',
+                  name: 'Playing',
+                  color: palette.textMuted,
+                  size: 14,
+                ),
+                const SizedBox(width: Space.xs),
+                Text(
+                  'Playing',
+                  style: type.caption.copyWith(color: palette.textMuted),
+                ),
+              ],
+              if (playing && !shown) const SizedBox(width: Space.m),
               if (!shown)
                 Text(
                   'Not shown',

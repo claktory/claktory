@@ -74,6 +74,14 @@ pub(crate) struct Wanted {
     /// (SecretRequest.given_why).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub given_why: String,
+    /// The person told the agent to read its error and say what failed,
+    /// since it had the secret already (SecretRequest.asked_what_failed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asked_what_failed: bool,
+    /// The person answered with new values for the secret it was given
+    /// (SecretRequest.replaced).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaced: bool,
 }
 
 /// What makes a request a login's (SecretRequest.sites, fill_only, login,
@@ -273,6 +281,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<v1::SecretRequest> {
         .unwrap_or_default();
     let login = wanted.as_ref().and_then(|wanted| wanted.login.clone());
     let given_why = wanted.as_ref().map(|wanted| wanted.given_why.clone()).unwrap_or_default();
+    let (asked_what_failed, replaced) = wanted.as_ref().map(|wanted| (wanted.asked_what_failed, wanted.replaced)).unwrap_or_default();
     let new_secret = wanted.map(|wanted| v1::NewSecret {
         name: wanted.name,
         description: wanted.description,
@@ -295,6 +304,8 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<v1::SecretRequest> {
         done_ms,
         added,
         given_why,
+        asked_what_failed,
+        replaced,
         id: row.get(0)?,
         agent_id: row.get(1)?,
         secret_id: row.get(2)?,
@@ -695,6 +706,8 @@ impl Vault {
             // origin: never an agent's words.
             login: None,
             given_why: String::new(),
+            asked_what_failed: false,
+            replaced: false,
         };
         let json = serde_json::to_string(&wanted).map_err(|error| VaultError::Invalid(error.to_string()))?;
         let mut inner = self.lock();
@@ -1368,6 +1381,19 @@ impl Vault {
     /// card (SecretRequest.added); returns it as it is now.
     pub(crate) fn mark_added(&self, id: &str) -> Result<v1::SecretRequest, VaultError> {
         self.change_wanted(id, |wanted| wanted.added = true)
+    }
+
+    /// Request `id` was answered by telling its agent to read its error and
+    /// say what failed (SecretRequest.asked_what_failed); returns it as it
+    /// is now.
+    pub(crate) fn mark_asked_what_failed(&self, id: &str) -> Result<v1::SecretRequest, VaultError> {
+        self.change_wanted(id, |wanted| wanted.asked_what_failed = true)
+    }
+
+    /// Request `id` was answered with new values for the secret given
+    /// (SecretRequest.replaced); returns it as it is now.
+    pub(crate) fn mark_replaced(&self, id: &str) -> Result<v1::SecretRequest, VaultError> {
+        self.change_wanted(id, |wanted| wanted.replaced = true)
     }
 
     /// The admin agent gave request `id` a secret, saying `why` it fits;

@@ -52,6 +52,17 @@ const BACKENDS: &str = "sign-ins-backends";
 const KEEP_BACKENDS: usize = 20;
 
 impl Vault {
+    /// Shows in the vault's History that sign-ins were signed out here
+    /// because the Claktory's owner changed (`crate::sign_in_origins`):
+    /// `detail` says whose and why. Nothing without a vault.
+    pub(crate) fn note_signed_out(&self, detail: &str) {
+        let inner = self.lock();
+        let noted = Self::db(&inner).and_then(|db| Self::log(db, "", "", "signed_out", "", "", detail));
+        if let Err(error) = noted {
+            tracing::info!(%error, "couldn't show signed-out sign-ins in the vault's History");
+        }
+    }
+
     /// The sign-ins kept in the vault, as kept; None when there are none yet.
     pub(crate) fn sign_ins(&self) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
         let inner = self.lock();
@@ -122,6 +133,12 @@ pub(crate) fn note_backend(home: &Home, binary: &[u8]) {
     }
 }
 
+/// Whether `factory` keeps its sign-ins in its vault, open now: where an
+/// organization's seats are kept (`crate::seats::member`), and nowhere else.
+pub(crate) fn in_vault(factory: &Factory) -> bool {
+    factory.vault.exists() && factory.vault.is_open() && factory.home().root().join("vault").join(OUTLINE).exists()
+}
+
 /// The sign-ins' backing in a Claktory with a vault.
 pub(crate) struct SignIns {
     factory: Weak<Factory>,
@@ -177,7 +194,15 @@ impl SignIns {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error.into()),
         };
-        Ok((bytes, read_document(&self.auth)?))
+        Ok((bytes, self.plain_document()?))
+    }
+
+    /// What `auth.json` holds, but any account it says is a seat: a seat is
+    /// never there, so one that is was put there by hand.
+    fn plain_document(&self) -> Result<Map<String, Value>, Error> {
+        let mut all = read_document(&self.auth)?;
+        crate::seats::member::strip(&mut all)?;
+        Ok(all)
     }
 
     fn taken(&self) -> String {
@@ -214,13 +239,17 @@ impl SignIns {
                 return Err(factory_agent::credentials::locked_error(""));
             }
             // Sign-ins made while it's locked, or before they moved: never
-            // those kept only in the vault.
+            // those kept only in the vault, nor a seat.
             if let Some(provider) = vault_only_in(all) {
                 return Err(vault_only_error(provider));
             }
-            return write_document(&self.auth, all);
+            let mut all = all.clone();
+            crate::seats::member::strip(&mut all)?;
+            return write_document(&self.auth, &all);
         };
         let mut all = all.clone();
+        // The seats go back to the vault on their own, never with the rest.
+        crate::seats::member::split_out(&factory, &mut all)?;
         let mirror = self.mirror.load(Ordering::Relaxed);
         if mirror {
             // About to be written over: anything new in it comes in first.
@@ -241,14 +270,16 @@ impl SignIns {
 impl CredentialBacking for SignIns {
     fn load(&self) -> Result<Loaded, Error> {
         let Some(factory) = self.factory.upgrade().filter(|factory| factory.vault.exists() && self.moved()) else {
-            return Ok(Loaded { all: read_document(&self.auth)?, locked: None });
+            return Ok(Loaded { all: self.plain_document()?, locked: None });
         };
         match factory.vault.sign_ins() {
-            Ok(kept) => Ok(Loaded { all: parse(kept)?, locked: None }),
-            // What's known of them, and the sign-ins made meanwhile.
-            Err(VaultError::Locked) => {
-                Ok(Loaded { all: read_document(&self.auth)?, locked: Some(read_document(&self.dir.join(OUTLINE))?) })
+            Ok(kept) => {
+                let mut all = parse(kept)?;
+                crate::seats::member::merge_in(&factory, &mut all);
+                Ok(Loaded { all, locked: None })
             }
+            // What's known of them, and the sign-ins made meanwhile.
+            Err(VaultError::Locked) => Ok(Loaded { all: self.plain_document()?, locked: Some(read_document(&self.dir.join(OUTLINE))?) }),
             Err(error) => Err(vault_error(error)),
         }
     }

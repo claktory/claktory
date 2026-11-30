@@ -548,7 +548,7 @@ main() {
     local check_status=0
     chmod 755 "$releases/$version/factoryd"
     "$releases/$version/factoryd" bootstrap check "$bootstrap" >"$work/check.out" 2>"$work/check.err" </dev/null || check_status=$?
-    if ((check_status == 0)) && [[ "$(cat "$work/check.out")" =~ ^(org|member)$ ]]; then
+    if ((check_status == 0)) && [[ "$(cat "$work/check.out")" =~ ^(org|member|chat)$ ]]; then
       role="${BASH_REMATCH[1]}"
     elif ((check_status == 3)) && [[ ! -s "$work/check.out" ]] && grep -q . "$work/check.err"; then
       refuse "Claktory $version can't start from that bootstrap file: $(grep -v '^$' "$work/check.err" | tail -n 1) Your bootstrap file is still at $bootstrap."

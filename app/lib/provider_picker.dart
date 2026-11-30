@@ -7,6 +7,7 @@ import 'identity.dart';
 import 'mobile/metrics.dart' show TypeScale;
 import 'mobile/input.dart' show InputKind;
 import 'login.dart';
+import 'org_managed.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 import 'settings_shell.dart' show SettingAnchor;
@@ -89,6 +90,13 @@ class _ProviderSettingsState extends State<ProviderSettings> {
       for (final provider in workspace.providers)
         if (providerAdded(provider, flow)) provider,
     ];
+    // Someone visiting sees the providers it has, adding and removing none.
+    final visitor = orgVisitor(workspace);
+    // Only those the organization allows, when it chooses them.
+    final allowed = orgAllowedProviders(workspace);
+    final chosen =
+        orgManages(workspace, OrgManaged.providerKinds) ||
+        orgManages(workspace, OrgManaged.providerEmails);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -102,6 +110,7 @@ class _ProviderSettingsState extends State<ProviderSettings> {
             child: ProviderCard(
               provider: provider,
               flow: flow?.providerId == provider.id ? flow : null,
+              visitor: visitor,
             ),
           ),
           const SizedBox(height: Space.s),
@@ -112,26 +121,46 @@ class _ProviderSettingsState extends State<ProviderSettings> {
           UsageAutoContinueSetting(on: workspace.usageAutoContinue),
           const SizedBox(height: Space.l),
         ],
-        if (added.isEmpty) ...[
-          Text(
-            'Sign in to a provider so your agents can work.',
-            style: TypeScale.of(context).body
-                .copyWith(color: palette.textMuted),
+        if (chosen || visitor) ...[
+          OrgManagedNote(
+            workspace: workspace,
+            text: [
+              if (chosen) orgProvidersText(workspace),
+              if (visitor) orgVisitorProvidersText(workspace),
+            ].join(' '),
           ),
           const SizedBox(height: Space.m),
-        ] else
-          const SizedBox(height: Space.xs),
-        const AiProviderConsent(adding: true),
-        const SizedBox(height: Space.m),
-        SettingAnchor(
-          id: 'add-provider',
-          child: ProviderPicker(
-            providers: workspace.providers,
-            onPick: _start,
-            inline: added.isEmpty,
-            placeholder: added.isEmpty ? 'Search providers' : 'Add a provider…',
+        ],
+        if (!visitor && allowed.isEmpty)
+          Text(
+            orgNoProvidersText(workspace),
+            style: TypeScale.of(context).body
+                .copyWith(color: palette.textMuted),
+          )
+        else if (!visitor) ...[
+          if (added.isEmpty) ...[
+            Text(
+              'Sign in to a provider so your agents can work.',
+              style: TypeScale.of(context).body
+                  .copyWith(color: palette.textMuted),
+            ),
+            const SizedBox(height: Space.m),
+          ] else
+            const SizedBox(height: Space.xs),
+          const AiProviderConsent(adding: true),
+          const SizedBox(height: Space.m),
+          SettingAnchor(
+            id: 'add-provider',
+            child: ProviderPicker(
+              providers: allowed,
+              onPick: _start,
+              inline: added.isEmpty,
+              placeholder: added.isEmpty
+                  ? 'Search providers'
+                  : 'Add a provider…',
+            ),
           ),
-        ),
+        ],
         if (_failure != null)
           Padding(
             padding: const EdgeInsets.only(top: Space.s),

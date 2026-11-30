@@ -28,6 +28,7 @@ import 'mobile/metrics.dart' show Metrics, TypeScale;
 import 'org/enroll.dart' show LinkFailure, orgLinkFrom;
 import 'org/join_view.dart' show OrgJoin;
 import 'mobile/input.dart' show InputKind;
+import 'org_managed.dart';
 import 'mobile/lines.dart' show ActionLine, ControlsLine;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'phone.dart' show pairingProblem;
@@ -65,6 +66,9 @@ class _DevicesSettingsState extends State<DevicesSettings>
     final backend = AppScope.of(context);
     final remote = widget.workspace.remote;
     final now = DateTime.now();
+    // An organization adds and removes this Claktory's devices: they show,
+    // and their Add and Remove don't work here.
+    final managed = orgManages(widget.workspace, OrgManaged.devices);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -104,10 +108,20 @@ class _DevicesSettingsState extends State<DevicesSettings>
               thisDevice: device.id == backend.deviceId,
               machine: remote.machine,
               now: now,
+              managed: managed,
             ),
           ),
         failureLine(palette),
         const SizedBox(height: Space.m),
+        if (managed) ...[
+          OrgManagedNote(
+            workspace: widget.workspace,
+            text:
+                '${orgSubject(widget.workspace)} adds and removes devices '
+                'here.',
+          ),
+          const SizedBox(height: Space.s),
+        ],
         // A device joins through a phone or Mac (approve_elsewhere.dart).
         if (approvesElsewhere) ...[
           const SettingAnchor(
@@ -133,10 +147,12 @@ class _DevicesSettingsState extends State<DevicesSettings>
                 children: [
                   Button(
                     label: 'Add a device…',
-                    onPressed: () => showModal(
-                      context,
-                      (context, close) => PairDeviceForm(close: close),
-                    ),
+                    onPressed: managed
+                        ? null
+                        : () => showModal(
+                            context,
+                            (context, close) => PairDeviceForm(close: close),
+                          ),
                   ),
                   if (deviceActivityAvailable(widget.workspace))
                     Button(
@@ -195,6 +211,7 @@ class _DeviceRow extends StatefulWidget {
     required this.thisDevice,
     required this.machine,
     required this.now,
+    required this.managed,
   });
 
   final PairedDevice device;
@@ -205,6 +222,9 @@ class _DeviceRow extends StatefulWidget {
   /// The machine this Factory runs on.
   final String machine;
   final DateTime now;
+
+  /// Its organization removes it, not this Claktory ([OrgManaged.devices]).
+  final bool managed;
 
   @override
   State<_DeviceRow> createState() => _DeviceRowState();
@@ -267,7 +287,7 @@ class _DeviceRowState extends State<_DeviceRow> with SettingRequests {
         Button(
           label: 'Remove',
           semanticLabel: 'Remove ${device.name}',
-          onPressed: _unpair,
+          onPressed: widget.managed ? null : _unpair,
         ),
     ];
     // One item to a screen reader, its words read together and its buttons
@@ -1771,7 +1791,6 @@ class TunnelLine extends StatelessWidget {
     );
   }
 }
-
 
 /// [text] with its first [strong] bold, in [strongColor].
 TextSpan _strong(

@@ -437,6 +437,43 @@ async fn an_app_that_reaches_the_internet_is_given_nothing_without_the_person() 
     assert!(view.workspace.apps.iter().find(|app| app.id == "feeds").is_some_and(|app| app.grants.is_empty()));
 }
 
+/// Asked again for the same app while its earlier request still waits,
+/// Rivet's newer request takes its place: the earlier one closes, shown in
+/// History as withdrawn and why, and Needs you holds one; Rivet is told
+/// it replaced it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_request_for_the_same_app_replaces_the_one_waiting() {
+    let dir = temp_dir();
+    let (mut client, mut view, _factory, _stand, _) = charts(&dir).await;
+    let first =
+        set(&mut client, &mut view, &json!({"app": "charts", "sources": {"conversations": true}, "reason": "Who talks most."})).await;
+    assert!(!first.contains("replaces"), "{first}");
+    let (old_seq, old) = card(&view);
+
+    let said = set(
+        &mut client,
+        &mut view,
+        &json!({"app": "charts", "sources": {"conversations": true, "agent:lea": true}, "reason": "Who talks most, and Lea's notes."}),
+    )
+    .await;
+    assert!(said.contains("It replaces your earlier request for Charts, which no longer waits and won't be answered."), "{said}");
+    let (new_seq, shown) = card(&view);
+    assert_ne!(old_seq, new_seq);
+    view.follow(&mut client, |view| view.agent("rivet").waiting_seqs == [new_seq]).await;
+    assert_eq!(card_at(&view, old_seq).state(), State::Declined, "closed where it was asked");
+    let records = history(&mut client, &mut view).await;
+    let earlier = records.iter().find(|record| record.seq == old_seq).expect("the earlier one in History");
+    assert_eq!(earlier.outcome(), v1::NeedsYouOutcome::Withdrawn);
+    assert_eq!(earlier.closed_reason, "Rivet asked again with a newer version.");
+
+    // The earlier one gives nothing now; the newer one decides as ever.
+    decide(&mut client, &mut view, old_seq, true, &old.digest).await;
+    assert!(!app(&view).sources.iter().any(|source| source.granted), "nothing given by the earlier one");
+    let reply = decide(&mut client, &mut view, new_seq, true, &shown.digest).await;
+    assert!(matches!(reply, Body::Ack(_)), "{reply:?}");
+    view.follow(&mut client, |view| app(view).sources.iter().filter(|source| source.granted).count() == 2).await;
+}
+
 /// /clear closes Rivet's waiting cards, and a restart shows them as they
 /// ended.
 #[tokio::test(flavor = "multi_thread")]

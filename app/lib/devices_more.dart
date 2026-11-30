@@ -37,7 +37,7 @@ enum LookupChoice {
   directory(
     'Public directory',
     'Devices look this Claktory up in a free public directory run by n0. '
-        "It lists only this Claktory's network addresses, nothing on it.",
+        'It lists only how to reach this Claktory, nothing on it.',
   ),
   none(
     "Don't publish",

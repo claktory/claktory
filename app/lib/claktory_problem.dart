@@ -17,8 +17,10 @@ import 'controls.dart';
 import 'devices.dart' show FactoryChooser, thisDeviceKind;
 import 'forms.dart' show FittedHeading;
 import 'identity.dart';
+import 'mobile/drawer.dart' show largeText;
 import 'mobile/local_network.dart' show localNetwork, showLocalNetwork;
 import 'mobile/metrics.dart' show Metrics, PhoneType, Touch, TypeScale;
+import 'mobile/scroll_foot.dart' show ScrollAboveFoot;
 import 'pairing.dart' show AllowCommand;
 import 'phone.dart' show PairScreen;
 import 'rail.dart' show ClaktoriesScope, PhoneClaktories, confirmRemoveClaktory;
@@ -57,6 +59,50 @@ class ClaktoryProblemPage extends StatelessWidget {
     final type = TypeScale.of(context);
     final phone = isPhoneLayout(context);
     final primary = this.primary;
+    // A phone at the largest text: the words scroll, the ways out stay
+    // pinned at the foot, in sight as it opens.
+    if (phone && largeText(context)) {
+      return ScrollAboveFoot(
+        padding: const EdgeInsets.symmetric(
+          horizontal: Space.l,
+          vertical: Space.xl,
+        ),
+        center: true,
+        top: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Semantics(
+              header: true,
+              child: Text(title, style: type.title.copyWith(color: palette.text)),
+            ),
+            for (final part in body) ...[
+              const SizedBox(height: Space.s),
+              part,
+            ],
+          ],
+        ),
+        foot: SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(
+              Space.l,
+              Space.s,
+              Space.l,
+              Space.s,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (primary != null) _ProblemPrimary(primary),
+                for (final action in quiet) Center(child: _ProblemLink(action)),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
     return Center(
       child: SingleChildScrollView(
         // A phone's margins (16): at the largest text on an SE, "Claktory"

@@ -12,7 +12,9 @@
 //! file as it was read (inode, size, time), so a segment that changed (a
 //! conversation taken back or switched) or a different file in its place
 //! has its section and the ones after it read again. Older Claktories
-//! ignore them.
+//! ignore them. The index is sealed whole (`super::seal`) and keeps each
+//! section's SHA-256, so an index Claktory didn't write is read again from
+//! the segments, and a section whose entries changed isn't read.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -73,6 +75,9 @@ pub(super) struct Section {
     /// other.
     pub(super) offset: u64,
     pub(super) bytes: u64,
+    /// Its entries' SHA-256, lowercase hex.
+    #[serde(default)]
+    pub(super) sha256: String,
 }
 
 impl Section {
@@ -119,10 +124,17 @@ pub(super) struct Index {
 impl Index {
     /// The folder's index, if it's this version's and its sections are
     /// the first of `older` (number, file) and in its entries file.
-    pub(super) fn read(dir: &Path, older: &[(u32, Stamp)]) -> Option<Index> {
+    /// With `checks`, only one Claktory sealed, each section with its SHA-256.
+    pub(super) fn read(dir: &Path, older: &[(u32, Stamp)], book: &super::seal::Book, checks: bool) -> Option<Index> {
         let bytes = std::fs::read(dir.join(INDEX)).ok()?;
+        if checks && book.check(super::seal::INDEX_NUMBER, &bytes, false).added {
+            return None;
+        }
         let index: Index = serde_json::from_slice(&bytes).ok()?;
         if index.version != VERSION || index.sections.is_empty() || index.sections.len() > older.len() {
+            return None;
+        }
+        if checks && index.sections.iter().any(|section| section.sha256.is_empty()) {
             return None;
         }
         let same = index.sections.iter().zip(older).all(|(section, (number, file))| section.number == *number && section.file == *file);
@@ -147,20 +159,23 @@ impl Index {
     /// Writes the index, after `added` (the encoded entries of its sections
     /// from `from` on) at the end of the entries file's part it keeps. The
     /// entries reach the disk before the index that points at them.
-    pub(super) fn write(&self, dir: &Path, from: u64, added: &[u8]) -> std::io::Result<()> {
+    pub(super) fn write(&self, dir: &Path, from: u64, added: &[u8], seals: &super::Seals) -> std::io::Result<()> {
         let mut index = self.clone();
         index.version = VERSION;
         if !added.is_empty() {
-            let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.join(ENTRIES))?;
+            let folder = factory_agent::own_files::OwnFolder::new(dir);
+            let mut file = folder.open(&dir.join(ENTRIES), factory_agent::own_files::How::ReadWriteOrCreate)?;
             file.set_len(from)?;
             file.seek(SeekFrom::Start(from))?;
             file.write_all(added)?;
             file.sync_data()?;
         }
-        let path = dir.join(INDEX);
-        let partial = dir.join(format!("{INDEX}.partial"));
-        std::fs::write(&partial, serde_json::to_vec(&index).map_err(std::io::Error::other)?)?;
-        std::fs::rename(&partial, &path)
+        let bytes = serde_json::to_vec(&index).map_err(std::io::Error::other)?;
+        let chain = super::seal::Chain::EMPTY.after(&bytes, false);
+        seals.record(dir, dir, super::seal::INDEX_NUMBER, chain)?;
+        crate::factory::replace_file(&dir.join(INDEX), &bytes, None)?;
+        seals.prune(dir, dir, super::seal::INDEX_NUMBER, chain);
+        Ok(())
     }
 }
 
@@ -178,6 +193,12 @@ pub(super) fn forget(dir: &Path, entries_too: bool) {
             Err(error) => tracing::warn!(dir = %dir.display(), %error, "could not remove a conversation's index"),
         }
     }
+}
+
+/// The SHA-256 of a section's entries, as its index keeps it.
+pub(super) fn digest(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Appends `entries`, length-delimited, to `bytes`.
@@ -246,6 +267,9 @@ impl Older {
         file.seek(SeekFrom::Start(section.offset))?;
         let mut bytes = vec![0; usize::try_from(section.bytes).map_err(std::io::Error::other)?];
         file.read_exact(&mut bytes)?;
+        if !section.sha256.is_empty() && digest(&bytes) != section.sha256 {
+            return Err(std::io::Error::other("an older part of the conversation changed since Claktory wrote it"));
+        }
         let mut read = &bytes[..];
         let mut entries = Vec::with_capacity(usize::try_from(section.count).unwrap_or(0));
         while !read.is_empty() {
@@ -284,7 +308,8 @@ impl Older {
             }
             let offset = bytes.len() as u64;
             encode(&entries, &mut bytes);
-            sections.push(Section { offset, bytes: bytes.len() as u64 - offset, ..section.clone() });
+            let sha256 = digest(&bytes[usize::try_from(offset).map_err(std::io::Error::other)?..]);
+            sections.push(Section { offset, bytes: bytes.len() as u64 - offset, sha256, ..section.clone() });
         }
         Ok(any.then(|| Changed { dir: self.dir.clone(), was: self.sections.clone(), sections, bytes }))
     }

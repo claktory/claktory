@@ -283,6 +283,7 @@ fn cut(workspace: &mut v1::Workspace, held: &Held) {
         checklists_revision,
         rooms,
         org,
+        org_requests,
     } = workspace;
     let [enter, using, signing_in, piping, pairing, updating, custody] =
         [Enter, Use, Providers, Pipes, Devices, Updates, Custody].map(|permission| held.may(permission));
@@ -291,6 +292,8 @@ fn cut(workspace: &mut v1::Workspace, held: &Held) {
     keep(os, enter);
     keep(changelog, enter);
     keep(org, enter);
+    // Only what its person may act on: letting devices in, or the people.
+    org_requests.retain(|request| held.may(crate::org::requests::needs(request.kind())));
     if let (Some(org), Some((who, here))) = (org.as_mut(), held.asker.as_ref()) {
         org.bundles = held.grants.bundles(who, &Place::Claktory(*here));
         // Their own name isn't news to the owner.
@@ -425,6 +428,8 @@ fn cut_settings(whole: v1::Settings, held: &Held, [enter, using, custody]: [bool
         settings.when_app_quits = whole.when_app_quits;
         settings.resource_alerts_to_admins = whole.resource_alerts_to_admins;
         settings.resource_alert_agents = whole.resource_alert_agents;
+        settings.heavy_slots = whole.heavy_slots;
+        settings.heavy_slots_automatic = whole.heavy_slots_automatic;
     }
     Some(settings)
 }
@@ -574,7 +579,8 @@ pub(crate) fn pushed_needs(body: &Body) -> Permission {
         | Body::AgentTabNote(_)
         | Body::ReviewFileDiff(_)
         | Body::AgentPaths(_)
-        | Body::AnswerHeld(_) => Permission::Use,
+        | Body::AnswerHeld(_)
+        | Body::BrokerResult(_) => Permission::Use,
     }
 }
 
@@ -779,5 +785,40 @@ mod tests {
         let mut personal = v1::Workspace::default();
         Sees::Everything.cut(&mut personal);
         assert_eq!(personal.org, None);
+    }
+
+    #[test]
+    fn whoever_enters_the_org_claktory_sees_only_the_requests_they_may_act_on() {
+        use super::super::{Access, OrgPiece};
+        use v1::OrgRequestKind as Kind;
+        let requests = |sees: &Sees| {
+            let mut workspace = v1::Workspace {
+                org_requests: [Kind::Device, Kind::OtherAccount, Kind::DoorNotice, Kind::Joined]
+                    .into_iter()
+                    .map(|kind| v1::OrgRequest { kind: kind.into(), ..Default::default() })
+                    .collect(),
+                ..Default::default()
+            };
+            sees.cut(&mut workspace);
+            workspace.org_requests.iter().map(v1::OrgRequest::kind).collect::<Vec<_>>()
+        };
+        let all = vec![Kind::Device, Kind::OtherAccount, Kind::DoorNotice, Kind::Joined];
+        assert_eq!(requests(&bundle(Bundle::Admin)), all);
+        assert_eq!(
+            requests(&held(vec![What::Permission(Permission::Enter), What::Permission(Permission::Org(OrgPiece::Devices, Access::Write))])),
+            [Kind::Device, Kind::OtherAccount]
+        );
+        assert_eq!(
+            requests(&held(vec![What::Permission(Permission::Enter), What::Permission(Permission::Org(OrgPiece::People, Access::Write))])),
+            [Kind::DoorNotice, Kind::Joined]
+        );
+        let reads = held(vec![
+            What::Permission(Permission::Enter),
+            What::Permission(Permission::Org(OrgPiece::Devices, Access::Read)),
+            What::Permission(Permission::Org(OrgPiece::People, Access::Read)),
+        ]);
+        assert!(requests(&reads).is_empty(), "reading isn't acting");
+        assert!(requests(&bundle(Bundle::Owner)).is_empty(), "a Claktory's owner isn't the organization's admin");
+        assert_eq!(requests(&Sees::Everything), all);
     }
 }

@@ -297,7 +297,7 @@ pub(crate) fn copy_into(root: &Path, file: &Path, folder: &Path, name: &str) -> 
 /// would send the copy elsewhere) and made when it isn't there: the last
 /// one, held open.
 #[cfg(unix)]
-fn real_folder(root: &Path, folder: &Path) -> Result<std::os::fd::OwnedFd, String> {
+pub(crate) fn real_folder(root: &Path, folder: &Path) -> Result<std::os::fd::OwnedFd, String> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     let refused = || "That isn't a folder Claktory keeps downloads in.".to_owned();
@@ -346,7 +346,7 @@ fn create_in(folder: &std::convert::Infallible, _name: &str) -> std::io::Result<
 /// Makes `name` in the folder held: afresh (O_EXCL), never through a
 /// symlink (O_NOFOLLOW), 0644.
 #[cfg(unix)]
-fn create_in(folder: &std::os::fd::OwnedFd, name: &str) -> std::io::Result<std::fs::File> {
+pub(crate) fn create_in(folder: &std::os::fd::OwnedFd, name: &str) -> std::io::Result<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let name = std::ffi::CString::new(name).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;

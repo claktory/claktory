@@ -122,6 +122,47 @@ class RecordingBackend extends Backend {
   Future<void> createProject(String name) =>
       _record(ClientMessage(createProject: CreateProject(name: name)));
 
+  /// What [getTeamChecklist] answers a request with; null refuses it, as
+  /// for an agent that leads no one.
+  TeamChecklist? Function(GetTeamChecklist request)? teamChecklist;
+
+  @override
+  Future<TeamChecklist> getTeamChecklist(
+    String agentId, {
+    String band = '',
+    int offset = 0,
+    int limit = 0,
+    String group = '',
+  }) async {
+    final request = GetTeamChecklist(
+      agentId: agentId,
+      band: band,
+      offset: offset,
+      limit: limit,
+      group: group,
+    );
+    await _record(ClientMessage(getTeamChecklist: request));
+    final answer = teamChecklist?.call(request);
+    if (answer == null) {
+      throw const RequestFailure('It leads no one.');
+    }
+    return answer;
+  }
+
+  /// Recorded, and this device's record changed as the backend would.
+  @override
+  Future<void> setChecklistScope(String agentId, {required bool team}) async {
+    await _record(
+      ClientMessage(
+        setChecklistScope: SetChecklistScope(agentId: agentId, team: team),
+      ),
+    );
+    final record = presentation.value.deepCopy();
+    record.checklistTeam.remove(agentId);
+    if (team) record.checklistTeam.add(agentId);
+    presentation.value = record;
+  }
+
   /// What [listErrandLog] answers: the browser log.
   ErrandLog errandLog = ErrandLog();
 
@@ -480,6 +521,49 @@ class RecordingBackend extends Backend {
   /// [files]' when there's none.
   final previews = <String, FileContent>{};
 
+  /// What [readFile] answers when asked for a sound file as this device
+  /// plays it (ReadFile.playable), by path: a copy made for it;
+  /// [files]' when there's none.
+  final playables = <String, FileContent>{};
+
+  /// What [readStill] answers, by path: a video's first frame. A path
+  /// with none is answered as a Claktory from before stills: the file's
+  /// first 64 bytes.
+  final stills = <String, FileContent>{};
+
+  @override
+  Future<FileContent> readStill(
+    String path, {
+    String computerId = '',
+    required PreviewBox preview,
+  }) async {
+    final still = stills[path];
+    if (still == null) {
+      return _readFile(
+        path,
+        computerId: computerId,
+        maxBytes: 64,
+        offset: 0,
+        expectedSha256: '',
+        preview: preview,
+        still: true,
+      );
+    }
+    await _record(
+      ClientMessage(
+        readFile: ReadFile(
+          path: path,
+          computerId: computerId.isEmpty ? null : computerId,
+          maxBytes: Int64(64),
+          previewWidth: preview.width,
+          previewHeight: preview.height,
+          still: true,
+        ),
+      ),
+    );
+    return still;
+  }
+
   /// The versions kept when files were sealed, by "path@sha256": what
   /// [readFile] answers for ReadFile.sealed_sha256.
   final sealedVersions = <String, FileContent>{};
@@ -530,6 +614,8 @@ class RecordingBackend extends Backend {
     int previewPage = 0,
     String sealedSha256 = '',
     String unlessSha256 = '',
+    bool playable = false,
+    bool waveform = false,
   }) async {
     final read = await _readFile(
       path,
@@ -541,6 +627,8 @@ class RecordingBackend extends Backend {
       previewPage: previewPage,
       sealedSha256: sealedSha256,
       unlessSha256: unlessSha256,
+      playable: playable,
+      waveform: waveform,
     );
     if (read.unchanged) return read;
     // Told to stop after its first piece (a link too slow, #379): only
@@ -583,6 +671,9 @@ class RecordingBackend extends Backend {
     int previewPage = 0,
     String sealedSha256 = '',
     String unlessSha256 = '',
+    bool playable = false,
+    bool waveform = false,
+    bool still = false,
   }) async {
     final request = ReadFile(
       path: path,
@@ -595,6 +686,9 @@ class RecordingBackend extends Backend {
       previewPage: previewPage == 0 ? null : previewPage,
       sealedSha256: sealedSha256.isEmpty ? null : sealedSha256,
       unlessSha256: unlessSha256.isEmpty ? null : unlessSha256,
+      playable: playable ? true : null,
+      waveform: waveform ? true : null,
+      still: still ? true : null,
     );
     await _record(ClientMessage(readFile: request));
     await holdRead?.call(request);
@@ -608,8 +702,17 @@ class RecordingBackend extends Backend {
               );
     // Asked for a preview, and the backend has one (#379): it, as the
     // file.
-    final file =
-        sealed ?? (preview == null ? null : previews[path]) ?? files[path];
+    final found =
+        sealed ??
+        (preview == null ? null : previews[path]) ??
+        (playable ? playables[path] : null) ??
+        files[path];
+    // Its loudness and length only when asked for.
+    final file = waveform || found == null
+        ? found
+        : (found.deepCopy()
+            ..clearWaveform()
+            ..clearDurationMs());
     if (file == null) {
       return FileContent(path: path, error: 'No such file: $path');
     }
@@ -901,6 +1004,13 @@ class RecordingBackend extends Backend {
   @override
   Future<void> denyDevice(String deviceId) =>
       _record(ClientMessage(denyDevice: DenyDevice(deviceId: deviceId)));
+
+  @override
+  Future<void> decideOrgRequest(String id, OrgRequestAnswer answer) => _record(
+    ClientMessage(
+      decideOrgRequest: DecideOrgRequest(id: id, answer: answer),
+    ),
+  );
 
   @override
   Future<void> cancelPairing(String deviceId) =>
@@ -1315,6 +1425,11 @@ class RecordingBackend extends Backend {
       _record(ClientMessage(setKeepAwake: SetKeepAwake(on: on)));
 
   @override
+  Future<void> setCommandContainment(bool on) => _record(
+    ClientMessage(setCommandContainment: SetCommandContainment(on: on)),
+  );
+
+  @override
   Future<void> setAttribution(bool on) =>
       _record(ClientMessage(setAttribution: SetAttribution(on: on)));
 
@@ -1573,6 +1688,7 @@ class RecordingBackend extends Backend {
     bool deleteOriginals = false,
     bool grantToAsker = false,
     bool reply = false,
+    bool askWhatFailed = false,
     int? revision,
   }) => _record(
     ClientMessage(
@@ -1593,6 +1709,7 @@ class RecordingBackend extends Backend {
         deleteOriginals: deleteOriginals,
         grantToAsker: grantToAsker,
         reply: reply,
+        askWhatFailed: askWhatFailed ? true : null,
         revision: revision,
       ),
     ),
@@ -2928,6 +3045,33 @@ class RecordingBackend extends Backend {
       ),
     );
     return approve ? computerRequestJoin : null;
+  }
+
+  @override
+  Future<void> decideOrgCreate(
+    String agentId,
+    int seq,
+    DecideOrgCreateAction action, {
+    String digest = '',
+    String comment = '',
+    String firstAdmin = '',
+    List<int> starter = const [],
+    String starterName = '',
+  }) async {
+    await _record(
+      ClientMessage(
+        decideOrgCreate: DecideOrgCreate(
+          agentId: agentId,
+          seq: Int64(seq),
+          action: action,
+          digest: digest,
+          comment: comment,
+          firstAdmin: firstAdmin,
+          starter: starter,
+          starterName: starterName,
+        ),
+      ),
+    );
   }
 
   // Chats (#213).

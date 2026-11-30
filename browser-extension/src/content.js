@@ -51,16 +51,19 @@
   const LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
   const shown = (s) => s.replace(LONE, '\uFFFD').replace(BIDI, hex).replace(ZERO_WIDTH, hex).replace(CONTROL, hex);
   // One line of at most `limit` characters, the marker where it was cut
-  // ("…[cut 12 characters]") included.
-  function oneLine(s, limit) {
+  // ("…[cut 12 characters]") included; with a `tail`, an errand's read goes
+  // on that many characters more, for Claktory to cut it again once it has
+  // hidden the values in it whole.
+  function oneLine(s, limit, tail = 0) {
     s = shown(s.trim().replace(/\r\n|\r|\n|\u2028|\u2029/g, '⏎').replace(/[ \t\f\v]+/g, ' '));
-    if (s.length <= limit) return s;
+    if (s.length <= limit + tail) return s;
     let keep = limit;
     let marker = '';
     for (let i = 0; i < 3; i++) {
-      marker = '…[cut ' + (s.length - keep) + ' characters]';
+      marker = '…[cut ' + (s.length - keep - tail) + ' characters]';
       keep = Math.max(0, limit - marker.length);
     }
+    keep += tail;
     if (keep > 0 && /[\uD800-\uDBFF]/.test(s[keep - 1])) keep--;
     return s.slice(0, keep) + '…[cut ' + (s.length - keep) + ' characters]';
   }
@@ -594,7 +597,7 @@
   // answer within `budget` bytes of JSON. Interactive elements first (up to
   // 200, in half the budget), then the text in reading order, by walking the
   // text of visible elements; shadow roots and frames are counted, not entered.
-  function read(limit, budget) {
+  function read(limit, budget, tail) {
     const started = performance.now();
     let late = false;
     const overdue = () => (late = late || performance.now() - started > TIME_LIMIT_MS);
@@ -638,9 +641,8 @@
       if (r === 'hidden' || (r === 'label' && !fileLabel(el))) continue;
       if (elements.length >= ELEMENTS_LIMIT) { notListed++; continue; }
       const id = ref();
-      const item = {ref: id, role: r, name: name(el)};
-      const differs = shownText(el);
-      if (differs) item.shows = differs;
+      const item = {ref: id, role: r, name: oneLine(rawName(el), NAME_LIMIT, tail)};
+      if (shownText(el)) item.shows = oneLine(textOf(el), NAME_LIMIT, tail);
       const m = marks(rawName(el) + (editable(el) ? '' : ' ' + textOf(el) + ' ' + el.textContent));
       if (m.length) item.marks = m;
       const s = sensitive(el);
@@ -684,7 +686,7 @@
         if (elements.length >= ELEMENTS_LIMIT) { notListed++; continue; }
         const id = ref();
         const alt = el.getAttribute('alt') || el.getAttribute('title') || '';
-        const item = {ref: id, role: 'image', name: oneLine(alt, NAME_LIMIT)};
+        const item = {ref: id, role: 'image', name: oneLine(alt, NAME_LIMIT, tail)};
         const m = marks(alt);
         if (m.length) item.marks = m;
         if (!inViewport(el.getBoundingClientRect())) item.offscreen = true;
@@ -698,7 +700,7 @@
     }
 
     const answer = {
-      revision, title: oneLine(document.title, 300), title_marks: marks(document.title), path: webPath('', location.pathname),
+      revision, title: oneLine(document.title, 300, tail), title_marks: marks(document.title), path: webPath('', location.pathname),
       text: '', text_marks: [], truncated: false, elements, elements_not_listed: notListed, unsupported: [], unsupported_page: null,
     };
     if (errand() && covering.length) answer.overlays = [...new Set(covering.map((o) => o.kind))];
@@ -1337,7 +1339,10 @@
       const answer = errandOp(cmd);
       if (answer) return answer;
     }
-    if (cmd.op === 'read' && Number.isInteger(cmd.limit) && Number.isInteger(cmd.budget)) return read(Math.min(Math.max(cmd.limit, 1), 65536), Math.min(Math.max(cmd.budget, 1024), 65536));
+    if (cmd.op === 'read' && Number.isInteger(cmd.limit) && Number.isInteger(cmd.budget)) {
+      const tail = ERRAND && Number.isInteger(cmd.tail) ? Math.min(Math.max(cmd.tail, 0), 8192) : 0;
+      return read(Math.min(Math.max(cmd.limit, 1), 65536), Math.min(Math.max(cmd.budget, 1024), 65536), tail);
+    }
     if (cmd.op === 'scroll' && ['up', 'down'].includes(cmd.direction) && [1, 2, 3].includes(cmd.pages)) return scroll(cmd.direction, cmd.pages);
     if (cmd.op === 'forget') { refs = new Map(); if (watching) { watching.disconnect(); watching = null; } return {}; }
     const kind = cmd.kind === 'click' || cmd.kind === 'fill' ? cmd.kind : null;

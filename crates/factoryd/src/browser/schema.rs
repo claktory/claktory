@@ -59,7 +59,14 @@ pub(crate) const ERRORS: &[&str] = &[
 #[derive(Debug, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum Op {
-    Read { limit: usize },
+    /// `tail`: how many characters an errand's reader goes on past where it
+    /// cuts a name or a title, for Claktory to cut it again once values are
+    /// hidden whole (`Page::hide_cut_values`). Never the extension's.
+    Read {
+        limit: usize,
+        #[serde(skip_serializing_if = "is_nothing")]
+        tail: usize,
+    },
     Scroll { direction: Direction, pages: u8 },
     Click { document: String, revision: u64, target: String },
     Fill { document: String, revision: u64, target: String, text: String },
@@ -200,23 +207,23 @@ impl Page {
     /// Wherever the reader cut something short, leaves out as much of its
     /// end as a value could take (`Redactor::cut_end`): a value across a
     /// cut shows no piece of itself, since hiding finds only whole ones.
-    pub(crate) fn hide_cut_values(&mut self, redactor: &factory_agent::Redactor) {
-        if self.truncated {
-            self.text = redactor.cut_end(&self.text).0;
-        }
-        hide_cut_name(redactor, &mut self.title);
-        hide_cut_name(redactor, &mut self.path);
+    /// A read that asked for a `tail` got that much more of each name and
+    /// title it cut, and of its text, so what's left out comes from there:
+    /// each is then cut again to its own bound (`text` and `frame_text`
+    /// bytes of text, as the agent asked), never inside a hidden value.
+    pub(crate) fn hide_cut_values(&mut self, redactor: &factory_agent::Redactor, text: usize, frame_text: usize) {
+        self.truncated |= fit_text(redactor, &mut self.text, self.truncated, text);
+        fit_name(redactor, &mut self.title, TITLE_MAX);
+        fit_name(redactor, &mut self.path, PATH_MAX);
         for element in &mut self.elements {
             element.hide_cut_values(redactor);
         }
         for frame in &mut self.frames {
-            if frame.text_cut
-                && let Some(text) = &mut frame.text
-            {
-                *text = redactor.cut_end(text).0;
+            if let Some(text) = &mut frame.text {
+                frame.text_cut |= fit_text(redactor, text, frame.text_cut, frame_text);
             }
             if let Some(title) = &mut frame.title {
-                hide_cut_name(redactor, title);
+                fit_name(redactor, title, TITLE_MAX);
             }
             for element in &mut frame.elements {
                 element.hide_cut_values(redactor);
@@ -227,22 +234,66 @@ impl Page {
 
 impl Element {
     fn hide_cut_values(&mut self, redactor: &factory_agent::Redactor) {
-        hide_cut_name(redactor, &mut self.name);
+        fit_name(redactor, &mut self.name, NAME_MAX);
         for text in [&mut self.shows, &mut self.sensitive, &mut self.expanded].into_iter().flatten() {
-            hide_cut_name(redactor, text);
+            fit_name(redactor, text, NAME_MAX);
         }
     }
 }
 
-/// A name the reader cut (it ends with its marker), with what it left out
-/// counted again.
-fn hide_cut_name(redactor: &factory_agent::Redactor, name: &mut String) {
-    let Some(at) = name.rfind(CUT_MARK) else { return };
-    let Some(cut) = name[at + CUT_MARK.len()..].strip_suffix(" characters]").and_then(|count| count.parse::<usize>().ok()) else {
-        return;
+/// `text`, which the reader cut (`cut`) or which may be longer than `most`
+/// bytes, at most `most` bytes with its values hidden: whether it's cut
+/// now.
+fn fit_text(redactor: &factory_agent::Redactor, text: &mut String, cut: bool, most: usize) -> bool {
+    if !cut && text.len() <= most {
+        return false;
+    }
+    let hidden = if cut { cut_end(redactor, text).0 } else { std::mem::take(text) };
+    let quoted = redactor.quote(&hidden, factory_agent::Length::Bytes(most));
+    *text = quoted.text;
+    cut || quoted.cut
+}
+
+/// `text`, cut short for good at its end: `Redactor::cut_end`, never inside
+/// a hidden value's label. What shows, and how many characters went.
+fn cut_end(redactor: &factory_agent::Redactor, text: &str) -> (String, usize) {
+    let hidden = redactor.redact(text);
+    let quoted = redactor.quote(&hidden, factory_agent::Length::Bytes(hidden.len().saturating_sub(redactor.cut_loss())));
+    let left_out = hidden.chars().count().saturating_sub(quoted.text.chars().count());
+    (quoted.text, left_out)
+}
+
+/// A name, title or path at most `most` characters, cut marker included.
+/// One the reader cut (it ends with its marker) loses as much of its end
+/// as a value could take; then it's cut again where no hidden value is, and
+/// the marker counts all that was left out.
+fn fit_name(redactor: &factory_agent::Redactor, name: &mut String, most: usize) {
+    let marked = name.rfind(CUT_MARK).and_then(|at| {
+        let count = name[at + CUT_MARK.len()..].strip_suffix(" characters]")?.parse::<usize>().ok()?;
+        Some((at, count))
+    });
+    let (hidden, left_out) = match marked {
+        Some((at, cut)) => {
+            let (shown, lost) = cut_end(redactor, &name[..at]);
+            (shown, cut + lost)
+        }
+        None if name.chars().count() <= most => return,
+        None => (std::mem::take(name), 0),
     };
-    let (shown, left_out) = redactor.cut_end(&name[..at]);
-    *name = format!("{shown}{CUT_MARK}{} characters]", cut + left_out);
+    let whole = hidden.chars().count();
+    let marker = |dropped: usize| format!("{CUT_MARK}{} characters]", left_out + dropped);
+    let mut keep = whole;
+    loop {
+        let quoted = redactor.quote(&hidden, factory_agent::Length::Chars(keep));
+        let dropped = whole.saturating_sub(quoted.text.chars().count());
+        let fitted = if left_out + dropped == 0 { quoted.text } else { format!("{}{}", quoted.text, marker(dropped)) };
+        let over = fitted.chars().count().saturating_sub(most);
+        if over == 0 || keep == 0 {
+            *name = fitted;
+            return;
+        }
+        keep = keep.saturating_sub(over);
+    }
 }
 
 /// What covers a page: the kinds the reader names.
@@ -269,6 +320,10 @@ pub(crate) struct Dismissed {
 }
 
 fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_nothing(n: &usize) -> bool {
     *n == 0
 }
 
@@ -379,9 +434,9 @@ pub(crate) fn answer(op: &Op, json: &str) -> Result<Answer, &'static str> {
         return Ok(Answer::Failed(failure.error, one_line(&why, NAME_MAX)));
     }
     match op {
-        Op::Read { limit } => {
+        Op::Read { limit, tail } => {
             let page: Page = serde_json::from_value(value).map_err(|_| "not a page")?;
-            check_page(&page, *limit)?;
+            check_page(&page, *limit, *tail)?;
             Ok(Answer::Page(Box::new(page)))
         }
         Op::Scroll { .. } => {
@@ -420,9 +475,9 @@ pub(crate) fn answer(op: &Op, json: &str) -> Result<Answer, &'static str> {
     }
 }
 
-fn check_page(page: &Page, limit: usize) -> Result<(), &'static str> {
+fn check_page(page: &Page, limit: usize, tail: usize) -> Result<(), &'static str> {
     id(&page.document)?;
-    bounded(&page.title, TITLE_MAX)?;
+    bounded(&page.title, TITLE_MAX + tail)?;
     marks(&page.title_marks)?;
     marks(&page.text_marks)?;
     if page.text.len() > limit.min(TEXT_MAX) || page.text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
@@ -450,8 +505,11 @@ fn check_page(page: &Page, limit: usize) -> Result<(), &'static str> {
             return Err("a label out of bounds");
         }
         bounded(&element.role, 40)?;
-        bounded(&element.name, NAME_MAX)?;
-        for text in [&element.shows, &element.sensitive, &element.expanded].into_iter().flatten() {
+        bounded(&element.name, NAME_MAX + tail)?;
+        if let Some(shows) = &element.shows {
+            bounded(shows, NAME_MAX + tail)?;
+        }
+        for text in [&element.sensitive, &element.expanded].into_iter().flatten() {
             bounded(text, NAME_MAX)?;
         }
         marks(&element.marks)?;
@@ -595,7 +653,7 @@ mod tests {
                 not_read: None,
                 text_cut: true,
             });
-            page.hide_cut_values(&hiding());
+            page.hide_cut_values(&hiding(), TEXT_MAX, TEXT_MAX);
             assert_eq!(page.text, text[..text.len() - left_out], "{before}");
             assert!(!page.text.contains(&VALUE[..2]), "{before}: {}", page.text);
             let kept = &name[..name.find(CUT_MARK).unwrap() - left_out];
@@ -612,7 +670,7 @@ mod tests {
     fn what_a_cut_leaves_out_never_tells_what_a_value_starts_with() {
         let read = |last: &str| {
             let mut page = read_page(&format!("{}{last}", "w".repeat(200)), true, &format!("{}{last}…[cut 5 characters]", "w".repeat(100)));
-            page.hide_cut_values(&hiding());
+            page.hide_cut_values(&hiding(), TEXT_MAX, TEXT_MAX);
             (page.text, page.elements.remove(0).name)
         };
         assert_eq!(read(&VALUE[..1]), read("Q"));
@@ -622,13 +680,55 @@ mod tests {
     #[test]
     fn only_what_was_cut_loses_its_end() {
         let mut page = read_page(&format!("Filler words. {}", &VALUE[..2]), false, &format!("Account {}", &VALUE[..2]));
-        page.hide_cut_values(&hiding());
+        page.hide_cut_values(&hiding(), TEXT_MAX, TEXT_MAX);
         assert!(page.text.ends_with(&VALUE[..2]), "{}", page.text);
         assert!(page.elements[0].name.ends_with(&VALUE[..2]), "{}", page.elements[0].name);
     }
 
+    /// The reader's cut of `text` (content.js's oneLine): at most `limit`
+    /// characters with its marker, and `tail` more.
+    fn cut(text: &str, limit: usize, tail: usize) -> String {
+        let length = text.chars().count();
+        if length <= limit + tail {
+            return text.to_owned();
+        }
+        let mut keep = limit;
+        for _ in 0..3 {
+            keep = limit.saturating_sub(format!("{CUT_MARK}{} characters]", length - keep - tail).chars().count());
+        }
+        let keep = keep + tail;
+        format!("{}{CUT_MARK}{} characters]", text.chars().take(keep).collect::<String>(), length - keep)
+    }
+
+    /// A read that asked for as much past each cut as a value could take
+    /// gets names and text as long as ever, with a value across the cut
+    /// hidden whole, never in part.
+    #[test]
+    fn what_the_reader_reads_past_a_cut_keeps_names_and_text_their_length() {
+        let tail = hiding().cut_loss();
+        let fitted = |name: &str| {
+            let mut page = read_page("Shop", false, &cut(name, NAME_MAX, tail));
+            page.hide_cut_values(&hiding(), 300, 300);
+            page.elements.remove(0).name
+        };
+        let plain = "w".repeat(600);
+        assert_eq!(fitted(&plain), format!("{}{CUT_MARK}{} characters]", "w".repeat(179), 600 - 179));
+        let filler = "w".repeat(170);
+        let across = format!("{filler}{VALUE}{}", "x".repeat(400));
+        let as_hidden = across.replace(VALUE, "[secret Shop/PASSWORD]");
+        assert_eq!(fitted(&across), format!("{filler}{CUT_MARK}{} characters]", as_hidden.chars().count() - 170));
+        let within = "w".repeat(250);
+        assert_eq!(fitted(&within), format!("{}{CUT_MARK}70 characters]", "w".repeat(180)));
+        let mut page = read_page(&"w".repeat(300 + tail), true, "Account");
+        page.hide_cut_values(&hiding(), 300, 300);
+        assert_eq!((page.text, page.truncated), ("w".repeat(300), true));
+        let mut page = read_page(&format!("{}{VALUE}", "w".repeat(290)), false, "Account");
+        page.hide_cut_values(&hiding(), 300, 300);
+        assert_eq!((page.text, page.truncated), ("w".repeat(290), true));
+    }
+
     fn read() -> Op {
-        Op::Read { limit: TEXT_MAX }
+        Op::Read { limit: TEXT_MAX, tail: 0 }
     }
 
     fn page(extra: &str) -> String {
@@ -657,7 +757,7 @@ mod tests {
         let many: Vec<String> = (0..201).map(|n| format!(r#"{{"ref":"e{n}","role":"button","name":"Row {n}"}}"#)).collect();
         let crowded = page("").replace(r#"[{"ref":"e1","role":"button","name":"Send"}]"#, &format!("[{}]", many.join(",")));
         assert_eq!(answer(&read(), &crowded).unwrap_err(), "too many elements");
-        let short = Op::Read { limit: 3 };
+        let short = Op::Read { limit: 3, tail: 0 };
         assert_eq!(answer(&short, &page("")).unwrap_err(), "text out of bounds");
         assert_eq!(answer(&read(), &"x".repeat(RESULT_MAX + 1)).unwrap_err(), "too big");
     }

@@ -529,6 +529,13 @@ message ClientMessage {
     WatchAgentTab watch_agent_tab = 282;
     AgentTabFrameAck agent_tab_frame_ack = 283;
     AgentTabInput agent_tab_input = 284;
+    // An agent's command asks Claktory to run Homebrew for it
+    // (`factoryd brew`, its stand-in for brew), with the tool token and its
+    // agent's key. Answered with BrokerResult, to the asker only.
+    BrokerRun broker_run = 303;
+    // Turns "Contain agents' commands" on or off: the person's
+    // devices only, never an agent's.
+    SetCommandContainment set_command_containment = 261;
     // Changes one shortcut's bindings, or puts its defaults back. Answered
     // with Ack, or Error saying why in words to show.
     SetShortcut set_shortcut = 285;
@@ -619,6 +626,11 @@ message ClientMessage {
     // device, for its own Claktory to carry. Answered to the asker only with
     // LinkResponse, or Error when it can't be carried.
     LinkRequest link_request = 400;
+    // On the org Claktory: the person answers one of Workspace.org_requests
+    // (DecideOrgRequest). Answered with Ack, or Error: NO_GRANT when they
+    // may no longer act on it, INVALID_REQUEST when it's no longer waiting
+    // or the answer doesn't fit its kind.
+    DecideOrgRequest decide_org_request = 401;
     // A follow of another Claktory of the organization (room.follow),
     // signed by this device, for its own Claktory to carry: acked once
     // it's open; then each frame the target sends comes as LinkFrame, and
@@ -628,6 +640,13 @@ message ClientMessage {
     // Ends a follow this connection opened (LinkFollow.follow). Acked, also
     // when it had already ended.
     LinkUnfollow link_unfollow = 403;
+    // The person's decision on an agent's OrgCreateRequest, or a starter
+    // file they chose on a device for it. Person only.
+    DecideOrgCreate decide_org_create = 404;
+    // Ack.
+    SetComputerHeavySlots set_computer_heavy_slots = 311;
+    // Ack, or Error when the task isn't waiting for a build slot.
+    PrioritizeTask prioritize_task = 312;
   }
 }
 
@@ -904,6 +923,44 @@ message Alert {
   // Windows app's Workspace only, and waits on the person's other devices
   // until one of them reads it.
   bool read_on_windows = 12;
+  // Claktory's own alert that agents' commands have stopped running:
+  // containment is on (Settings.command_containment) and this computer
+  // can't contain them now, so every command is refused. `text` says why
+  // (as Settings.command_containment_unavailable) and how to fix it. Show
+  // Turn off containment… (asking first; SetCommandContainment off) and
+  // Open Settings (Settings → Security, with
+  // Settings.command_containment_setup). Claktory marks it read itself
+  // once it can contain them again or containment is turned off; raised
+  // once per stretch, so one the person marked read doesn't come back
+  // until it starts again.
+  bool containment = 13;
+  // Claktory's own alert about containment being on by default, which
+  // asks nothing: title and text in the person's words, as sent. Kept in
+  // Needs you without a notification on devices. A click opens Settings →
+  // Security. NONE for every other alert.
+  ContainmentNotice containment_notice = 14;
+}
+
+// What a ContainmentNotice alert (Alert.containment_notice) is about.
+enum ContainmentNotice {
+  CONTAINMENT_NOTICE_NONE = 0;
+  // An existing Claktory's first start on a version that contains agents'
+  // commands by default: "Claktory now contains agents' commands".
+  CONTAINMENT_NOTICE_TURNED_ON = 1;
+  // A new Claktory's, a day after its first start or the first time
+  // Claktory refuses one of its agents' commands: "Agents' commands are
+  // contained".
+  CONTAINMENT_NOTICE_ON = 2;
+  // Containment is on by default but this computer can't contain, so
+  // agents' commands run as before (Settings.command_containment_
+  // unavailable says why): calm, not an error. Claktory marks it read
+  // itself once containment turns on here.
+  CONTAINMENT_NOTICE_NOT_HERE = 3;
+  // Agents' commands are contained, but can't use the person's gpg-agent
+  // (they can't sign commits with gpg): gpg's settings are links or not
+  // files of their own, which `text` names with the fix. Claktory marks it
+  // read itself once that's fixed or containment is off.
+  CONTAINMENT_NOTICE_GPG = 4;
 }
 
 // A new group at the end of the project's (Workspace.pipe_groups).
@@ -1035,6 +1092,15 @@ message SharePipeWebsite {
   // it's stopped, as from an app before this. The app offers 1 hour, 24
   // hours (its default), 7 days and Never.
   int64 lasts_s = 5;
+}
+
+// Turns containing agents' commands on or off (Settings.
+// command_containment). Turned on, Claktory gives the tool token a new
+// value, ends the agents' background tasks that ran uncontained (each agent
+// is told), and gives config.json a new file, so a link made to it before
+// writes nothing. Answered with Ack. Only from the person's devices.
+message SetCommandContainment {
+  bool on = 1;
 }
 
 // Changes how long a share of this side's lasts, counted from now (#46,
@@ -1294,6 +1360,8 @@ message ServerMessage {
     // view ending on Claktory's side.
     AgentTabFrame agent_tab_frame = 101;
     AgentTabViewEnded agent_tab_view_ended = 102;
+    // The answer to BrokerRun, to the asker only.
+    BrokerResult broker_result = 107;
     // To the connection with a check's view open: why some of its input
     // went nowhere, at most one a second.
     AgentTabNote agent_tab_note = 103;
@@ -1475,6 +1543,28 @@ message Welcome {
 message RequestAddDevice {
   // What to call the device, e.g. "Laptop"; empty: the device names itself.
   string name = 1;
+}
+
+// Runs a program for an agent's command, outside its containment, when
+// the person allowed that agent: only Homebrew ("brew"), with what Claktory
+// lets it do. `key`: the agent's key (CLAKTORY_AGENT_KEY in its commands'
+// environment), which says whose command asks.
+message BrokerRun {
+  string key = 1;
+  string program = 2;
+  repeated string args = 3;
+}
+
+// How a BrokerRun went: the program's exit code and what it printed
+// (stdout and stderr together, its start and end when it's long); or
+// `refused`, why nothing ran; or `run_here`, the agent isn't allowed it and
+// the command runs the program itself, contained, as it would without
+// Claktory.
+message BrokerResult {
+  int32 exit_code = 1;
+  string output = 2;
+  string refused = 3;
+  bool run_here = 4;
 }
 
 // The device RequestAddDevice made waiting, with no code: its id in
@@ -2305,6 +2395,8 @@ message UpdateSettings {
   // kind back to how it opens by default. A kind Claktory doesn't know is
   // refused (INVALID_REQUEST, naming it), and nothing changes.
   optional OpenFillingWindow open_filling_window = 40;
+  // Settings.heavy_slots; 0 makes it automatic. More than 64 is refused.
+  optional uint32 heavy_slots = 43;
 }
 
 // How kinds of window open by default (Settings.open_filling_window).
@@ -2572,6 +2664,14 @@ message SetAttribution {
 // Stops an agent's background task (its whole process group). The agent gets
 // the usual event that it finished, "stopped by the person".
 message StopTask {
+  string agent_id = 1;
+  // Its id, such as "task-3".
+  string task_id = 2;
+}
+
+// Moves an agent's heavy job waiting for a build slot to the front of the
+// queue (BackgroundTask.waiting_place 1), as the person: it starts next.
+message PrioritizeTask {
   string agent_id = 1;
   // Its id, such as "task-3".
   string task_id = 2;
@@ -3949,6 +4049,13 @@ message Workspace {
   // Where this person's rooms are; unset where there are none. Sent only
   // to a connection holding message_app or use.
   Rooms rooms = 102;
+
+  // On the org Claktory: what waits for an admin there, each one the person
+  // connected may act on (DEVICE and OTHER_ACCOUNT: org.devices.write;
+  // DOOR_NOTICE and JOINED: org.people.write), oldest first. Each goes once
+  // it's dealt with, wherever: here, in the org app or by an agent through
+  // it. Empty on any other Claktory.
+  repeated OrgRequest org_requests = 101;
 }
 
 // An update's restart under way (Workspace.update_restart).
@@ -3996,6 +4103,75 @@ enum UpdateSource {
   UPDATE_SOURCE_ORGANIZATION = 4;
 }
 
+// Something on the org Claktory waiting for one of its admins
+// (Workspace.org_requests), with what the card shows. Its words are the
+// app's; these are the facts.
+message OrgRequest {
+  // Stable while it waits, and what DecideOrgRequest names:
+  // "device:<endpoint hex>", "notice:<the first 16 hex of the notice's
+  // SHA-256>", "joined:<email, lower-case>".
+  string id = 1;
+  OrgRequestKind kind = 2;
+  // Whom it's about: the email the device signed in with, or the person who
+  // joined. "" for DOOR_NOTICE, whose words are the door's alone.
+  string email = 3;
+  // That person's name from the organization's people list; "" when it has
+  // none.
+  string person_name = 4;
+  // DEVICE and OTHER_ACCOUNT: the device's own name and platform ("ios",
+  // "macos", "android", "windows"…), one line of at most 64 characters each.
+  string device_name = 5;
+  string platform = 6;
+  // DEVICE: which of its person's devices it would be (3 for the third),
+  // counting those the people list has for them now; 0 for other kinds.
+  uint32 device_number = 7;
+  // DEVICE: how many devices the organization allows each person
+  // (admission's devices.per_person); 0 when its admission can't be read.
+  uint32 per_person = 8;
+  // DOOR_NOTICE: the door's words, verbatim (at most 1000 characters).
+  // Plain text from a hosted service: never Markdown, never a link, never
+  // parsed. "" for other kinds.
+  string notice = 9;
+  // When it began to wait, in ms since 1970: when the device asked, when
+  // the door last answered with the notice, or, for JOINED, when the people
+  // document that first listed them with a device was signed.
+  int64 since_ms = 10;
+}
+
+enum OrgRequestKind {
+  ORG_REQUEST_KIND_UNSPECIFIED = 0;
+  // A device signed in with its person's Google account and waits for an
+  // admin to let it in.
+  ORG_REQUEST_KIND_DEVICE = 1;
+  // A device waits signed in with another Google account than the one its
+  // email's person joined with: Claktory only turns those away (DENY).
+  ORG_REQUEST_KIND_OTHER_ACCOUNT = 2;
+  // The organization's door turned someone away and said why (DISMISS).
+  ORG_REQUEST_KIND_DOOR_NOTICE = 3;
+  // Someone joined and holds owner on none of the organization's
+  // Claktories yet (DISMISS). Goes by itself once they're given one.
+  ORG_REQUEST_KIND_JOINED = 4;
+}
+
+// ClientMessage: answers one of Workspace.org_requests, as the org app's
+// Devices tab would: one path and one check of the person's grants.
+message DecideOrgRequest {
+  // OrgRequest.id.
+  string id = 1;
+  OrgRequestAnswer answer = 2;
+}
+
+enum OrgRequestAnswer {
+  ORG_REQUEST_ANSWER_UNSPECIFIED = 0;
+  // DEVICE only: let it in, under its person.
+  ORG_REQUEST_ANSWER_ALLOW = 1;
+  // DEVICE and OTHER_ACCOUNT: turn it away. It waits no more.
+  ORG_REQUEST_ANSWER_DENY = 2;
+  // DOOR_NOTICE and JOINED: it stays gone, on every device and after a
+  // restart.
+  ORG_REQUEST_ANSWER_DISMISS = 3;
+}
+
 // A Claktory in an organization, for the person connected (Workspace.org).
 message OrgHere {
   // The organization's name, from its directory; "" until it names one.
@@ -4020,6 +4196,21 @@ message OrgHere {
   // Claktory's owner (the one person given "owner" on it). "" when it has
   // none, when the connected person is its owner, or when no name is known.
   string owner_name = 5;
+  // Why this Claktory is out of its organization for now, as the person
+  // reads it: nothing goes to or comes from the organization while its
+  // agents' commands aren't contained. "" while it's in.
+  string out = 6;
+  // The providers the organization's settings allow here, by id, exactly as
+  // its "providers.kinds" names them: the only ones the add-provider picker
+  // offers, and the same list signing in checks. Read it with `managed`:
+  // without "providers.kinds" there, every provider is allowed (and this is
+  // empty); with it, exactly these are, and empty means none is (the
+  // organization allows no providers here).
+  repeated string provider_kinds = 7;
+  // What this Claktory is in its organization: "org" on the organization's
+  // own Claktory (the one that publishes its documents, whose vault only
+  // its recovery key opens if its disk is lost), "member" on any other.
+  string role = 8;
 }
 
 // A place macOS protects (Workspace.protected_places). macOS has no way to
@@ -5300,6 +5491,11 @@ message BackgroundTask {
   string log_path = 8;
   // The last lines of its output (about 20).
   string log_tail = 9;
+  // A heavy job waiting for a build slot: its place in the queue, 1 for the
+  // next to start; 0 when it isn't waiting (running, or ended). While it
+  // waits, `running` is true and `status` reads "waiting for a build slot
+  // (2nd in line)".
+  uint32 waiting_place = 10;
 }
 
 // An agent's monitors: what will prompt it later, and what else will.
@@ -5564,6 +5760,38 @@ message Settings {
   // another project keeps its pin). The same on every device; set with
   // PinAgent and UnpinAgent, or by Rivet in config.json (pinned_agents).
   repeated string pinned_agents = 40;
+  // Whether agents' commands are contained (Settings → Security,
+  // "Contain agents' commands"; kept in factory.db, never config.json):
+  // every command an agent starts, and everything those start, can't read
+  // Claktory's keys or the clipboard, reach the app's socket, write
+  // factory.db or (unless the agent is an admin) config.json, or leave
+  // something that runs later outside the sandbox. Until the person
+  // chooses (command_containment_chosen), on wherever this computer can
+  // contain, and wherever it ever did: one that contained before and now
+  // can't refuses every command (Alert.containment) rather than run them
+  // uncontained. Never chosen and never contained here, it turns on by
+  // itself within a minute of this computer becoming able to.
+  bool command_containment = 39;
+  // Whether this computer can contain agents' commands: true on a Mac
+  // (unless Claktory itself runs in a sandbox there), and on Linux with Landlock 3 (Linux 6.2) and a namespace for commands.
+  // False, SetCommandContainment {on: true} is refused, so disable the
+  // switch and show command_containment_unavailable.
+  bool command_containment_available = 41;
+  // Why this computer can't contain agents' commands, for the person to
+  // read under the switch; empty while it can.
+  string command_containment_unavailable = 43;
+  // The one command that makes containing possible here, for the person
+  // to run once in a terminal on this computer (it asks for their
+  // password), shown with Copy: on Ubuntu, installing Claktory's AppArmor
+  // profile. Empty when it's available, or when no command would do.
+  string command_containment_setup = 44;
+  // The person turned "Contain agents' commands" on or off themselves:
+  // their choice stands. False while Claktory's default decides
+  // (command_containment).
+  bool command_containment_chosen = 45;
+  // command_containment_setup restarts the computer when it's done (a
+  // newer kernel); false when containing works within a minute of it.
+  bool command_containment_setup_restarts = 46;
   // How focus mode is laid out on each device that changed it, by device
   // id as Welcome.device_id gives it ("local" for this computer's app). A
   // device not listed has the defaults: the list shown, the conversation
@@ -5587,6 +5815,13 @@ message Settings {
   // and "monitors"; "files" (a project's Files) and "browser" (an agent's
   // browser, watched). Never "chat", the conversation.
   map<string, bool> open_filling_window = 47;
+  // Agents' heavy jobs (bash with `heavy`: builds, test suites) this
+  // computer runs at once; the others wait their turn (config.json's
+  // `resources.heavy_slots`). 0: automatic, `heavy_slots_automatic`.
+  uint32 heavy_slots = 50;
+  // What automatic means on this computer: one slot for every 6 processor
+  // cores, at least one.
+  uint32 heavy_slots_automatic = 51;
 }
 
 // One device's focus mode layout (Settings.focus_layouts).
@@ -5843,6 +6078,15 @@ message Account {
   // renamed); empty when the provider reported none, and for a key. An
   // organization that allows only its own email addresses checks this.
   string signed_in_email = 15;
+  // In an organization, the person who added it here (interface 12 §1),
+  // by name, or by email when the organization's people list gives none;
+  // empty on a personal Claktory, for a seat the organization assigned,
+  // and for an account added before this was kept.
+  string added_by = 100;
+  // A seat the organization assigned to this Claktory (interface 12 §3):
+  // its agents use it as any other account, and no one here signs out of
+  // it, renames it or sees its credentials. False until seats are built.
+  bool assigned = 101;
 }
 
 // An API key's spending, as its provider says (Account.credit). Amounts
@@ -6757,6 +7001,9 @@ message Entry {
     // provider's account (its models_use_reset, models_set,
     // providers_sign_in or providers_remove tool): see ProviderRequest.
     ProviderRequest provider_request = 24;
+    // An admin agent asks to create an organization on servers the person
+    // reaches over ssh (its org_create tool): see OrgCreateRequest.
+    OrgCreateRequest org_create_request = 100;
   }
   // The model response it came from: the same for every entry one response
   // produced (its thinking, text and tool calls), the seq of the first of
@@ -7571,6 +7818,221 @@ message ProviderSignInStart {
   string request_id = 4;
 }
 
+// An admin agent asks to create an organization (its org_create tool), in
+// its own conversation: a card the person approves, which then does
+// exactly what it shows. The organization comes from a starter file
+// (its provider's), read by this Claktory from the path the agent named
+// or from a file the person chose on a device (DecideOrgCreate
+// CHOOSE_STARTER); the door's claim in it never appears anywhere. Every
+// server gets computers_add's rows. Everything is worked out again when
+// it's approved: if anything differs (the starter file, where ssh resolves
+// a server, a host's key), the approval is refused with "This changed
+// since you read it" and the card shows what it is now. Approved, the
+// starter file goes into the vault (held by no agent) and the agent's file
+// is deleted; then this Claktory joins each server as a host, starts the
+// organization's Claktory on the first, waits for its door to be claimed,
+// and hands the servers over to it (steps).
+message OrgCreateRequest {
+  // Unique in this Claktory.
+  string id = 1;
+  // The agent that asked: the conversation it's in.
+  string asker_id = 2;
+  // Why, in the asker's words.
+  string reason = 3;
+  // The organization, from the starter file: its name ("Acme"), the
+  // hosts of its link ("acme.claktory.com") and of its door.
+  string org_name = 4;
+  string link_host = 5;
+  string door_host = 6;
+  // Its first admin's email, from the starter file, or as the person gave
+  // it (DecideOrgCreate.first_admin). Empty: the starter file names none,
+  // and Approve needs one.
+  string first_admin = 7;
+  // Whom it admits: anyone whose Google account is in these domains, and
+  // these emails.
+  repeated string admission_domains = 8;
+  repeated string admission_emails = 9;
+  // The starter file as the agent named it ("~/Downloads/acme-claktory-
+  // starter.json"), on starter_machine: this Claktory's computer, by name.
+  string starter_path = 10;
+  string starter_machine = 11;
+  // No starter file can be used (the one at starter_path isn't there any
+  // more, or isn't one, and none was chosen on a device): show "Choose the
+  // starter file…"; Approve stays off. The organization's rows are empty.
+  bool starter_missing = 12;
+  // The starter file was chosen on a device (DecideOrgCreate
+  // CHOOSE_STARTER): approving deletes nothing.
+  bool starter_from_device = 13;
+  // Each server, in the order asked; the organization's Claktory starts
+  // on the first.
+  repeated OrgCreateServer servers = 14;
+  // Where the organization's Claktory starts (servers[0].target), and its
+  // size ("standard").
+  string org_server = 15;
+  string org_size = 16;
+  OrgCreateState state = 17;
+  // After it's approved, in order, each as it is now.
+  repeated OrgCreateStep steps = 18;
+  // FAILED: what failed; `error` says more only where it carries ssh's
+  // own words or a case none of the kinds covers.
+  OrgCreateFailure failure = 19;
+  string error = 20;
+  // DONE: the organization's link, to join it ("https://acme.claktory.com/join").
+  string join_link = 21;
+  // Approved: the file at starter_path was deleted, once the vault had it.
+  bool starter_deleted = 22;
+  // Approved with a file chosen on a device: the one at starter_path wasn't
+  // used and is still there.
+  bool starter_left = 23;
+  int64 created_ms = 24;
+  // When it was decided; 0 while PENDING.
+  int64 decided_ms = 25;
+  // The person's comment on deciding it, either way; may be empty.
+  string comment = 26;
+  // What the person approves: DecideOrgCreate sends it back, and an
+  // approval of anything else is refused.
+  string digest = 27;
+  // DECLINED by a reply: nothing was done, and `comment` is what the
+  // person said instead.
+  bool replied = 28;
+  // The starter file's name, for the heading ("Acme, from <name>"): the
+  // agent's file's, or the one chosen on a device.
+  string starter_file_name = 29;
+  // The hosts of the organization's relays and of its lookup, from the
+  // starter file: where its Claktories find and reach each other.
+  repeated string relay_hosts = 30;
+  string lookup_host = 31;
+}
+
+// A server on an OrgCreateRequest: computers_add's rows, then how it went.
+message OrgCreateServer {
+  // As the agent gave it: user@host, or an alias from the person's ssh
+  // config.
+  string target = 1;
+  // Where `ssh -G` resolves it, the keys and agent ssh would offer, and
+  // the host's key, as ComputerRequest's.
+  string ssh_host = 2;
+  string ssh_user = 3;
+  uint32 ssh_port = 4;
+  string ssh_proxy = 5;
+  repeated string ssh_identities = 6;
+  bool ssh_agent = 7;
+  string host_key_type = 8;
+  string host_key_fingerprint = 9;
+  ComputerHostKey host_key = 10;
+  // Once it joined this Claktory as a host: its computer.
+  string computer_id = 11;
+  // It's the organization's Claktory's now, and no longer this one's.
+  bool rehomed = 12;
+  // It couldn't be handed over: why, in plain words. It stays this
+  // Claktory's.
+  string rehome_error = 13;
+  // FAILED NO_RUNTIME: it has neither Podman nor Docker, and the command
+  // for the person to install one there (CHECK_AGAIN once they have).
+  bool no_runtime = 14;
+  string install_command = 15;
+}
+
+message OrgCreateStep {
+  OrgCreateStepKind kind = 1;
+  OrgCreateStepState state = 2;
+}
+
+enum OrgCreateStepKind {
+  ORG_CREATE_STEP_KIND_UNSPECIFIED = 0;
+  // Checking the servers and joining them as hosts.
+  ORG_CREATE_STEP_KIND_CHECK = 1;
+  // Starting the organization's Claktory.
+  ORG_CREATE_STEP_KIND_START = 2;
+  // Its door's first push: the organization's link answers.
+  ORG_CREATE_STEP_KIND_CONNECT = 3;
+  // Handing the servers over to the organization's Claktory.
+  ORG_CREATE_STEP_KIND_HAND_OVER = 4;
+}
+
+enum OrgCreateStepState {
+  ORG_CREATE_STEP_STATE_UNSPECIFIED = 0;
+  ORG_CREATE_STEP_STATE_WAITING = 1;
+  ORG_CREATE_STEP_STATE_DOING = 2;
+  ORG_CREATE_STEP_STATE_DONE = 3;
+  ORG_CREATE_STEP_STATE_FAILED = 4;
+}
+
+enum OrgCreateState {
+  ORG_CREATE_STATE_UNSPECIFIED = 0;
+  ORG_CREATE_STATE_PENDING = 1;
+  // Approved and under way: steps show how far.
+  ORG_CREATE_STATE_APPROVED = 2;
+  ORG_CREATE_STATE_DONE = 3;
+  // Approved, but it couldn't be done: failure says what.
+  ORG_CREATE_STATE_FAILED = 4;
+  // The person declined it or replied, or cleared the conversation while
+  // it waited.
+  ORG_CREATE_STATE_DECLINED = 5;
+  // Superseded: the asker asked again; the newer card is in the same
+  // conversation.
+  ORG_CREATE_STATE_REPLACED = 6;
+}
+
+enum OrgCreateFailure {
+  ORG_CREATE_FAILURE_NONE = 0;
+  // A server couldn't be reached or joined over ssh: error has ssh's words.
+  ORG_CREATE_FAILURE_SSH = 1;
+  // Servers without Podman or Docker (OrgCreateServer.no_runtime): nothing
+  // was started anywhere.
+  ORG_CREATE_FAILURE_NO_RUNTIME = 2;
+  // The door is held by another key already: stop, contact the provider,
+  // and invite no one yet. Never tried again.
+  ORG_CREATE_FAILURE_CLAIMED = 3;
+  // The starter file changed since the card was read: nothing was done.
+  ORG_CREATE_FAILURE_STARTER_CHANGED = 4;
+  // The vault couldn't keep the starter file: it was left where it was,
+  // and nothing was done.
+  ORG_CREATE_FAILURE_IMPORT_FAILED = 5;
+  ORG_CREATE_FAILURE_OTHER = 6;
+  // The starter file's claim went unused too long: a new one is needed
+  // from the provider.
+  ORG_CREATE_FAILURE_CLAIM_EXPIRED = 7;
+}
+
+// The person's decision on an OrgCreateRequest, or a starter file for it.
+// Answered with Ack once it's done; the entry comes back as it is now.
+// Refused to agents', the Windows app's and the QA test person's
+// connections.
+message DecideOrgCreate {
+  // Whose conversation shows it: the asker's.
+  string agent_id = 1;
+  // The entry's seq.
+  uint64 seq = 2;
+  DecideOrgCreateAction action = 3;
+  // APPROVE: OrgCreateRequest.digest, as the card showed it.
+  string digest = 4;
+  // The person's comment, told to the asker as theirs; REPLY needs it.
+  // 2,000 characters at most.
+  string comment = 5;
+  // APPROVE, when the card's first_admin is empty: the first admin's
+  // email.
+  string first_admin = 6;
+  // CHOOSE_STARTER: the file's contents (64 KiB at most) and its name as
+  // picked. The card is redrawn from it with a new digest, which the
+  // person then approves.
+  bytes starter = 7;
+  string starter_name = 8;
+}
+
+enum DecideOrgCreateAction {
+  DECIDE_ORG_CREATE_ACTION_UNSPECIFIED = 0;
+  DECIDE_ORG_CREATE_ACTION_APPROVE = 1;
+  DECIDE_ORG_CREATE_ACTION_DECLINE = 2;
+  // Nothing is done: the card closes DECLINED with replied, and the asker
+  // gets the comment.
+  DECIDE_ORG_CREATE_ACTION_REPLY = 3;
+  DECIDE_ORG_CREATE_ACTION_CHOOSE_STARTER = 4;
+  // A FAILED NO_RUNTIME card, once the person installed a runtime: it runs
+  // again from the check.
+  DECIDE_ORG_CREATE_ACTION_CHECK_AGAIN = 5;
+}
+
 // The person's decision on an AppAccessProposal in Rivet's conversation.
 // Answered with Ack once it's decided; the entry comes back decided. An
 // approval whose digest isn't the proposal's is refused and the card shown
@@ -8360,6 +8822,11 @@ message DecideSecretRequest {
   // Look at it again."; left out, it counts only for a request never
   // changed (revision 1).
   optional uint32 revision = 18;
+  // Instead of giving anything: the agent already has the secret it asks
+  // for, so it's told to read the error it got and say what failed, with
+  // `comment` if any. The request closes DISMISSED with
+  // SecretRequest.asked_what_failed. `approve` must be false.
+  bool ask_what_failed = 19;
 }
 
 // Who used a secret and when, newest first; `id` empty for every secret.
@@ -8671,6 +9138,12 @@ message SecretRequest {
   // it (secrets_request_update, at most 10 times). An approval names it
   // (DecideSecretRequest.revision).
   uint32 revision = 43;
+  // Closed by DecideSecretRequest.ask_what_failed: the agent already had
+  // the secret, and was told to read its error and say what failed.
+  bool asked_what_failed = 44;
+  // Answered by giving `given_secret_id` new values (DecideSecretRequest
+  // with secret_id and entries): replaced for every agent that has it.
+  bool replaced = 45;
 }
 
 enum SecretLoginOutcome {
@@ -8845,6 +9318,22 @@ message ClaktoryAccount {
   // next. UNSPECIFIED while one waits, after it signed in, or when none
   // stopped.
   ClaktoryApprovalEnded approval_ended = 17;
+  // What the account page (claktory.com/account) asks that waits for a
+  // device's approval, oldest first: the bell, as authorizations_waiting is
+  // for a computer joining. Empty almost always.
+  repeated AccountPageApproval page_approvals_waiting = 18;
+}
+
+// Something done on the account page (claktory.com/account) waiting for a
+// device's approval. A device signed in to the account shows its card from
+// the account service (GET /v1/devices/authorizations, kind "web"), never
+// from here.
+message AccountPageApproval {
+  // The account service's request id.
+  string id = 1;
+  // "delete_account", "remove_claktory" or "remove_device"; anything else
+  // is a newer service's, which the card shows with no way to allow it.
+  string action = 2;
 }
 
 // Why a request to join the account stopped without signing in.
@@ -11331,6 +11820,15 @@ enum CommandWarningKind {
   COMMAND_WARNING_KIND_PIPE_TO_SHELL = 5;
   // ~/.factory, ~/.ssh or the keychain (security).
   COMMAND_WARNING_KIND_SENSITIVE = 6;
+  // Runs what something else says, which the request doesn't show: a file
+  // agents can change (docker compose, make, a script, npm run, brew
+  // bundle, a local formula), or someone else's Homebrew tap or an app's
+  // own installer (brew --cask).
+  COMMAND_WARNING_KIND_UNSEEN = 7;
+  // A container given this computer: docker run --privileged, a mount of
+  // / or the home folder or Docker's own socket, or the computer's
+  // processes or network (--pid host, --network host).
+  COMMAND_WARNING_KIND_CONTAINER_HOST = 8;
 }
 
 // An Execute card's run.
@@ -11897,6 +12395,10 @@ message Notify {
   // (and opening it reads it). For an hour's "<agent> sent 3 more", its
   // latest alert. Empty for none (an alert from a backend before them).
   string alert_id = 15;
+  // What the account page asks that waits for a device's approval
+  // (AccountPageApproval.id): a tap opens its Needs you item. The
+  // notification itself never allows it, and names no place or address.
+  string account_approval_id = 16;
 }
 
 enum NotifyKind {
@@ -12251,6 +12753,24 @@ message NeedsYouRecord {
   UpdateRequest update_request = 47;
   // PROVIDER_REQUEST: the card as it ended. Unset for every other kind.
   ProviderRequest provider_request = 48;
+  // A card with outcome WITHDRAWN that no one took back: why it closed,
+  // in Claktory's words, never the agent's ("June's conversation was
+  // cleared."): its agent's conversation was cleared or went back to
+  // before it was asked, or (QUESTION) the agent it would clear was
+  // deleted. QUESTION, REVIEW, COMMAND, APP_ACCESS, APP_GRANT,
+  // COMPUTER_REQUEST, UPDATE_REQUEST, PROVIDER_REQUEST and
+  // ORG_CREATE_REQUEST; the card a kind carries still says declined. Show
+  // "Withdrawn", never "Withdrawn by <agent>", with this under it, plain;
+  // agent_reason is empty then. Empty otherwise.
+  string closed_reason = 49;
+
+  // Organizations: 100–199.
+
+  // ORG_REQUEST: the request as it was when it was dealt with. Unset for
+  // every other kind.
+  OrgRequest org_request = 100;
+  // ORG_CREATE_REQUEST: the card as it ended. Unset for every other kind.
+  OrgCreateRequest org_create_request = 101;
 }
 
 // An account an agent made on a site with no card (browser_sign_up), its
@@ -12483,6 +13003,20 @@ enum NeedsYouRecordKind {
   // agent_reason its why; answered_on the device it was decided on;
   // provider_request the card as it ended.
   NEEDS_YOU_RECORD_KIND_PROVIDER_REQUEST = 32;
+  // Organizations: 100–199.
+  // Something on the org Claktory that waited for an admin
+  // (Workspace.org_requests), dealt with: outcome APPROVED (a device let
+  // in), DENIED (turned away) or DISMISSED (a notice or a join); agent_id
+  // the agent that decided through the org app, else empty, and
+  // answered_on the device; org_request what it was.
+  NEEDS_YOU_RECORD_KIND_ORG_REQUEST = 100;
+  // An admin agent's request to create an organization
+  // (OrgCreateRequest), decided: APPROVED (done, or under way), DENIED
+  // (declined or replied to) or FAILED. agent_id the agent that asked,
+  // whose conversation shows the card at seq; title Claktory's sentence
+  // ("Rivet asked to create Acme"); agent_reason its why;
+  // org_create_request the card as it ended.
+  NEEDS_YOU_RECORD_KIND_ORG_CREATE_REQUEST = 101;
 }
 
 enum NeedsYouOutcome {
@@ -14640,6 +15174,37 @@ message Computer {
   // the runtime holds). Empty for a worker, and for a host with no runtime
   // it can use. For display only.
   string runtime = 18;
+  // The Claktories a host runs, as it last said (asked every minute while
+  // it's connected); empty for a worker.
+  repeated HostedClaktory claktories = 17;
+  // Heavy jobs its agents run there at once (SetComputerHeavySlots); 0:
+  // automatic, one for every 6 of its processor cores.
+  uint32 heavy_slots = 24;
+}
+
+// One Claktory a host runs as a container (Computer.claktories).
+message HostedClaktory {
+  // Its id on the host, which names its container and volume there.
+  string id = 1;
+  // Its name on the host, as the organization named it.
+  string name = 2;
+  // "light", "standard" or "large".
+  string size = 3;
+  HostedClaktoryState state = 4;
+  // Where the organization's other servers reach it: the host's private
+  // address and a port ("10.0.0.4:7501").
+  string address = 5;
+  // Its image's id (sha256:…), which names the release it runs.
+  string image = 6;
+}
+
+enum HostedClaktoryState {
+  HOSTED_CLAKTORY_STATE_UNSPECIFIED = 0;
+  HOSTED_CLAKTORY_STATE_RUNNING = 1;
+  // Not running though it should be: it stopped, or didn't start again.
+  HOSTED_CLAKTORY_STATE_STOPPED = 2;
+  // Stopped on purpose, its data kept.
+  HOSTED_CLAKTORY_STATE_ARCHIVED = 3;
 }
 
 // What a computer is for (Computer.role, AddComputer.role).
@@ -14703,6 +15268,13 @@ message ComputerJoin {
 
 message RemoveComputer {
   string computer_id = 1;
+}
+
+// How many heavy jobs the agents placed on a computer run there at once
+// (Computer.heavy_slots); 0 makes it automatic. More than 64 is refused.
+message SetComputerHeavySlots {
+  string computer_id = 1;
+  uint32 heavy_slots = 2;
 }
 
 message JoinComputerOverSsh {

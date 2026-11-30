@@ -7,6 +7,8 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod account_page_approvals;
+mod account_status;
 mod accounts;
 mod admin_conversations;
 mod agent_safety;
@@ -49,6 +51,7 @@ mod checklist_waits;
 mod claktory_account;
 mod cli;
 mod cloudflare;
+mod code_sightings;
 // A card doesn't run a command on Windows yet; it says so.
 #[cfg(unix)]
 mod command_cards;
@@ -68,6 +71,9 @@ mod computer_unreached;
 mod computers;
 mod comments;
 mod connectors;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod containment_card;
+mod containment_default;
 mod credit;
 mod database;
 mod delivery_gate;
@@ -75,6 +81,8 @@ mod device_activity;
 mod device_allow;
 mod devices;
 mod diagnostics;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod docker_asking;
 mod engine;
 mod enroll;
 mod events;
@@ -82,6 +90,7 @@ mod explorer;
 mod extensions;
 mod factory_manual;
 mod feed;
+mod feed_up;
 mod find;
 mod fallback;
 mod focus_layout;
@@ -92,6 +101,7 @@ mod gemini;
 mod given_up;
 mod grants;
 mod grants_local;
+mod heavy;
 mod grok;
 // Not on Windows: it ends tasks by their process groups; Windows' jobs are `common::cleanup`'s.
 #[cfg(unix)]
@@ -101,6 +111,12 @@ mod hidden_characters;
 mod hidden_values;
 mod highlight;
 mod history;
+#[cfg(unix)]
+mod homebrew;
+#[cfg(unix)]
+mod host_claktories;
+#[cfg(unix)]
+mod host_gate;
 mod identity;
 mod ink;
 mod ink_layers;
@@ -144,7 +160,13 @@ mod org_apps;
 mod org_apps_e2e;
 mod openrouter_models;
 mod org_bootstrap;
+mod org_contained;
+#[cfg(unix)]
+mod org_create;
+#[cfg(unix)]
+mod org_deploy;
 mod org_door;
+mod org_requests;
 mod org_revocation;
 mod org_settings;
 mod org_share;
@@ -210,8 +232,11 @@ mod rivet_actions;
 mod rivet_cards;
 mod rooms;
 mod save_as;
+mod sandboxed;
+mod sandboxed_linux;
 mod seals;
 mod secret_cards;
+mod secret_grants;
 mod secret_guessing;
 mod secret_hiding;
 mod secret_kept_hidden;
@@ -219,6 +244,8 @@ mod secrets_generate;
 mod secrets_import;
 mod settings;
 mod shortcuts;
+mod seats;
+mod sign_in_origins;
 mod sign_ins;
 mod sign_ins_hidden;
 mod sketches;
@@ -240,6 +267,7 @@ mod tool_details;
 mod traffic;
 mod transcript_load;
 mod transcript_save;
+mod transcript_seals;
 mod transcript_pages;
 mod trees;
 mod unload;

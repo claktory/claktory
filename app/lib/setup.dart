@@ -1152,7 +1152,7 @@ class _SetupStepState extends State<SetupStep> {
 
 /// One way in on the first launch: its glyph in a tile, what it is over
 /// what it means, and a chevron; the whole row is the button.
-class SetupChoice extends StatelessWidget {
+class SetupChoice extends StatefulWidget {
   const SetupChoice({
     super.key,
     required this.icon,
@@ -1168,65 +1168,91 @@ class SetupChoice extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<SetupChoice> createState() => _SetupChoiceState();
+}
+
+/// Reached with Tab too, none focused at first (the three are equal): the
+/// one with the keys has the focus ring, and Enter or Space opens it.
+class _SetupChoiceState extends State<SetupChoice> {
+  var _focused = false;
+
+  @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
+    final icon = widget.icon;
+    final title = widget.title;
+    final detail = widget.detail;
+    final onTap = widget.onTap;
     return Semantics(
       button: true,
       label: title,
       hint: detail,
       excludeSemantics: true,
       onTap: onTap,
-      child: Pressable(
-        onTap: onTap,
-        builder: (context, hovered) => AnimatedContainer(
-          duration: Motion.fast,
-          curve: Curves.easeOut,
-          padding: const EdgeInsets.all(Space.m),
-          decoration: BoxDecoration(
-            color: hovered ? palette.hover : null,
-            borderRadius: BorderRadius.circular(Radii.panel),
-            border: Border.all(color: palette.hairline),
+      child: FocusableActionDetector(
+        onShowFocusHighlight: (value) => setState(() => _focused = value),
+        actions: {
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              onTap();
+              return null;
+            },
           ),
-          child: Row(
-            children: [
-              Container(
-                width: 32,
-                height: 32,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: palette.sidebar,
-                  borderRadius: BorderRadius.circular(Radii.control),
-                ),
-                child: ExtensionGlyph(
-                  icon: icon,
-                  name: title,
-                  color: palette.textMuted,
-                ),
+        },
+        child: Pressable(
+          onTap: onTap,
+          builder: (context, hovered) => AnimatedContainer(
+            duration: Motion.fast,
+            curve: Curves.easeOut,
+            padding: const EdgeInsets.all(Space.m),
+            decoration: BoxDecoration(
+              color: hovered ? palette.hover : null,
+              borderRadius: BorderRadius.circular(Radii.panel),
+              border: Border.all(
+                color: _focused ? palette.signal : palette.hairline,
               ),
-              const SizedBox(width: Space.m),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: TextStyles.body.copyWith(
-                        color: palette.text,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    Text(
-                      detail,
-                      style: TextStyles.caption.copyWith(
-                        color: palette.textMuted,
-                      ),
-                    ),
-                  ],
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 32,
+                  height: 32,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: palette.sidebar,
+                    borderRadius: BorderRadius.circular(Radii.control),
+                  ),
+                  child: ExtensionGlyph(
+                    icon: icon,
+                    name: title,
+                    color: palette.textMuted,
+                  ),
                 ),
-              ),
-              const SizedBox(width: Space.s),
-              Chevron(color: palette.textFaint, down: false),
-            ],
+                const SizedBox(width: Space.m),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        style: TextStyles.body.copyWith(
+                          color: palette.text,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        detail,
+                        style: TextStyles.caption.copyWith(
+                          color: palette.textMuted,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: Space.s),
+                Chevron(color: palette.textFaint, down: false),
+              ],
+            ),
           ),
         ),
       ),

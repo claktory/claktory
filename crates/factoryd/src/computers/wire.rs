@@ -18,6 +18,10 @@ pub const ALPN: &[u8] = b"claktory-worker/1";
 /// forgets where home is and stops.
 pub const REMOVED: u32 = 2;
 
+/// How home closes a host's link once the host moved to another home
+/// (`Op::Rehome`): it keeps where its new home is.
+pub const HANDED_OVER: u32 = 3;
+
 /// What a worker joins as.
 pub const ROLE_WORKER: &str = "worker";
 
@@ -65,6 +69,22 @@ pub(crate) struct Hello {
     /// workers that keep only main.
     #[serde(default)]
     pub git: u32,
+    /// Whether it can contain its agents' commands; one that doesn't say
+    /// can't.
+    #[serde(default)]
+    pub containing: Containing,
+}
+
+/// Whether a worker can contain its agents' commands now
+/// (`sandbox::worker_availability`): if not, why, and the command that
+/// would make it able to, when one would.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Containing {
+    pub able: bool,
+    #[serde(default)]
+    pub why: Option<String>,
+    #[serde(default)]
+    pub setup: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,7 +99,16 @@ pub(crate) struct Join {
 pub(crate) enum Welcome {
     /// In, as this computer. `update_to`: home's version, when the worker's
     /// differs; nothing else changes its version.
-    Joined { computer: String, name: String, version: String, update_to: Option<String> },
+    /// `contain`: whether home contains its agents' commands now
+    /// (`Request::Contain` says when that changes).
+    Joined {
+        computer: String,
+        name: String,
+        version: String,
+        update_to: Option<String>,
+        #[serde(default)]
+        contain: bool,
+    },
     /// Not let in; the connection closes. `removed`: its key was a
     /// computer's that was removed, so it stops for good.
     Refused { why: String, removed: bool },
@@ -90,7 +119,11 @@ pub(crate) enum Welcome {
 #[serde(tag = "kind", content = "body", rename_all = "snake_case")]
 pub(crate) enum Report {
     /// How it is, now and then.
-    Status { disk_free: u64 },
+    Status {
+        disk_free: u64,
+        #[serde(default)]
+        containing: Containing,
+    },
     /// A background task of an agent placed there ended.
     TaskFinished { agent: String, finished: Finished },
     /// It's updating itself to home's version (`computers::update`).
@@ -191,6 +224,68 @@ pub(crate) enum Request {
     Sample,
     /// Runs a command card's command there (`cards::serve`).
     Card(Box<super::cards::CardCall>),
+    /// Home contains its agents' commands from now on, or not: what runs
+    /// there uncontained stops when it turns on. Answered with `{}`, then
+    /// a `Report::Status` saying whether it can.
+    Contain { on: bool },
+    /// What a host does with the Claktories it runs (`deploy`): the one
+    /// request a host answers besides Ping, and one a worker never does.
+    Claktory(Box<super::deploy::Op>),
+    /// How many heavy jobs its agents run at once, 0 for automatic;
+    /// answered with `{}`.
+    HeavySlots { slots: u32 },
+}
+
+/// A request as home sends it (`Link`): with whether what it starts there
+/// runs contained. Only `Link` makes one, so no request goes without.
+#[derive(Serialize)]
+struct Sent<'a> {
+    contain: bool,
+    request: &'a Request,
+}
+
+/// A request as the worker reads it (`Sent`).
+#[derive(Deserialize)]
+pub(crate) struct Received {
+    pub contain: bool,
+    pub request: Request,
+}
+
+/// A worker's link, as home asks things of it: each request says whether
+/// to contain what it starts, as home's setting was when the link was
+/// taken (`Computers::link`), the one place that's decided.
+#[derive(Clone)]
+pub(crate) struct Link {
+    connection: iroh::endpoint::Connection,
+    contain: bool,
+}
+
+impl Link {
+    pub(crate) fn new(connection: iroh::endpoint::Connection, contain: bool) -> Link {
+        Link { connection, contain }
+    }
+
+    /// A stream of its own for `request`, sent on it.
+    pub(crate) async fn open(&self, request: &Request) -> Result<(SendStream, RecvStream), String> {
+        let (mut send, receive) = self.connection.open_bi().await.map_err(|error| error.to_string())?;
+        write(&mut send, &Sent { contain: self.contain, request }).await?;
+        Ok((send, receive))
+    }
+
+    /// `request`, answered with one frame of at most `most` bytes.
+    pub(crate) async fn ask<T: DeserializeOwned>(&self, request: &Request, most: usize) -> Result<T, String> {
+        let (mut send, mut receive) = self.open(request).await?;
+        let _ = send.finish();
+        read::<T>(&mut receive, most).await
+    }
+}
+
+impl std::ops::Deref for Link {
+    type Target = iroh::endpoint::Connection;
+
+    fn deref(&self) -> &iroh::endpoint::Connection {
+        &self.connection
+    }
 }
 
 /// Where an attachment was copied there, or why it wasn't.
@@ -292,10 +387,15 @@ pub(crate) struct ToolCall {
     pub agent: String,
     pub tool: factory_agent::tools::Placed,
     pub args: serde_json::Value,
+    #[serde(default)]
+    pub opened_read: bool,
     /// The secrets the command named and its agent was given, resolved at
     /// home for this call alone.
     #[serde(default)]
     pub secrets: Vec<Secret>,
+    /// The heavy jobs the person set for this computer, 0 for automatic.
+    #[serde(default)]
+    pub heavy_slots: u32,
 }
 
 /// One variable of a secret, for one command.
@@ -372,13 +472,13 @@ pub(crate) enum Reply {
     TaskStarted(Task),
     /// Its result, or why it failed.
     Done { result: Option<factory_agent::types::ToolResult>, error: Option<String> },
+    OpenedText { path: std::path::PathBuf, bytes: Output },
     /// The command's whole output, to save as a new secret (its bash
     /// call's `save_as`): home saves it and answers with `Control::Saved`.
     Save(Output),
 }
 
-/// A command's whole output for its `save_as`, as hex, wiped from memory
-/// when dropped; never shown or logged.
+/// Private bytes on a tool stream, as hex, wiped on drop and never shown or logged.
 #[derive(Clone)]
 pub(crate) struct Output(pub Zeroizing<String>);
 
@@ -499,13 +599,10 @@ pub(crate) async fn write_within<T: Serialize>(send: &mut SendStream, value: &T,
     send.write_all(&body).await.map_err(|error| error.to_string())
 }
 
-/// One request on a stream of its own, answered with one frame of at most
-/// `most` bytes.
-pub(crate) async fn ask<T: DeserializeOwned>(connection: &iroh::endpoint::Connection, request: &Request, most: usize) -> Result<T, String> {
-    let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
-    write(&mut send, request).await?;
-    let _ = send.finish();
-    read::<T>(&mut receive, most).await
+/// Whether the worker on `connection` is there: a Ping, which starts
+/// nothing, answered with `{}`.
+pub(crate) async fn ping(connection: &iroh::endpoint::Connection) -> Result<(), String> {
+    Link::new(connection.clone(), false).ask::<serde_json::Value>(&Request::Ping, 1024).await.map(drop)
 }
 
 /// Copies the file at `path` to the stream, then finishes it.
@@ -518,12 +615,17 @@ pub(crate) async fn send_file(send: &mut SendStream, path: &std::path::Path) -> 
 /// Reads the rest of the stream into a new file at `path`, made 0600, of
 /// at most `most` bytes.
 pub(crate) async fn receive_file(receive: &mut RecvStream, path: &std::path::Path, most: u64) -> Result<(), String> {
-    use tokio::io::AsyncWriteExt;
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let mut file = options.open(path).await.map_err(|error| error.to_string())?;
+    let file = options.open(path).await.map_err(|error| error.to_string())?;
+    receive_into(receive, file, most).await
+}
+
+/// The rest of the stream into `file`, at most `most` bytes.
+pub(crate) async fn receive_into(receive: &mut RecvStream, mut file: tokio::fs::File, most: u64) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
     let mut total = 0u64;
     while let Some(chunk) = receive.read_chunk(64 * 1024).await.map_err(|error| error.to_string())? {
         total += chunk.len() as u64;

@@ -28,6 +28,9 @@ use crate::extensions::monitors::run::{CheckRun, Snapshot};
 use crate::factory::Factory;
 use crate::runner::Places;
 
+const OPENED_READ_REQUIRED: &str = "That worker can’t return text for safe file reading. Update Claktory on that computer, then try again.";
+const OPENED_READ_INVALID: &str = "The worker didn’t return an opened file within the read limit.";
+
 /// A call that can't run there: its computer was removed, or added again
 /// with another key.
 const REMOVED: &str = "The computer this agent worked on was removed, so this call didn't run.";
@@ -99,6 +102,15 @@ pub(crate) fn prompt_section(there: &There, folder: &std::path::Path) -> String 
     )
 }
 
+/// Why a placed agent's command didn't run on the computer `name`: home
+/// contains agents' commands, and it can't, for `why` (its words).
+pub(crate) fn no_containment(name: &str, why: &str) -> String {
+    let why = super::reported(why);
+    format!(
+        "{name} can't contain agents' commands, so this didn't run there. {why} The person can see what it needs in Settings → Computers."
+    )
+}
+
 /// A placed agent's coding tools, run by its computer's worker.
 pub(crate) struct Remote {
     pub(crate) factory: Weak<Factory>,
@@ -121,7 +133,9 @@ impl Remote {
     async fn call(&self, call: Call<'_>) -> Result<ToolResult, Error> {
         let factory = self.factory.upgrade().ok_or_else(stopping)?;
         let Some(key) = factory.computers.key_of(&factory, &self.computer) else { return Err(Error::Other(REMOVED.to_owned())) };
+        let opened_read = call.tool.kind == ToolKind::ReadFile;
         let hold = factory.computers.hold();
+        let heavy_slots = factory.computers.heavy_slots(&factory, &self.computer);
         drop(factory);
         let id = call_id();
         let mut until_ms: Option<i64> = None;
@@ -134,6 +148,12 @@ impl Remote {
             let away = match self.link(&key)? {
                 Ok(connection) => {
                     drop(waiting.take());
+                    if opened_read {
+                        let factory = self.factory.upgrade().ok_or_else(stopping)?;
+                        if factory.computers.files_there(&factory, &self.computer) < super::ops::TOOL_READ_OPENED {
+                            return Err(Error::Other(OPENED_READ_REQUIRED.to_owned()));
+                        }
+                    }
                     // Resolved as it goes, each time: a secret taken back or
                     // locked away while the call waited isn't sent.
                     let secrets = if call.tool.kind == ToolKind::Bash { self.secrets(&call).await? } else { Vec::new() };
@@ -143,7 +163,9 @@ impl Remote {
                         agent: self.agent.clone(),
                         tool: call.tool.clone(),
                         args: call.args.clone(),
+                        opened_read,
                         secrets,
+                        heavy_slots,
                     }));
                     match self.send(&connection, &request, &call, &named).await {
                         Sent::Answered(answer) => return answer,
@@ -176,17 +198,13 @@ impl Remote {
 
     /// Sends the call on `connection` and follows it to its end; NotTaken
     /// when the link dropped before the worker took it, so it never ran.
-    async fn send(&self, connection: &Connection, request: &wire::Request, call: &Call<'_>, named: &[String]) -> Sent {
+    async fn send(&self, connection: &wire::Link, request: &wire::Request, call: &Call<'_>, named: &[String]) -> Sent {
         let Some(factory) = self.factory.upgrade() else { return Sent::Answered(Err(stopping())) };
+        let opened_read = call.tool.kind == ToolKind::ReadFile;
         let gone = Arc::new(tokio::sync::Notify::new());
         let _watching = Watchdog::new(connection, &gone);
-        let sent = async {
-            let (mut send, receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
-            wire::write(&mut send, request).await?;
-            Ok::<_, String>((send, receive))
-        };
         let (mut send, mut receive) = tokio::select! {
-            sent = sent => match sent {
+            sent = connection.open(request) => match sent {
                 Ok(streams) => streams,
                 Err(_) => return Sent::NotTaken,
             },
@@ -212,6 +230,15 @@ impl Remote {
                     match frame {
                         Ok(Some(wire::Reply::Taken)) => {}
                         Ok(Some(wire::Reply::Again)) => return Sent::Answered(Err(Error::Other(WENT_OFFLINE.to_owned()))),
+                        Ok(Some(wire::Reply::OpenedText { path, bytes })) if opened_read => {
+                            return Sent::Answered(self.opened_read(&factory, connection, call, &path, bytes));
+                        }
+                        Ok(Some(wire::Reply::Done { result: None, error })) if opened_read => {
+                            let why = from_worker(&factory, &self.agent, &error.unwrap_or_default(), 500);
+                            return Sent::Answered(Err(Error::Other(why)));
+                        }
+                        Ok(Some(_)) if opened_read => return Sent::Answered(Err(Error::Other(OPENED_READ_REQUIRED.to_owned()))),
+                        Ok(Some(wire::Reply::OpenedText { .. })) => return Sent::Answered(Err(Error::Other(OPENED_READ_INVALID.to_owned()))),
                         Ok(Some(wire::Reply::Update(partial))) => (call.update)(partial),
                         Ok(Some(wire::Reply::Used { secrets, command, task, started })) => {
                             let Some(given) = call.secrets else { continue };
@@ -249,10 +276,38 @@ impl Remote {
         }
     }
 
+    fn opened_read(
+        &self,
+        factory: &Factory,
+        connection: &wire::Link,
+        call: &Call<'_>,
+        path: &std::path::Path,
+        bytes: wire::Output,
+    ) -> Result<ToolResult, Error> {
+        if call.cancel.is_cancelled() {
+            return Err(Error::Aborted);
+        }
+        if factory.pipes.contained(&self.agent)
+            || !factory.computers.there(factory, &self.agent).is_some_and(|there| there.computer == self.computer)
+            || factory.computers.key_of(factory, &self.computer).as_deref() != Some(connection.remote_id().to_string().as_str())
+        {
+            return Err(Error::Other(
+                "The agent’s tools or computer changed during the read. Try again from where it works now.".to_owned(),
+            ));
+        }
+        let most = factory_agent::tools::fileio::OPENED_READ_MOST as usize;
+        let opened =
+            (bytes.0.len() <= most * 2).then(|| bytes.bytes()).flatten().ok_or_else(|| Error::Other(OPENED_READ_INVALID.to_owned()))?;
+        let hide = factory.redaction_for(&self.agent).current();
+        let mut result = factory_agent::tools::fs::read_opened(call.args, path, &opened, &hide)?;
+        hide.redact_result(&mut result);
+        Ok(result)
+    }
+
     /// The link to the agent's computer, joined with `key`: Ok(Err(why))
     /// while it's offline or on another version, which may pass; Err when
-    /// the call can't run there at all.
-    fn link(&self, key: &str) -> Result<Result<Connection, String>, Error> {
+    /// the call can't run there at all, or can't run contained there.
+    fn link(&self, key: &str) -> Result<Result<wire::Link, String>, Error> {
         let factory = self.factory.upgrade().ok_or_else(stopping)?;
         let placed = factory.computers.there(&factory, &self.agent).is_some_and(|there| there.computer == self.computer);
         if !placed {
@@ -268,6 +323,7 @@ impl Remote {
                 "{name} runs a newer version of Claktory than this one, so this call didn't run there. Update Claktory, then try again."
             ))),
             Err(Offline::Away) => Ok(Err(self.offline_words())),
+            Err(Offline::NoContainment(why)) => Err(Error::Other(no_containment(&name, &why))),
         }
     }
 
@@ -533,7 +589,14 @@ pub(crate) async fn check(
     last_fired: i64,
     variables: &[factory_agent::secrets::SecretVariable],
 ) -> CheckRun {
-    let Ok(connection) = factory.computers.link(factory, computer) else { return CheckRun::Offline };
+    let connection = match factory.computers.link(factory, computer) {
+        Ok(connection) => connection,
+        Err(Offline::NoContainment(why)) => {
+            let name = factory.computers.computer(factory, computer).map(|there| there.name).unwrap_or_default();
+            return CheckRun::Failed(no_containment(&name, &why));
+        }
+        Err(_) => return CheckRun::Offline,
+    };
     let call = wire::CheckCall {
         agent: agent.to_owned(),
         folder: folder.to_path_buf(),
@@ -541,7 +604,7 @@ pub(crate) async fn check(
         last_fired,
         secrets: variables.iter().map(wire::Secret::from).collect(),
     };
-    match wire::ask::<wire::CheckDone>(&connection, &wire::Request::Check(Box::new(call)), CHECK_MOST).await {
+    match connection.ask::<wire::CheckDone>(&wire::Request::Check(Box::new(call)), CHECK_MOST).await {
         Ok(wire::CheckDone { failed: Some(why), .. }) => CheckRun::Failed(from_worker(factory, agent, &why, STATUS_MOST)),
         Ok(wire::CheckDone { code, output, failed: None }) => {
             CheckRun::Ran { code, output: from_worker(factory, agent, &output, CHECK_MOST) }
@@ -556,7 +619,7 @@ pub(crate) async fn check(
 pub(crate) async fn snapshot(factory: &Factory, computer: &str, agent: &str, paths: &[String], glob: Option<&str>) -> Option<Snapshot> {
     let connection = factory.computers.link(factory, computer).ok()?;
     let request = wire::Request::Snapshot { paths: paths.to_vec(), glob: glob.map(str::to_owned) };
-    let files: Snapshot = wire::ask(&connection, &request, wire::MOST).await.ok()?;
+    let files: Snapshot = connection.ask(&request, wire::MOST).await.ok()?;
     Some(files.into_iter().filter(|(path, _)| path_shows(factory, agent, path)).take(FILES_MOST).collect())
 }
 
@@ -568,7 +631,8 @@ fn path_shows(factory: &Factory, agent: &str, path: &str) -> bool {
 }
 
 /// A watch monitor's process on the agent's computer, and the lines its
-/// log has from `from`, each clean text; None while it's offline.
+/// log has from `from`, each clean text; None while it's offline or can't
+/// contain the agent's commands, so the monitor waits for it either way.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn watch_poll(
     factory: &Factory,
@@ -589,7 +653,7 @@ pub(crate) async fn watch_poll(
         start,
         from,
     };
-    let mut state: wire::WatchState = wire::ask(&connection, &request, WATCH_MOST).await.ok()?;
+    let mut state: wire::WatchState = connection.ask(&request, WATCH_MOST).await.ok()?;
     state.lines = state.lines.iter().map(|line| from_worker(factory, agent, line, LINE_MOST)).collect();
     state.error = state.error.map(|error| from_worker(factory, agent, &error, STATUS_MOST));
     Some(state)
@@ -601,7 +665,7 @@ pub(crate) fn stop_watch(factory: &Factory, computer: &str, agent: &str, monitor
     let Ok(connection) = factory.computers.link(factory, computer) else { return };
     let request = wire::Request::StopWatch { agent: agent.to_owned(), monitor };
     tokio::spawn(async move {
-        if let Err(error) = wire::ask::<Value>(&connection, &request, wire::SMALL).await {
+        if let Err(error) = connection.ask::<Value>(&request, wire::SMALL).await {
             tracing::warn!(%error, "a worker didn't answer stopping a watch");
         }
     });
@@ -613,12 +677,7 @@ pub(crate) fn stop_task(factory: &Factory, computer: &str, agent: &str, task: &s
         factory.computers.link(factory, computer).map_err(|_| "Its computer is offline, so it can't be stopped now.".to_owned())?;
     let request = wire::Request::StopTask { agent: agent.to_owned(), task: task.to_owned() };
     tokio::spawn(async move {
-        let ask = async {
-            let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
-            wire::write(&mut send, &request).await?;
-            let _ = send.finish();
-            wire::read::<Value>(&mut receive, wire::SMALL).await
-        };
+        let ask = async { connection.ask::<Value>(&request, wire::SMALL).await };
         if let Err(error) = ask.await {
             tracing::warn!(%error, "a worker didn't answer a task's stop");
         }

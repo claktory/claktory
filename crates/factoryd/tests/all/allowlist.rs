@@ -502,9 +502,11 @@ async fn a_revoked_device_is_pushed_nothing_even_while_its_person_may_use_the_cl
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connection_made_while_the_organization_couldnt_be_read_sees_what_it_may_once_it_can() {
     let org = org().await;
-    feed::forget_pinned_for_tests(&org.claktory.factory);
+    // Spoiled, then forgotten: forgotten first, it could be read again,
+    // whole, before it's spoiled.
     let db = rusqlite::Connection::open(org.claktory.factory.home().root().join("factory.db")).expect("db");
     db.execute("UPDATE org_membership SET role = 'unknown'", []).expect("spoiled");
+    feed::forget_pinned_for_tests(&org.claktory.factory);
     let mut client = Client::open(org.claktory.addr).await;
     let hello = v1::Hello {
         protocol_version: factory_protocol::PROTOCOL_VERSION,

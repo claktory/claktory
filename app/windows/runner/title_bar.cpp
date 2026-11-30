@@ -18,8 +18,8 @@ bool Wanted() {
   wchar_t said[16] = {};
   DWORD length = ::GetEnvironmentVariableW(L"CLAKTORY_TITLE_BAR", said,
                                            static_cast<DWORD>(std::size(said)));
-  return length > 0 && length < std::size(said) &&
-         std::wcscmp(said, L"integrated") == 0;
+  return !(length > 0 && length < std::size(said) &&
+           std::wcscmp(said, L"system") == 0);
 }
 
 int TopEdge(HWND window) { return ::IsZoomed(window) ? 0 : Edge(window); }

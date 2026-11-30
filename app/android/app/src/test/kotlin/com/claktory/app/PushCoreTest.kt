@@ -146,6 +146,13 @@ class PushCoreTest {
     }
 
     @Test
+    fun anAccountPageRequestsPushNamesTheRequestATapOpens() {
+        val json = notice(1, 0).put("target", JSONObject().put("account_approval", "r9"))
+        assertEquals("r9", PushOpener.notice(json)!!.target.map("e1")["accountApprovalId"])
+        assertEquals("", PushOpener.notice(notice(1, 0))!!.target.map("e1")["accountApprovalId"])
+    }
+
+    @Test
     fun onlyVersionOneWithACounterIsANotice() {
         assertNull(PushOpener.notice(notice(1, 0).put("v", 2)))
         assertNull(PushOpener.notice(notice(1, 0).apply { remove("ctr") }))

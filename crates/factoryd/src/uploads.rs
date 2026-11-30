@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use factory_agent::own_files::{How, OwnFolder};
 use factory_protocol::v1;
 use sha2::{Digest, Sha256};
 
@@ -83,6 +84,9 @@ struct Active {
     size: u64,
     mime: String,
     partial: PathBuf,
+    /// The folder `partial` is opened in: the agent's or chat's, or Claktory's
+    /// own staging for ink and dictations.
+    folder: OwnFolder,
     received: u64,
     hash: Sha256,
 }
@@ -190,7 +194,7 @@ fn gb(bytes: u64) -> String {
 }
 
 /// Deletes partial files nobody has touched for a day.
-fn sweep(partials: &Path) {
+fn sweep(folder: &OwnFolder, partials: &Path) {
     let Ok(entries) = std::fs::read_dir(partials) else { return };
     for entry in entries.flatten() {
         let old = entry
@@ -200,7 +204,7 @@ fn sweep(partials: &Path) {
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age.as_millis() > u128::from(ABANDONED_MS));
         if old {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = folder.remove_file(&partials.join(entry.file_name()));
         }
     }
 }
@@ -209,10 +213,16 @@ impl Factory {
     /// An agent's uploads, or a chat's (its voice messages' recordings),
     /// deleted with the chat.
     fn uploads_dir(&self, agent: &str) -> PathBuf {
+        self.uploads_folder(agent).root().join("uploads")
+    }
+
+    /// The folder an agent's or chat's uploads are in, whose files are
+    /// opened only as files of their own.
+    fn uploads_folder(&self, agent: &str) -> OwnFolder {
         if crate::chats::is_chat(agent) {
-            return crate::chats::dir(&self.home, agent).join("uploads");
+            return OwnFolder::new(crate::chats::dir(&self.home, agent));
         }
-        self.home.agent_dir(agent).join("uploads")
+        self.home.agent_files(agent)
     }
 
     /// Starts an upload, or resumes the one with this id: how much the
@@ -275,18 +285,18 @@ impl Factory {
             return Ok(v1::UploadProgress { upload_id: id, received: upload.received });
         }
         if let Some(old) = active.remove(&id) {
-            let _ = std::fs::remove_file(&old.partial);
+            let _ = old.folder.remove_file(&old.partial);
         }
-        let partials = if ink {
-            crate::ink::staging(&self.home)?
-        } else if dictation {
-            crate::speech::dictation::staging(&self.home)?
+        let (folder, partials) = if ink || dictation {
+            let partials = if ink { crate::ink::staging(&self.home)? } else { crate::speech::dictation::staging(&self.home)? };
+            (OwnFolder::new(&partials), partials)
         } else {
+            let folder = self.uploads_folder(&request.agent_id);
             let partials = self.uploads_dir(&request.agent_id).join(".partial");
-            std::fs::create_dir_all(&partials)?;
-            partials
+            folder.create_dir_all(&partials)?;
+            (folder, partials)
         };
-        sweep(&partials);
+        sweep(&folder, &partials);
         if let Some(free) = available(&partials)
             && free < request.size + SPARE
         {
@@ -299,7 +309,7 @@ impl Factory {
         let file: String =
             id.chars().map(|character| if character.is_ascii_alphanumeric() || character == '-' { character } else { '_' }).collect();
         let partial = partials.join(format!("{file}-{}{}", crate::transcript::now_ms(), if ink || dictation { ".partial" } else { "" }));
-        std::fs::File::create(&partial)?;
+        folder.create_new(&partial, 0o666)?;
         let upload = Active {
             agent: request.agent_id,
             ink,
@@ -308,6 +318,7 @@ impl Factory {
             size: request.size,
             mime: request.mime,
             partial,
+            folder,
             received: 0,
             hash: Sha256::new(),
         };
@@ -330,7 +341,7 @@ impl Factory {
         if upload.received + request.data.len() as u64 > upload.size {
             return Err(refused(format!("That's more than {}'s {} bytes.", upload.name, upload.size)));
         }
-        let mut file = std::fs::OpenOptions::new().append(true).open(&upload.partial)?;
+        let mut file = upload.folder.open(&upload.partial, How::Append)?;
         file.write_all(&request.data)?;
         upload.hash.update(&request.data);
         upload.received += request.data.len() as u64;
@@ -375,18 +386,18 @@ impl Factory {
         let hash: String = crate::encoding::hex(&upload.hash.finalize());
         let expected = request.sha256.trim();
         if upload.ink && expected.is_empty() {
-            let _ = std::fs::remove_file(&upload.partial);
+            let _ = upload.folder.remove_file(&upload.partial);
             return Err(refused("Ink needs its SHA-256 when it's finished; send it again."));
         }
         if !expected.is_empty() && !expected.eq_ignore_ascii_case(&hash) {
-            let _ = std::fs::remove_file(&upload.partial);
+            let _ = upload.folder.remove_file(&upload.partial);
             return Err(refused(format!("{} arrived damaged (its SHA-256 differs); send it again.", upload.name)));
         }
         if upload.ink {
             // Checked again on what arrived, not only what was declared.
             let fits = crate::ink::limit(&upload.mime).is_ok_and(|limit| upload.received <= limit);
             if !fits {
-                let _ = std::fs::remove_file(&upload.partial);
+                let _ = upload.folder.remove_file(&upload.partial);
                 return Err(refused(format!("{} is too big for ink.", upload.name)));
             }
             crate::ink::keep(&self.home, &upload.partial, &hash, &upload.mime)?;
@@ -399,9 +410,9 @@ impl Factory {
             return Ok(v1::UploadedFile { upload_id: request.upload_id.clone(), attachment: None, blob_sha256: String::new() });
         }
         let folder = self.uploads_dir(&upload.agent).join(today());
-        std::fs::create_dir_all(&folder)?;
+        upload.folder.create_dir_all(&folder)?;
         let path = free_path(&folder, &upload.name);
-        std::fs::rename(&upload.partial, &path)?;
+        upload.folder.rename(&upload.partial, &path)?;
         let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         tracing::info!(agent = %upload.agent, path = %path.display(), size = upload.size, "file uploaded");
         // A picture's previews made now, for the screens that asked lately,
@@ -419,7 +430,7 @@ impl Factory {
         self.uploads.finished.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&request.upload_id);
         let upload = self.uploads.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&request.upload_id);
         if let Some(upload) = upload {
-            let _ = std::fs::remove_file(&upload.partial);
+            let _ = upload.folder.remove_file(&upload.partial);
         }
     }
 

@@ -45,13 +45,19 @@ class JoinLinksTest {
         // one check, which sends the rest back to the browser.
         assertTrue(JoinLinks.isJoinLink("https://www.claktory.com/join"))
         assertTrue(JoinLinks.isJoinLink("https://acme.claktory.com/join?x=1"))
+        assertTrue("claktory.com's own: Join an organization's form", JoinLinks.isJoinLink("https://claktory.com/join"))
+        assertTrue(JoinLinks.isJoinLink("HTTPS://Claktory.com/join#x"))
     }
 
     @Test
     fun nothingElseReachesTheAppsDart() {
         for (link in listOf(
             "http://acme.claktory.com/join",
-            "https://claktory.com/join",
+            "http://claktory.com/join",
+            "https://claktory.com:443/join",
+            "https://ana@claktory.com/join",
+            "https://claktory.com/join/",
+            "https://claktory.com/pair",
             "https://.claktory.com/join",
             "https://a.b.claktory.com/join",
             "https://acme.claktory.com.evil.example/join",

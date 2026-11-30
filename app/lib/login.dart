@@ -563,9 +563,18 @@ class _PromptViewState extends State<_PromptView> {
 /// it now and Sign out; then the ways to sign in, or once it has an account
 /// to add another without replacing any; and the sign-in in progress.
 class ProviderCard extends StatefulWidget {
-  const ProviderCard({super.key, required this.provider, required this.flow});
+  const ProviderCard({
+    super.key,
+    required this.provider,
+    required this.flow,
+    this.visitor = false,
+  });
 
   final Provider provider;
+
+  /// Someone visiting this Claktory in an organization: they use its sign-ins
+  /// and sign them in again, but don't add or sign out of any.
+  final bool visitor;
 
   /// The sign-in in progress for this provider, if any.
   final LoginFlow? flow;
@@ -648,12 +657,22 @@ class _ProviderCardState extends State<ProviderCard> {
                         ),
                       ),
                     ],
+                    // Why its sign-ins can't be used here (an organization's
+                    // rule), as Claktory says it.
+                    if (provider.heldBack.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        provider.heldBack,
+                        style: TypeScale.of(context).caption
+                            .copyWith(color: palette.textMuted),
+                      ),
+                    ],
                   ],
                 ),
               ),
               // At the largest text on a narrow phone it gives way to the
               // name, its word on two lines, rather than past the edge.
-              if (!listsAccounts && provider.canSignOut)
+              if (!listsAccounts && provider.canSignOut && !widget.visitor)
                 Flexible(
                   child: Button(
                     label: 'Sign out',
@@ -674,9 +693,14 @@ class _ProviderCardState extends State<ProviderCard> {
                   position,
                 ),
               ),
-              onSignOut: (account) => _run(
-                () => scope.backend.signOut(provider.id, accountId: account.id),
-              ),
+              onSignOut: widget.visitor
+                  ? null
+                  : (account) => _run(
+                      () => scope.backend.signOut(
+                        provider.id,
+                        accountId: account.id,
+                      ),
+                    ),
               onUpdate: (update) =>
                   _run(() => scope.backend.updateAccount(update)),
               // Into the usual sign-in, adding: the same account replaces
@@ -782,7 +806,7 @@ class _ProviderCardState extends State<ProviderCard> {
             Container(height: 1, color: palette.hairline),
             const SizedBox(height: Space.l),
             LoginPanel(flow: flow, method: methodLabel),
-          ] else if (provider.methods.isNotEmpty) ...[
+          ] else if (provider.methods.isNotEmpty && !widget.visitor) ...[
             const SizedBox(height: Space.m),
             Wrap(
               spacing: Space.xs,
@@ -900,7 +924,9 @@ class _AccountList extends StatelessWidget {
 
   final Provider provider;
   final void Function(Account account, int position) onMove;
-  final void Function(Account account) onSignOut;
+
+  /// Null where no account may be signed out ([ProviderCard.visitor]).
+  final void Function(Account account)? onSignOut;
   final Future<void> Function(UpdateAccount update) onUpdate;
   final void Function(Account account) onSignInAgain;
 
@@ -950,7 +976,10 @@ class _AccountList extends StatelessWidget {
                 onUseFirst: index == 0 || !kept
                     ? null
                     : () => onMove(account, 0),
-                onSignOut: kept ? () => onSignOut(account) : null,
+                onSignOut: switch (onSignOut) {
+                  final signOut? when kept => () => signOut(account),
+                  _ => null,
+                },
                 onUpdate: onUpdate,
                 onSignInAgain: () => onSignInAgain(account),
               ),

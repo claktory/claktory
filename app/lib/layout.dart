@@ -97,8 +97,24 @@ ViewNode viewerLeaf(String path, {String? kind}) => ViewNode(
   ),
 );
 
-/// The viewer that shows [path]: images, videos and PDFs by their
-/// extension, else text (the text viewer says when a file isn't text).
+/// What a sound file is called at its end: the audio viewer plays them.
+const audioExtensions = {
+  'mp3',
+  'm4a',
+  'm4b',
+  'aac',
+  'wav',
+  'aif',
+  'aiff',
+  'caf',
+  'flac',
+  'ogg',
+  'oga',
+  'opus',
+};
+
+/// The viewer that shows [path]: images, videos, sound files and PDFs by
+/// their extension, else text (the text viewer says when a file isn't text).
 String viewerKindFor(String path) {
   final dot = path.lastIndexOf('.');
   final extension = dot < 0 ? '' : path.substring(dot + 1).toLowerCase();
@@ -106,6 +122,7 @@ String viewerKindFor(String path) {
     return 'image';
   }
   if (const {'mp4', 'm4v', 'mov'}.contains(extension)) return 'video';
+  if (audioExtensions.contains(extension)) return 'audio';
   if (extension == 'pdf') return 'pdf';
   return 'text';
 }

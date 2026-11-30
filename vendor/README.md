@@ -135,7 +135,15 @@ every Claktory endpoint, phone, Mac app and backend, has the same fixes.
   without one. Its tests: factoryd's
   `remote::a_renewed_relay_token_goes_with_the_next_connection_to_the_home_relay`
   and `remote::a_relay_config_without_a_token_dials_without_one` (both fail
-  without the change).
+  without the change). The same dial passes the relay's `authorization`
+  (iroh-relay's `RelayConfig::with_authorization`, below) to the client,
+  which makes the header from the endpoint's key at each connection: a
+  Claktory or a device in an organization says whose it is to the
+  organization's door at every connection (06 §C, S-1b). Its tests:
+  factoryd's
+  `remote_lookup::a_claktory_in_an_organization_is_reached_only_as_its_directory_says`
+  and app/rust's
+  `link::tests::each_relay_hears_the_identitys_statement_over_its_url_as_written_or_the_doors_ticket`.
 - `src/socket/remote_map/remote_state.rs` (`register_and_configure_path`):
   a relay path keeps iroh's heartbeat (`HEARTBEAT_INTERVAL`, 5 s) as its
   keep-alive, whatever the endpoint's default path keep-alive. Claktory's
@@ -197,9 +205,10 @@ once, keep the copy for what it lacks, or ask upstream for it first.
 
 iroh's relay server and client, version **1.5.0** exactly (iroh 1.5.0's),
 from crates.io (`https://crates.io/crates/iroh-relay/1.5.0`, source in
-`https://github.com/n0-computer/iroh`, tag `v1.5.0`, `iroh-relay/`). Only
-the backend's workspace builds it (root `[patch.crates-io]`); the app's
-tunnel keeps crates.io's, since nothing changed on the client's side.
+`https://github.com/n0-computer/iroh`, tag `v1.5.0`, `iroh-relay/`). Both
+the backend and the app's tunnel build it (root and `app/rust`
+`[patch.crates-io]`), since the client's side changed too (the
+`Authorization` header, below), and the vendored iroh reads it.
 
 **Why (#450, Fugo's coordination/security/relay-access.md):** Claktory's
 relay (relay.claktory.com) is for Claktories signed in to an account. It
@@ -252,6 +261,16 @@ has no hook for. `crates/claktory-relay` is the server built on it.
   (`RelayServiceWithNotify.slot`, through
   `handle_connection_in`; `handle_connection` is upstream's, with none).
   Its tests: `src/server/connection_cap_tests.rs`.
+- The client's `Authorization` header, for a relay behind an
+  organization's door (06 §C, S-1b): `RelayConfig.authorization` (None
+  unless set with `RelayConfig::with_authorization`, never serialized), an
+  `Authorization` that makes the header's whole value from the endpoint's
+  secret key at each connection, so a statement signed then is fresh; it's
+  compared by the tag it's made with (what it says: whose, to which relay),
+  so a config built again unchanged is equal and the relay map isn't
+  changed or the relay redialed. `ClientBuilder::authorization` takes it, and the
+  client sends its value instead of the auth token's `Bearer`; without one,
+  upstream's token as before. The vendored iroh's `dial_relay` passes it on.
 - `src/main.rs` (the `iroh-relay` binary) is gone: `crates/claktory-relay`'s
   `main.rs` is that file, changed only where marked.
 - `Cargo.toml`: its binary, tests and dev-dependencies are gone, since they

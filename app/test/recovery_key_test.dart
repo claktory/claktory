@@ -13,21 +13,24 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'harness.dart';
 
-Workspace _workspace({bool unconfirmed = true}) => Workspace(
-  // Named: each Claktory has its own key, so Needs you says whose.
-  settings: Settings(name: 'nixos'),
-  vault: VaultState(
-    exists: true,
-    unlocked: true,
-    recoveryKeyUnconfirmed: unconfirmed,
-  ),
-);
+Workspace _workspace({bool unconfirmed = true, String orgRole = ''}) =>
+    Workspace(
+      // Named: each Claktory has its own key, so Needs you says whose.
+      settings: Settings(name: 'nixos'),
+      vault: VaultState(
+        exists: true,
+        unlocked: true,
+        recoveryKeyUnconfirmed: unconfirmed,
+      ),
+      org: orgRole.isEmpty ? null : OrgHere(orgName: 'Acme', role: orgRole),
+    );
 
 Future<Harness> _open(
   WidgetTester tester, {
   Size size = const Size(1200, 900),
+  String orgRole = '',
 }) async {
-  final harness = Harness(_workspace());
+  final harness = Harness(_workspace(orgRole: orgRole));
   harness.backend.recoveryKey = 'ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-2345-6789';
   await harness.show(tester, size: size);
   await settle(tester);
@@ -48,6 +51,37 @@ void main() {
       NeedsYouKind.recoveryKey,
     ]);
     expect(needsYouCount(_workspace(unconfirmed: false)), 0);
+  });
+
+  testWidgets("on the organization's own Claktory it asks for the "
+      "organization's key, saved the same way; a member's reads as any "
+      "other's", (tester) async {
+    await _open(tester, orgRole: 'org');
+    expect(
+      find.byWidgetPredicate(
+        (w) => w is NameRoleLine && w.name == "Save Acme's recovery key",
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.text(
+        "If the server's disk is lost, this key is the only way to restore "
+        "Acme's Claktory from a backup. Keep it in a password manager.",
+      ),
+      findsOneWidget,
+    );
+    expect(find.text(recoveryKeyLine), findsNothing);
+    await tester.tap(find.text('Save the key…'));
+    await settle(tester);
+    expect(find.byType(SaveRecoveryKeyForm), findsOneWidget);
+
+    final member = _workspace(orgRole: 'member');
+    expect(recoveryKeyHead(member), 'Recovery key');
+    expect(recoveryKeyWhy(member), recoveryKeyLine);
+    expect(
+      needsYouActionLabel(const NeedsYouItem.recoveryKey(), member),
+      'Save recovery key…',
+    );
   });
 
   testWidgets('saving it: the key shows only when asked, then one group of '

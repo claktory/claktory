@@ -281,7 +281,7 @@ fn is_factoryd(pid: i32) -> bool {
 /// `pid` is a factoryd (not another process that took the number since).
 #[cfg(unix)]
 fn is_factoryd(pid: i32) -> bool {
-    let Ok(output) = std::process::Command::new("ps").args(["-o", "command=", "-p", &pid.to_string()]).output() else { return false };
+    let Ok(output) = std::process::Command::new("/bin/ps").args(["-o", "command=", "-p", &pid.to_string()]).output() else { return false };
     let command = String::from_utf8_lossy(&output.stdout);
     command.split_whitespace().next().is_some_and(|program| Path::new(program).file_name().is_some_and(|name| name == "factoryd"))
 }

@@ -23,12 +23,14 @@ import 'usage.dart' show formatAge;
 import 'backend.dart';
 import 'characters/character.dart';
 import 'controls.dart';
+import 'decision.dart' show CardRow;
 import 'identity.dart';
 import 'inbox.dart' show NeedsYouItem, NeedsYouKind;
 import 'mobile/drawer.dart' show largeText;
 import 'name_role_line.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
+import 'security_settings.dart' show securitySection, turnOffContainment;
 
 /// From how many alerts one agent's (none urgent) fold into one row.
 const alertFoldAt = 3;
@@ -90,6 +92,13 @@ bool isUrgentAlert(Iterable<Alert> known, NeedsYouItem item) =>
 bool readableHere(Backend backend, Alert alert) =>
     alert.deviceId.isEmpty || alert.deviceId != backend.deviceId;
 
+/// Claktory's own alerts about containing agents' commands: that it's on,
+/// that it can't be here, or that commands stopped. They open Settings →
+/// Security.
+bool securityAlert(Alert alert) =>
+    alert.containment ||
+    alert.containmentNotice != ContainmentNotice.CONTAINMENT_NOTICE_NONE;
+
 /// What an alert about this device says in Mark as read's place.
 const aboutThisDevice =
     'This alert is about this device. Mark it read on another of your '
@@ -121,6 +130,10 @@ String withheldLine(String from) => "Read it in $from's conversation.";
 /// Opens [alert]'s agent's conversation at it (its pipe's, for a liaison),
 /// leaving Needs you; Claktory's own has none.
 void openAlert(BuildContext context, Alert alert) {
+  if (securityAlert(alert)) {
+    AppScope.openSettingsAt(context, securitySection);
+    return;
+  }
   if (alert.agentId.isEmpty) return;
   final backend = AppScope.of(context);
   final agent = backend.workspace.workspace.agents
@@ -393,8 +406,17 @@ class _AlertLine extends StatelessWidget {
     final palette = Palette.of(context);
     final from = alertFrom(alert);
     final sent = alert.sentMs.toInt();
-    final opens = alert.agentId.isNotEmpty;
+    final security = securityAlert(alert);
+    final backend = AppScope.of(context);
+    final local = backend.localBackend && backend.target == null;
+    final opens = alert.agentId.isNotEmpty || security;
     final here = readableHere(AppScope.of(context), alert);
+    // A phone, or an iPad window as narrow: a row that opens ends with ›,
+    // as iOS's rows do, and Mark as read goes under the words.
+    final compactTouch =
+        opens &&
+        touchFirst(context) &&
+        (isPhoneLayout(context) || MediaQuery.sizeOf(context).width < 600);
     final lineStyle = TextStyles.label.copyWith(
       color: read ? palette.textMuted : palette.text,
       fontWeight: FontWeight.w600,
@@ -429,8 +451,10 @@ class _AlertLine extends StatelessWidget {
         if (sender)
           NameRoleLine(
             before: urgent,
-            name: from,
-            role: alertRole(context, alert.agentId),
+            // On this computer, Claktory's own; elsewhere, the computer
+            // it's about.
+            name: security && local ? 'Claktory' : from,
+            role: security ? 'Security' : alertRole(context, alert.agentId),
             after: when,
             wrap: largeText(context),
             style: lineStyle,
@@ -516,6 +540,27 @@ class _AlertLine extends StatelessWidget {
                 style: TextStyles.caption.copyWith(color: palette.textFaint),
               ),
             ),
+          // Commands stopped: turn containment off, or go to the fix.
+          if (alert.containment && !read)
+            Padding(
+              padding: const EdgeInsets.only(top: Space.s),
+              child: CardRow(
+                quiet: [
+                  Button(
+                    label: 'Turn off containment…',
+                    filled: true,
+                    onPressed: () => fireAndLog(
+                      turnOffContainment(context, AppScope.of(context)),
+                    ),
+                  ),
+                ],
+                primary: Button(
+                  label: 'Open Settings',
+                  primary: true,
+                  onPressed: () => openAlert(context, alert),
+                ),
+              ),
+            ),
         ],
         if (!read && !here)
           Padding(
@@ -532,7 +577,7 @@ class _AlertLine extends StatelessWidget {
         : here
         ? _QuietButton(label: 'Mark as read', onPressed: onRead)
         : null;
-    final stacked = largeText(context);
+    final stacked = largeText(context) || compactTouch;
     final row = Container(
       constraints: const BoxConstraints(minHeight: 48),
       padding: const EdgeInsets.symmetric(
@@ -543,7 +588,19 @@ class _AlertLine extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (sender) ...[
-            _Sender(agentId: alert.agentId, read: read),
+            _Sender(
+              agentId: alert.agentId,
+              read: read,
+              icon: !security
+                  ? null
+                  : switch (alert.containmentNotice) {
+                      _ when alert.containment => 'shield-alert',
+                      ContainmentNotice.CONTAINMENT_NOTICE_TURNED_ON ||
+                      ContainmentNotice.CONTAINMENT_NOTICE_ON => 'shield',
+                      _ => 'shield-alert',
+                    },
+              danger: alert.containment && !read,
+            ),
             const SizedBox(width: Space.s + 2),
           ],
           Expanded(
@@ -560,6 +617,13 @@ class _AlertLine extends StatelessWidget {
           if (!stacked && trailing != null) ...[
             const SizedBox(width: Space.m),
             trailing,
+          ],
+          if (compactTouch) ...[
+            const SizedBox(width: Space.s),
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Chevron(color: palette.textFaint, down: false),
+            ),
           ],
         ],
       ),
@@ -585,13 +649,17 @@ class _AlertLine extends StatelessWidget {
           builder: (context, onTime, _) => Text(
             onTime && sent > 0
                 ? _exactTime(context, sent)
+                : security
+                ? 'Open Settings → Security'
                 : "Go to $agent's conversation",
             style: TextStyles.caption.copyWith(color: palette.textMuted),
           ),
         ),
         child: Semantics(
           button: true,
-          hint: "Opens $agent's conversation.",
+          hint: security
+              ? 'Opens Settings → Security.'
+              : "Opens $agent's conversation.",
           customSemanticsActions: readAction,
           child: Pressable(
             onTap: () => _open(context),
@@ -630,19 +698,35 @@ class _AlertLine extends StatelessWidget {
     );
   }
 
-  /// Opening it reads it, where it can be read.
+  /// Opening it reads it, where it can be read; not commands stopping,
+  /// which waits until it's fixed or containment is off.
   void _open(BuildContext context) {
-    if (!read && readableHere(AppScope.of(context), alert)) onRead();
+    if (!read &&
+        !alert.containment &&
+        readableHere(AppScope.of(context), alert)) {
+      onRead();
+    }
     openAlert(context, alert);
   }
 }
 
 /// Who sent it: its agent's character, or Claktory's cog for its own.
 class _Sender extends StatelessWidget {
-  const _Sender({required this.agentId, required this.read});
+  const _Sender({
+    required this.agentId,
+    required this.read,
+    this.icon,
+    this.danger = false,
+  });
 
   final String agentId;
   final bool read;
+
+  /// A glyph of its own in the cog's place: a security alert's shield.
+  final String? icon;
+
+  /// In danger: commands stopped.
+  final bool danger;
 
   @override
   Widget build(BuildContext context) {
@@ -657,6 +741,16 @@ class _Sender extends StatelessWidget {
       child: Center(
         child: agent != null
             ? AgentCharacter(agent: agent, size: 24)
+            : icon != null
+            ? ExtensionGlyph(
+                icon: icon!,
+                name: '',
+                color: danger
+                    ? palette.danger
+                    : read
+                    ? palette.textFaint
+                    : palette.text,
+              )
             : agentId.isEmpty
             ? CogGlyph(color: read ? palette.textFaint : palette.textMuted)
             : ExtensionGlyph(icon: 'user', name: '', color: palette.textFaint),

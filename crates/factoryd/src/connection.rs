@@ -1107,6 +1107,7 @@ fn handle<'a>(
             });
         }
         Some(Request::RemoveComputer(request)) => crate::computers::remove(factory, &request.computer_id),
+        Some(Request::SetComputerHeavySlots(request)) => crate::computers::set_heavy_slots(factory, &request.computer_id, request.heavy_slots),
         Some(Request::JoinComputerOverSsh(request)) => crate::computers::ssh::join(factory, &request.computer_id),
         Some(Request::DecideComputerRequest(request)) => {
             return boxed(move || async move {
@@ -1117,12 +1118,21 @@ fn handle<'a>(
                 }
             });
         }
+        Some(Request::DecideOrgCreate(request)) => {
+            return boxed(move || async move {
+                match crate::computers::org_create::decide(factory, &request).await {
+                    Ok(()) => Body::Ack(v1::Ack {}),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
+        }
         Some(Request::PlaceAgent(request)) => {
             return ready(match crate::computers::moves::place(factory, &request) {
                 Ok(progress) => Body::PlacementProgress(progress),
                 Err(problem) => error(problem.code(), problem.to_string()),
             });
         }
+        Some(Request::UpdateAgent(request)) if crate::capabilities::is_change(&request) => crate::capabilities::change(factory, &request),
         Some(Request::UpdateAgent(request)) => {
             return boxed(move || async move {
                 // `folder` (an absolute path) is deprecated and ignored.
@@ -1385,6 +1395,7 @@ fn handle<'a>(
         Some(Request::SetAttribution(request)) => return acked(move || async move { factory.set_attribution(request.on).await }),
         Some(Request::SetShortcut(request)) => return acked(move || async move { factory.set_shortcut(request).await }),
         Some(Request::StopTask(request)) => factory.stop_task(&request.agent_id, &request.task_id),
+        Some(Request::PrioritizeTask(request)) => factory.prioritize_task(&request.agent_id, &request.task_id),
         Some(Request::ChangeMonitor(request)) => factory.change_monitor(&request.agent_id, request.monitor_id, request.action()),
         Some(Request::SetFolderCollapsed(request)) => {
             factory.set_folder_collapsed(&request.project_id, &request.folder_id, request.collapsed)
@@ -1394,7 +1405,8 @@ fn handle<'a>(
             return acked(move || async move { factory.run_command(&request.agent_id, &request.name, &request.args).await });
         }
         Some(Request::StartLogin(request)) => {
-            return acked(move || async move { factory.start_login(&request.provider_id, &request.method_id, request.add_account).await });
+            let by = crate::sign_in_origins::by_asker(factory, connection.asker.as_ref());
+            return acked(move || async move { factory.start_login_by(&request.provider_id, &request.method_id, request.add_account, by).await });
         }
         Some(Request::AnswerLogin(request)) => factory.answer_login(&request.text),
         Some(Request::CancelLogin(_)) => {
@@ -1420,6 +1432,9 @@ fn handle<'a>(
                     Err(problem) => error(problem.code(), problem.to_string()),
                 }
             });
+        }
+        Some(Request::BrokerRun(request)) => {
+            return boxed(move || async move { Body::BrokerResult(crate::capabilities::homebrew::run(factory, request).await) });
         }
         Some(Request::RequestAddDevice(request)) => {
             return boxed(move || async move {
@@ -1500,7 +1515,11 @@ fn handle<'a>(
         Some(Request::CloseAppView(request)) => return ready(factory.close_app_view(&connection.views, &request.surface_id)),
         Some(Request::ListNeedsYouHistory(request)) => {
             return boxed(move || async move {
-                match factory.needs_you_history(&request).await {
+                let sees = match &connection.asker {
+                    Some(asker) => crate::grants::sees(factory, asker, &connection.zoom_device),
+                    None => crate::grants::Sees::nothing(&connection.zoom_device),
+                };
+                match factory.needs_you_history(&request, &|permission| sees.may(permission)).await {
                     Ok(history) => Body::NeedsYouHistory(history),
                     Err(problem) => error(problem.code(), problem.to_string()),
                 }
@@ -1825,6 +1844,7 @@ fn handle<'a>(
         }
         Some(Request::StopPipeShare(request)) => crate::pipes::shares::stop(factory, &request),
         Some(Request::SetPipeShareExpiry(request)) => crate::pipes::shares::set_expiry(factory, &request),
+        Some(Request::SetCommandContainment(request)) => crate::sandbox::set_request(factory, request.on),
         Some(Request::CheckPipeSharePort(request)) => {
             return boxed(move || async move { Body::PipeSharePort(crate::pipes::shares::check_port(factory, &request).await) });
         }
@@ -2059,6 +2079,15 @@ fn handle<'a>(
         Some(Request::LinkFollow(request)) => {
             return boxed(move || async move {
                 match crate::link::follows::follow(factory, &connection.endpoint_id, request, &connection.follows).await {
+                    Ok(()) => Body::Ack(v1::Ack {}),
+                    Err((code, message)) => error(code, message),
+                }
+            });
+        }
+        Some(Request::DecideOrgRequest(request)) => {
+            return boxed(move || async move {
+                let on = (connection.zoom_device.clone(), connection.sent_from.device.clone());
+                match crate::org::requests::decide(factory, connection.asker.as_ref(), on, &request).await {
                     Ok(()) => Body::Ack(v1::Ack {}),
                     Err((code, message)) => error(code, message),
                 }

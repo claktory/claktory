@@ -64,20 +64,18 @@ pub(crate) async fn execute(factory: &Arc<Factory>, agent: &str, ask: i64, comma
         run
     };
     let name = factory.computers.computer(factory, computer).map_or_else(|| command.machine.clone(), |there| there.name);
-    let connection = match factory.computers.link(factory, computer) {
+    let connection = match factory.computers.link_for_person(factory, computer) {
         Ok(connection) => connection,
         Err(Offline::Away) => return failed(run, format!("{name} is offline, so it didn't run.")),
         Err(Offline::OtherVersion) => return failed(run, format!("{name} runs a newer version of Claktory than this one, so it didn't run. Update Claktory, then try again.")),
         Err(Offline::Removed) => return failed(run, format!("{name} was removed from Claktory, so it didn't run.")),
+        Err(Offline::NoContainment(why)) => return failed(run, super::reported(&why)),
     };
     let call = CardCall { command: command.command.clone(), cwd: PathBuf::from(&command.cwd), timeout_seconds: command.timeout_seconds };
-    let (mut send, mut receive) = match connection.open_bi().await {
+    let (mut send, mut receive) = match connection.open(&wire::Request::Card(Box::new(call))).await {
         Ok(stream) => stream,
         Err(_) => return failed(run, format!("{name} is offline, so it didn't run.")),
     };
-    if wire::write(&mut send, &wire::Request::Card(Box::new(call))).await.is_err() {
-        return failed(run, format!("{name} is offline, so it didn't run."));
-    }
     let started = tokio::time::Instant::now();
     let give_up = started + Duration::from_secs(u64::from(command.timeout_seconds)) + SLACK;
     let mut kept: Vec<u8> = Vec::new();

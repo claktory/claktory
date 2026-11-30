@@ -55,6 +55,7 @@ fn deciding(request: &Request) -> bool {
             | Request::DecideComputerRequest(_)
             | Request::DecideUpdateRequest(_)
             | Request::DecideProviderRequest(_)
+            | Request::DecideOrgCreate(_)
             | Request::DismissConnectProposal(_)
             | Request::StartConnect(_)
             | Request::FinishConnect(_)

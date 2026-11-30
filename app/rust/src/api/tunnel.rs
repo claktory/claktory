@@ -63,14 +63,16 @@ pub(crate) async fn on_runtime<T: Send + 'static>(work: impl std::future::Future
 }
 
 /// Whose endpoint a tunnel dials from.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Identity {
     /// The device's personal one, homed on its Claktory's relays, looking
     /// it up as its pairing code says.
     Personal,
-    /// One of its organization identities: only that organization's relays
-    /// and lookup (crate::link).
-    Org,
+    /// One of its identities in the organization whose key it holds: only
+    /// that organization's relays, as its link answer writes them (each
+    /// connection to one carries the identity's member statement over that
+    /// text), and its lookup (crate::link).
+    Org { org: claktory_link::Key, relays: Vec<String> },
 }
 
 /// Opens a tunnel to the backend [endpoint_id] (its relays [relays],
@@ -89,23 +91,27 @@ pub async fn open_tunnel(
     open(Identity::Personal, device_key, endpoint_id, relays, addresses, lookup).await
 }
 
-/// Opens a tunnel to one of an organization's Claktories, [endpoint_id]
-/// (its relays [relays] and [lookup], from the organization's link, and
-/// its direct [addresses]), as the organization identity whose key is
-/// [device_key]: on an endpoint of that identity's own, homed only on the
+/// Opens a tunnel to one of the organization [org]'s (base64url) Claktories,
+/// [endpoint_id] (its relays [relays] and [lookup], from the organization's
+/// link answer as it writes them, and its direct [addresses]), as the
+/// organization identity whose key is [device_key]: on an endpoint of that identity's own, homed only on the
 /// organization's relays and looking Claktories up only in its lookup
 /// (none when the link names none), never Claktory's or n0's, so nothing of
 /// the personal identity meets the organization's. Otherwise the same as
 /// [open_tunnel].
 pub async fn open_org_tunnel(
     device_key: String,
+    org: String,
     endpoint_id: String,
     relays: Vec<String>,
     addresses: Vec<String>,
     lookup: String,
 ) -> anyhow::Result<TunnelHandle> {
+    let org = claktory_link::Key::from_b64(&org).ok_or_else(|| anyhow::anyhow!("That isn't an organization's key."))?;
     let lookup = crate::link::org_lookup(&lookup)?;
-    open(Identity::Org, device_key, endpoint_id, relays, addresses, lookup).await
+    // Its https relays only, each once, as written.
+    let relays: Vec<String> = crate::link::relays_as_written(&relays).into_iter().map(|(_, written)| written.to_owned()).collect();
+    open(Identity::Org { org, relays: relays.clone() }, device_key, endpoint_id, relays, addresses, lookup).await
 }
 
 async fn open(
@@ -133,13 +139,13 @@ async fn open(
             // Made again by reconnect, after the app was away or the network
             // changed (tunnel.rs).
             let make: tunnel::MakeEndpoint = Arc::new({
-                let homes = homes.clone();
+                let (homes, identity) = (homes.clone(), identity.clone());
                 move || {
-                    let (key, relays, lookup) = (key.clone(), homes.lock().unwrap().clone(), lookup.clone());
+                    let (key, relays, lookup, identity) = (key.clone(), homes.lock().unwrap().clone(), lookup.clone(), identity.clone());
                     Box::pin(async move {
                         match identity {
                             Identity::Personal => tunnel::device_endpoint(key, &relays, &lookup).await,
-                            Identity::Org => crate::link::org_endpoint(key, &relays, None, &lookup).await,
+                            Identity::Org { org, relays } => crate::link::org_endpoint(key, org, &relays, None, &lookup).await,
                         }
                     })
                 }
@@ -188,7 +194,7 @@ impl TunnelHandle {
     #[frb(sync)]
     pub fn set_relays(&self, relays: Vec<String>) {
         let urls = tunnel::relay_urls(&relays);
-        if urls.is_empty() || matches!(self.identity, Identity::Org) {
+        if urls.is_empty() || matches!(self.identity, Identity::Org { .. }) {
             return;
         }
         self.tunnel.set_relays(&urls);
@@ -450,7 +456,16 @@ mod tests {
         let acme = "https://relay.acme.example/".to_owned();
         let elsewhere = vec!["https://relay.elsewhere.example/".to_owned()];
         let place = hex::encode(iroh::SecretKey::generate().public().as_bytes());
-        let org = open_org_tunnel(tunnel::generate_key(), place.clone(), vec![acme.clone()], Vec::new(), String::new()).await.unwrap();
+        let org = open_org_tunnel(
+            tunnel::generate_key(),
+            claktory_link::Key([7; 32]).b64(),
+            place.clone(),
+            vec![acme.clone()],
+            Vec::new(),
+            String::new(),
+        )
+        .await
+        .unwrap();
         org.set_relays(elsewhere.clone());
         assert_eq!(*org.homes.lock().unwrap(), tunnel::relay_urls(&[acme]));
         org.close().await;

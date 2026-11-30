@@ -276,7 +276,7 @@ class _IPadFocusState extends State<IPadFocus> {
       });
     }
     final contextOpen =
-        _session.current != null &&
+        _session.hasConversation &&
         (beside
             ? _session.conversationShown
             : !crossed && _session.contextOpen);

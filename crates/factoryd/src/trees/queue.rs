@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use super::{Unrebased, git};
 use crate::config::{AgentConfig, Config};
 use crate::factory::Factory;
+use crate::programs::Program;
 
 pub(crate) const SCHEMA: &str = "
 -- Branches in line to land, one per agent: its repository (the main
@@ -146,7 +147,9 @@ impl Prepared {
 
 /// Rebases the checkout at `tree` onto `onto` (the target's commit, or
 /// the name it has there) and runs `check` in it, with `path` as its PATH:
-/// `checking` is called as the check starts. `cancel` stops it.
+/// `checking` is called as the check starts. `cancel` stops it. Its git and
+/// the check run as `run` says, as the agent's commands do.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare(
     tree: &Path,
     onto: &str,
@@ -155,11 +158,12 @@ pub(crate) async fn prepare(
     path: &str,
     cancel: &CancellationToken,
     checking: impl FnOnce(),
+    run: &Program,
 ) -> Prepared {
     let rebased = {
-        let (tree, onto) = (tree.to_path_buf(), onto.to_owned());
+        let (tree, onto, run) = (tree.to_path_buf(), onto.to_owned(), run.clone());
         tokio::task::spawn_blocking(move || {
-            super::rebase(&tree, &onto).and_then(|_| git(&tree, &["rev-parse", "HEAD"]).map_err(Unrebased::Failed))
+            super::rebase(&tree, &onto, &run).and_then(|_| git(&tree, &["rev-parse", "HEAD"], &run).map_err(Unrebased::Failed))
         })
         .await
     };
@@ -173,7 +177,7 @@ pub(crate) async fn prepare(
     }
     let Some(check) = check else { return Prepared::Ready { tip } };
     checking();
-    match run_check(agent, tree, check, path, cancel).await {
+    match run_check(agent, tree, check, path, cancel, run.contained()).await {
         Checked::Passed => Prepared::Ready { tip },
         Checked::Failed { code, tail } => Prepared::CheckFailed { code, tail },
         Checked::TimedOut(tail) => Prepared::TimedOut { minutes: check.minutes, tail },
@@ -225,12 +229,23 @@ fn last_lines(output: &str) -> String {
     if shown.is_empty() { "(it printed nothing)".to_owned() } else { format!("```\n{}\n```", shown.join("\n")) }
 }
 
-/// Runs the check's command in `folder` as agents' commands run (under
-/// `confine`, in a process group of its own, and what asks who you are
-/// stopped), its output and errors together, until it ends, its time
-/// limit passes or `cancel` fires.
-async fn run_check(agent: &str, folder: &Path, check: &Check, path: &str, cancel: &CancellationToken) -> Checked {
+/// Runs the check's command in `folder` as agents' commands run (contained
+/// as `contained` says, or else under `confine`, in a process group of its
+/// own, and what asks who you are stopped), its output and errors
+/// together, until it ends, its time limit passes or `cancel` fires.
+async fn run_check(
+    agent: &str,
+    folder: &Path,
+    check: &Check,
+    path: &str,
+    cancel: &CancellationToken,
+    contained: Option<&factory_agent::sandbox::Contained>,
+) -> Checked {
     use tokio::io::AsyncReadExt;
+    #[cfg(windows)]
+    if contained.is_some() {
+        return Checked::Couldnt(format!("{}: Claktory can't contain commands on Windows yet", factory_agent::sandbox::REFUSED));
+    }
     #[cfg(windows)]
     let spawned = factory_agent::windows::shell::Shell::get().and_then(|shell| {
         let extra = [("PATH".to_owned(), zeroize::Zeroizing::new(path.to_owned()))];
@@ -238,15 +253,18 @@ async fn run_check(agent: &str, folder: &Path, check: &Check, path: &str, cancel
         shell.spawn_check(folder, &check.command, environment).map(|(child, _)| child)
     });
     #[cfg(unix)]
-    let spawned = factory_agent::tools::confine::command("bash")
-        .args(["--noprofile", "--norc", "-o", "pipefail", "-c", &format!("exec 2>&1\n{}", check.command)])
-        .env("PATH", path)
-        .current_dir(folder)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn();
+    let script = format!("exec 2>&1\n{}", check.command);
+    #[cfg(unix)]
+    let spawned = factory_agent::sandbox::spawn("bash", contained, |spawning| {
+        spawning
+            .args(["--noprofile", "--norc", "-o", "pipefail", "-c", &script])
+            .env("PATH", path)
+            .current_dir(folder)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+    });
     let mut child = match spawned {
         Ok(child) => child,
         Err(error) => return Checked::Couldnt(error.to_string()),
@@ -562,13 +580,16 @@ async fn land_job(factory: &Arc<Factory>, job: &Job, check: Option<&Check>, canc
         crate::runner::checkout(&factory.home, &inner.config, me)
     };
     let checkout = checkout.ok_or("You have no checkout of your own to land.")?;
+    // Its git and the check run as the agent's commands do; one that can't
+    // be contained doesn't land.
+    let run = crate::sandbox::git_for(factory, &job.agent).map_err(|why| format!("Not landed: {}: {why}", factory_agent::sandbox::REFUSED))?;
     let path = crate::update::agents_path(&factory.home);
     let target = &job.target;
     for attempt in 1..=TRIES {
-        let before = target_tip(&checkout.repo, target).await?;
+        let before = target_tip(&checkout.repo, target, &run).await?;
         set_step(factory, job.entry, Step::Rebasing);
-        let prepared =
-            prepare(&checkout.tree, &before, check, &job.agent, &path, cancel, || set_step(factory, job.entry, Step::Checking)).await;
+        let checking = || set_step(factory, job.entry, Step::Checking);
+        let prepared = prepare(&checkout.tree, &before, check, &job.agent, &path, cancel, checking, &run).await;
         let tip = match prepared {
             Prepared::Ready { tip } => tip,
             refused => {
@@ -576,18 +597,18 @@ async fn land_job(factory: &Arc<Factory>, job: &Job, check: Option<&Check>, canc
             }
         };
         set_step(factory, job.entry, Step::Landing);
-        if target_tip(&checkout.repo, target).await? != before && attempt < TRIES {
+        if target_tip(&checkout.repo, target, &run).await? != before && attempt < TRIES {
             continue;
         }
-        return finish(factory, &job.agent, &checkout.repo, target, &tip, job.allow_rewinds, target, &job.item).await;
+        return finish(factory, &job.agent, &checkout.repo, target, &tip, job.allow_rewinds, target, &job.item, &run).await;
     }
     Err(format!("Not landed: {target} kept moving while Claktory rebased and checked your branch. Call tree_land again."))
 }
 
-/// The commit `target` is at in `repo`.
-pub(crate) async fn target_tip(repo: &Path, target: &str) -> Result<String, String> {
-    let (repo, head) = (repo.to_path_buf(), format!("refs/heads/{target}^{{commit}}"));
-    tokio::task::spawn_blocking(move || git(&repo, &["rev-parse", "-q", "--verify", &head]))
+/// The commit `target` is at in `repo`, read with `run`.
+pub(crate) async fn target_tip(repo: &Path, target: &str, run: &Program) -> Result<String, String> {
+    let (repo, head, run) = (repo.to_path_buf(), format!("refs/heads/{target}^{{commit}}"), run.clone());
+    tokio::task::spawn_blocking(move || git(&repo, &["rev-parse", "-q", "--verify", &head], &run))
         .await
         .map_err(|error| error.to_string())?
         .map_err(|_| format!("There's no branch {target} to land on."))
@@ -607,7 +628,7 @@ pub(crate) struct Prepare {
 /// files others claimed it touches; `rebase` is what the agent rebases
 /// onto to catch up with the target. What landed is recorded on checklist
 /// item `item` ("agent#12"), or with none the agent is told how to record
-/// it.
+/// it. Its git runs as `run` says.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish(
     factory: &Arc<Factory>,
@@ -618,20 +639,29 @@ pub(crate) async fn finish(
     allow_rewinds: bool,
     rebase: &str,
     item: &str,
+    run: &Program,
 ) -> Result<String, String> {
-    let (factory, agent, repo, target, tip, rebase, item) =
-        (factory.clone(), agent.to_owned(), repo.to_path_buf(), target.to_owned(), tip.to_owned(), rebase.to_owned(), item.to_owned());
+    let (factory, agent, repo, target, tip, rebase, item, run) = (
+        factory.clone(),
+        agent.to_owned(),
+        repo.to_path_buf(),
+        target.to_owned(),
+        tip.to_owned(),
+        rebase.to_owned(),
+        item.to_owned(),
+        run.clone(),
+    );
     tokio::task::spawn_blocking(move || {
         let head = format!("refs/heads/{target}");
-        let paths: Vec<String> = git(&repo, &["diff", "--name-only", "-z", &head, &tip])
+        let paths: Vec<String> = git(&repo, &["diff", "--name-only", "-z", &head, &tip], &run)
             .map(|names| names.split('\0').filter(|name| !name.is_empty()).map(str::to_owned).collect())
             .unwrap_or_default();
         let warnings = claims::touched(&factory, &agent, &repo, &paths);
-        let before = git(&repo, &["rev-parse", "-q", "--verify", &format!("{head}^{{commit}}")]).ok();
-        let mut landed = super::land_onto(&repo, &target, &tip, allow_rewinds, &rebase)?;
+        let before = git(&repo, &["rev-parse", "-q", "--verify", &format!("{head}^{{commit}}")], &run).ok();
+        let mut landed = super::land_onto(&repo, &target, &tip, allow_rewinds, &rebase, &run)?;
         if landed.starts_with("Landed") {
             claims::landed(&factory, &agent, &repo, &paths);
-            let commits = before.map(|before| landed_commits(&repo, &before, &tip)).unwrap_or_default();
+            let commits = before.map(|before| landed_commits(&repo, &before, &tip, &run)).unwrap_or_default();
             landed.push(' ');
             landed.push_str(&record(&factory, &agent, &item, &repo, &target, &commits));
         }
@@ -643,8 +673,8 @@ pub(crate) async fn finish(
 
 /// The commits from `before` to `tip`, oldest first: each one's hash and
 /// subject line.
-fn landed_commits(repo: &Path, before: &str, tip: &str) -> Vec<(String, String)> {
-    git(repo, &["log", "--reverse", "--format=%H%x1f%s", &format!("{before}..{tip}")])
+fn landed_commits(repo: &Path, before: &str, tip: &str, run: &Program) -> Vec<(String, String)> {
+    git(repo, &["log", "--reverse", "--format=%H%x1f%s", &format!("{before}..{tip}")], run)
         .map(|listed| {
             listed.lines().filter_map(|line| line.split_once('\x1f')).map(|(hash, subject)| (hash.to_owned(), subject.to_owned())).collect()
         })
@@ -733,16 +763,17 @@ async fn line_of(factory: &Arc<Factory>, agent: &str, onto: Option<&str>) -> Res
     };
     let repo = repo.ok_or("You have no checkout of your own to land.")?;
     let onto = onto.map(str::to_owned);
+    let run = crate::programs::git(&factory.home).map_err(|why| format!("Claktory can't run git safely here: {why}"))?;
     tokio::task::spawn_blocking(move || {
         let target = match onto {
             Some(onto) => onto,
-            None => super::main_branch(&repo)
+            None => super::main_branch(&repo, &run)
                 .ok_or_else(|| format!("The main checkout, {}, isn't on a branch, so there's nothing to land on.", repo.display()))?,
         };
         if !crate::computers::repos::plain_branch(&target) {
             return Err(format!("{target} isn't a branch name tree_land lands on."));
         }
-        if git(&repo, &["rev-parse", "-q", "--verify", &format!("refs/heads/{target}^{{commit}}")]).is_err() {
+        if git(&repo, &["rev-parse", "-q", "--verify", &format!("refs/heads/{target}^{{commit}}")], &run).is_err() {
             return Err(format!(
                 "There's no branch {target} in {} to land on: tree_land moves a branch that's there, and never makes one.",
                 repo.display()
@@ -1128,12 +1159,13 @@ async fn hold_repos(factory: &Arc<Factory>, repos: &[PathBuf], target: &str, off
     if repos.is_empty() {
         return Err("This project's folders aren't in a git repository, so there's no landing to hold.".to_owned());
     }
+    let run = crate::programs::git(&factory.home).map_err(|why| format!("Claktory can't run git safely here: {why}"))?;
     let mut said = Vec::new();
     for repo in repos {
         let target = match target.trim() {
             "" => {
-                let found = repo.clone();
-                match tokio::task::spawn_blocking(move || super::main_branch(&found)).await.ok().flatten() {
+                let (found, run) = (repo.clone(), run.clone());
+                match tokio::task::spawn_blocking(move || super::main_branch(&found, &run)).await.ok().flatten() {
                     Some(main) => main,
                     None => continue,
                 }
@@ -1177,7 +1209,10 @@ pub(crate) async fn resume(factory: Weak<Factory>) {
             inner.config.agent(&entry.agent).and_then(|agent| crate::runner::checkout(&factory.home, &inner.config, agent))
         };
         if let Some(checkout) = checkout.filter(|_| factory.computers.there(&factory, &entry.agent).is_none()) {
-            let _ = tokio::task::spawn_blocking(move || super::abort_rebase(&checkout.tree)).await;
+            // As it was rebased: one that can't be contained now stays as
+            // it is, and its next landing says why.
+            let Ok(run) = crate::sandbox::git_for(&factory, &entry.agent) else { continue };
+            let _ = tokio::task::spawn_blocking(move || super::abort_rebase(&checkout.tree, &run)).await;
         }
     }
     if let Err(error) = factory.store.db().execute("UPDATE land_queue SET step = '', step_at = 0 WHERE step != ''", []) {

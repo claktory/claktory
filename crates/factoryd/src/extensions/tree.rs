@@ -175,7 +175,10 @@ pub(crate) fn section(home: &Home, agent: &str, source: &Path) -> String {
         );
     }
     let repo = checkout.repo.display();
-    let main = trees::main_branch(&checkout.repo);
+    // Outside any sandbox: symbolic-ref only reads, and SAFE_GIT leaves it
+    // nothing planted to run; a git that can't be trusted then reads it
+    // contained (`crate::programs`), or not at all.
+    let main = crate::programs::git(home).ok().and_then(|git| trees::main_branch(&checkout.repo, &git));
     let on = main.as_deref().map(|main| format!(", on {main}")).unwrap_or_default();
     let main = main.unwrap_or_else(|| "the main branch".to_owned());
     format!(

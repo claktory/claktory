@@ -499,6 +499,10 @@ pub(crate) async fn serve(connection: Connection, factory: Weak<Factory>) {
     let reading = Arc::new(tokio::sync::Semaphore::new(STREAMS_AT_ONCE));
     while let Ok((send, receive)) = connection.accept_bi().await {
         let Some(strong) = factory.upgrade() else { return };
+        if crate::feed::traffic(&strong).is_err() {
+            connection.close(crate::remote::REFUSED.into(), b"out of the organization");
+            return;
+        }
         if !strong.links.admits(&peer.hex()) {
             connection.close(crate::remote::REFUSED.into(), b"not trusted");
             return;
@@ -559,6 +563,7 @@ enum Stop {
 /// A stream being answered: each frame signed as an answer to the request
 /// that opened it, sealed for its number when the request named a seal.
 struct Streaming {
+    factory: Arc<Factory>,
     send: SendStream,
     stream: Stream,
     key: SigningKey,
@@ -590,6 +595,10 @@ impl Streaming {
                 body = self.stream.frames.recv() => body.ok_or(Stop::Ended),
                 _ = self.send.stopped() => Err(Stop::Stopped),
             };
+            // Out of the organization: it stops, sending nothing more.
+            if crate::feed::traffic(&self.factory).is_err() {
+                break;
+            }
             // One that ends here says so in a last frame of its own, so a cut
             // stream can't pass for an ended one.
             let body = match body {
@@ -681,7 +690,17 @@ async fn answer(factory: Arc<Factory>, peer: Key, mut send: SendStream, mut rece
                             Err(refusal) => Err(refusal),
                             Ok(place) => match streamed(factory.clone(), caller, signer, place, request.body).await {
                                 Err(refusal) => Err(refusal),
-                                Ok(stream) => return Ok(Some(Streaming { send, stream, key: key.clone(), me: me.clone(), id, seal })),
+                                Ok(stream) => {
+                                    return Ok(Some(Streaming {
+                                        factory: factory.clone(),
+                                        send,
+                                        stream,
+                                        key: key.clone(),
+                                        me: me.clone(),
+                                        id,
+                                        seal,
+                                    }));
+                                }
                             },
                         },
                     }
@@ -822,6 +841,7 @@ pub(crate) async fn call_as(
 /// Sends `frame` to the Claktory `to` on a stream of its own: the frame it
 /// answers with, unchecked.
 async fn exchange(factory: &Arc<Factory>, to: Key, relays: &[String], addresses: &[String], frame: &Frame) -> Result<Frame, CallError> {
+    in_organization(factory)?;
     let connection = crate::iroh_link::dial(factory, &to.hex(), ALPN, relays, addresses, PATIENCE)
         .await
         .map_err(|error| CallError::Unreachable(error.to_string()))?;
@@ -831,7 +851,11 @@ async fn exchange(factory: &Arc<Factory>, to: Key, relays: &[String], addresses:
         read_frame(&mut receive).await
     };
     let answered = tokio::time::timeout(PATIENCE, exchange).await.map_err(|_| CallError::Unreachable("it didn't answer".to_owned()))?;
-    answered.map_err(|error| CallError::Unreachable(error.to_string()))?.map_err(|_| CallError::BadAnswer)
+    let answer = answered.map_err(|error| CallError::Unreachable(error.to_string()))?.map_err(|_| CallError::BadAnswer)?;
+    // Taken only while still in: out since it was asked, the answer goes
+    // unread.
+    in_organization(factory)?;
+    Ok(answer)
 }
 
 /// Carries a device's own signed request (LinkRequest) to `target`, one of
@@ -886,6 +910,12 @@ pub(crate) fn carried(factory: &Factory, device_endpoint: &str, target: &str, fr
     Ok(Carried { device, target, frame, relays, addresses })
 }
 
+/// Nothing goes out while this Claktory is out of its organization
+/// (`crate::feed::traffic`): why, as a call's error.
+fn in_organization(factory: &Factory) -> Result<(), CallError> {
+    crate::feed::traffic(factory).map_err(|out| CallError::Unreachable(out.said(factory)))
+}
+
 /// Opens a stream to `to` and sends `frame` on it: what it answers on.
 pub(crate) async fn open_stream(
     factory: &Arc<Factory>,
@@ -894,6 +924,7 @@ pub(crate) async fn open_stream(
     addresses: &[String],
     frame: &Frame,
 ) -> Result<RecvStream, CallError> {
+    in_organization(factory)?;
     let connection = crate::iroh_link::dial(factory, &to.hex(), ALPN, relays, addresses, PATIENCE)
         .await
         .map_err(|error| CallError::Unreachable(error.to_string()))?;
@@ -903,7 +934,9 @@ pub(crate) async fn open_stream(
         Ok::<_, std::io::Error>(receive)
     };
     let opened = tokio::time::timeout(PATIENCE, opened).await.map_err(|_| CallError::Unreachable("it didn't answer".to_owned()))?;
-    opened.map_err(|error| CallError::Unreachable(error.to_string()))
+    let receive = opened.map_err(|error| CallError::Unreachable(error.to_string()))?;
+    in_organization(factory)?;
+    Ok(receive)
 }
 
 /// The next frame on a stream `open_stream` opened: None once it ends.

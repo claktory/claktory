@@ -14,7 +14,27 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
 # cdylib for the app (a native asset), rlib for its tests.
 crate-type = ["cdylib", "rlib"]
 
+# claktory-device (src/bin/claktory-device.rs), a paired device with no
+# screen: built only with `--features device-cli`, so the app never gets it
+# or what it needs.
+[[bin]]
+name = "claktory-device"
+required-features = ["device-cli"]
+
+[features]
+device-cli = ["dep:factory-protocol", "dep:prost", "dep:prost-reflect", "dep:protox", "dep:tokio-tungstenite", "dep:futures-util", "dep:libc"]
+
 [dependencies]
+# claktory-device's own (device-cli): the protocol's types, any request
+# from JSON and back through its descriptors, and the WebSocket the app's
+# protocol runs on through the tunnel.
+factory-protocol = { path = "../../crates/factory-protocol", optional = true }
+prost = { version = "0.14.6", optional = true }
+prost-reflect = { version = "0.16.5", features = ["serde"], optional = true }
+protox = { version = "0.10.0", optional = true }
+tokio-tungstenite = { version = "0.30.0", optional = true }
+futures-util = { version = "0.3.34", optional = true }
+libc = { version = "0.2", optional = true }
 flutter_rust_bridge = "=2.13.0"
 # Pinned: the backend uses the same iroh (docs: private-tunnel.md). Its
 # fast Apple datapath (sendmsg_x/recvmsg_x, private xnu calls looked up with
@@ -57,7 +77,7 @@ claktory-link = { path = "../../crates/claktory-link" }
 # Where an endpoint looks its Claktory up: n0's, none, or a pkarr relay of
 # its own (a pairing code's `l=`, an organization's link), signed.
 claktory-lookup = { path = "../../crates/claktory-lookup" }
-url = "2"
+url = "2.5.8"
 ed25519-dalek = "3"
 getrandom = "0.4"
 
@@ -112,6 +132,12 @@ n0-dns-resolver = { path = "vendor/n0-dns-resolver" }
 # no relay TLS handshake every ~22 s (n0-computer/iroh#4523) and a relay
 # health ping of at least 3 s. Drop it with the root Cargo.toml's.
 iroh = { path = "../../vendor/iroh" }
+# iroh-relay, Claktory's copy of 1.5.0, the backend's own
+# (../../vendor/README.md): each connection to an organization's relay says
+# whose the identity is in an Authorization header made from its key then
+# (src/link.rs). The vendored iroh above needs it. Drop it with the root
+# Cargo.toml's.
+iroh-relay = { path = "../../vendor/iroh-relay" }
 # noq-udp, Claktory's copy of 1.5.0, the backend's own (../../vendor/README.md,
 # #392): on Apple platforms an IPv4 source goes as IP_PKTINFO, which macOS
 # reads, so a Mac answers from the address it was reached at, not its

@@ -222,7 +222,12 @@ $Q person qa1 request CreateProject '{"name": "Site"}'          # any request, a
   and says which. Your own browser in Claktory Dev counts as signed in
   anywhere until its data is deleted, so a fresh Claktory Dev refuses until
   you use "Delete all browser data" once, and again each time you open your
-  browser there.
+  browser there. It also turns it away while its backend can read your own
+  Claktory's keys or change its settings (`~/.factory`): what Claktory Dev
+  reads or writes for its test person, it would read or write there. A
+  backend started from an agent's command while your own Claktory contains
+  them can't, so `scripts/dev.sh backend` run by an agent works; one you
+  started yourself in Terminal is refused.
 - **Never the real Claktory:** `dev` is found from factoryd's own rules for
   Claktory Dev (`~/.factory-dev`, port 7421), never from anything on the
   command line, and refused if that were ever the real Claktory's folder or

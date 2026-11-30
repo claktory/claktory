@@ -87,6 +87,37 @@ Finder inTranscript(Finder finder) =>
     find.descendant(of: find.byType(TranscriptView), matching: finder);
 
 void main() {
+  testWidgets('a conversation match opens the exact entry', (tester) async {
+    final harness = await showing(tester, [
+      Entry(
+        seq: Int64(7),
+        user: UserText(text: 'An earlier orchard plan.'),
+      ),
+      call(
+        'agents_search_conversation',
+        {'query': 'orchard'},
+        seq: 9,
+        output: 'One match.',
+        details: {
+          'target': {'kind': 'agent', 'id': 'builder'},
+          'matches': [
+            {'seq': 7, 'excerpt': 'An earlier orchard plan.'},
+          ],
+        },
+      ),
+    ]);
+    await tester.tap(find.text('Open match #7'));
+    await tester.pump();
+    expect(harness.backend.reveal.value, (agentId: 'builder', seq: 7));
+    expect(
+      harness.backend.sent
+          .lastWhere((m) => m.hasSelectAgent())
+          .selectAgent
+          .agentId,
+      'builder',
+    );
+  });
+
   group('agents_send', () {
     testWidgets('names the recipient, says it was sent, shows the message', (
       tester,
@@ -1554,9 +1585,10 @@ void main() {
 
   group('a failed call', () {
     // A call of each tool with a view, as an agent writes it. agents_send
-    // names only whom it's for (whether it went shows after), and bash has
-    // a view only once it's a background task, which a failed call isn't.
-    const exempt = {'agents_send', 'bash'};
+    // names only whom it's for (whether it went shows after), bash has a
+    // view only once it's a background task, and agents_search_conversation
+    // only with matches, which a failed call has neither of.
+    const exempt = {'agents_send', 'bash', 'agents_search_conversation'};
     const inputs = <String, Map<String, Object?>>{
       'propose_to_rivet': {'message': 'Add a tester'},
       'agents_suggest_talk': {

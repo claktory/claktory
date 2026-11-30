@@ -68,6 +68,7 @@ pub fn call(host: &mut impl Host, tool: &str, args: &str) -> Output {
         "org_admin" => admin(host, &args, &membership),
         "org_claktory" => claktory(host, &args, &membership),
         "org_agent_access" => agent_access(host, &args, &membership),
+        "org_chat_visitors" => chat_visitors(host),
         other => fail(format!("The org app has no tool \"{other}\".")),
     }
 }
@@ -286,6 +287,18 @@ fn admin(host: &mut impl Host, args: &Value, membership: &Membership) -> Output 
         Ok(if admin { doc::grant(body, &who, &gives, &place, &signed) } else { doc::ungrant(body, &who, &gives, &place) })
     });
     changed(if admin { "Made them an admin." } else { "They're no longer an admin." }, result)
+}
+
+/// The chat Claktory's grants built again: its visitors, exactly the
+/// admins. factoryd calls it when it lists the chat Claktory itself.
+fn chat_visitors(host: &mut impl Host) -> Output {
+    let chat = match edit::read(host, Topic::Directory, "*") {
+        Ok(directory) => crate::chat::place_in(&directory.body),
+        Err(error) => return fail(refusal(&error)),
+    };
+    let Some(chat) = chat else { return fail("The organization has no chat Claktory.") };
+    let result = edit::change(host, Topic::Grants, &chat, |body| Ok(body.clone()));
+    changed("The chat Claktory's visitors are the admins.", result)
 }
 
 fn agent_access(host: &mut impl Host, args: &Value, membership: &Membership) -> Output {

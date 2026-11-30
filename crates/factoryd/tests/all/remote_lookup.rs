@@ -18,20 +18,35 @@ const WAIT: Duration = Duration::from_secs(10);
 /// How long nothing has to arrive for it to count as never sent.
 const QUIET: Duration = Duration::from_secs(3);
 
-/// Each endpoint that connected to a relay, with the token it showed.
+/// A connection to a relay: the endpoint that made it, the token it
+/// showed and its whole Authorization header.
+#[derive(Debug)]
+struct Connected {
+    endpoint: EndpointId,
+    token: Option<String>,
+    authorization: Option<String>,
+}
+
+/// Each connection to a relay.
 #[derive(Debug, Default)]
-struct Heard(Mutex<Vec<(EndpointId, Option<String>)>>);
+struct Heard(Mutex<Vec<Connected>>);
 
 impl iroh_relay::server::AccessControl for Heard {
     async fn on_connect(&self, request: &iroh_relay::server::ClientRequest) -> iroh_relay::server::Access {
-        self.0.lock().unwrap().push((request.endpoint_id(), request.auth_token()));
+        let authorization = request.headers().get("authorization").and_then(|value| value.to_str().ok()).map(str::to_owned);
+        self.0.lock().unwrap().push(Connected { endpoint: request.endpoint_id(), token: request.auth_token(), authorization });
         iroh_relay::server::Access::Allow
     }
 }
 
 impl Heard {
     fn from(&self, endpoint: EndpointId) -> Vec<Option<String>> {
-        self.0.lock().unwrap().iter().filter(|(who, _)| *who == endpoint).map(|(_, token)| token.clone()).collect()
+        self.0.lock().unwrap().iter().filter(|heard| heard.endpoint == endpoint).map(|heard| heard.token.clone()).collect()
+    }
+
+    /// The Authorization headers `endpoint` sent, one per connection.
+    fn authorizations(&self, endpoint: EndpointId) -> Vec<Option<String>> {
+        self.0.lock().unwrap().iter().filter(|heard| heard.endpoint == endpoint).map(|heard| heard.authorization.clone()).collect()
     }
 }
 
@@ -40,6 +55,18 @@ async fn relay() -> (iroh::RelayUrl, Arc<Heard>, impl Sized) {
     let heard = Arc::new(Heard::default());
     let (_, url, server) = run_relay_server_with_access(false, heard.clone()).await.expect("a relay");
     (url, heard, server)
+}
+
+/// A relay on this machine over plain http, at its address
+/// (`http://127.0.0.1:<port>/`), and who reached it.
+async fn plain_relay() -> (String, Arc<Heard>, impl Sized) {
+    let heard = Arc::new(Heard::default());
+    let mut relay = iroh_relay::server::RelayConfig::new(std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)));
+    relay.access = heard.clone();
+    let mut config = iroh_relay::server::ServerConfig::default();
+    config.relay = Some(relay);
+    let server = iroh_relay::server::Server::spawn(config).await.expect("a relay");
+    (format!("http://{}/", server.http_addr().expect("bound")), heard, server)
 }
 
 /// Claktory's tunnel with `relays` as its default ones and `n0` in place of
@@ -143,6 +170,7 @@ async fn a_claktory_in_an_organization_is_reached_only_as_its_directory_says() {
     let (n0s, n0s_heard, _n0s) = relay().await;
     let (configured, configured_heard, _configured) = relay().await;
     let (orgs, orgs_heard, _orgs) = relay().await;
+    let (plain, plain_heard, _plain) = plain_relay().await;
     let n0 = Arc::new(DnsPkarrServer::run().await.expect("n0's stand-in"));
     let dir = temp_dir();
     std::fs::create_dir_all(dir.join("home")).expect("home");
@@ -174,6 +202,28 @@ async fn a_claktory_in_an_organization_is_reached_only_as_its_directory_says() {
 
     assert!(n0.on_endpoint(&backend, QUIET).await.is_err(), "never published to n0's");
     assert!(orgs_heard.from(backend).iter().all(Option::is_none), "no relay token to the organization's relays");
+    // It says whose it is at each connection (06 §C, S-1b): a statement its
+    // endpoint key signed for this relay's URL as the directory names it,
+    // and the organization's key, made just now.
+    let org = factoryd::feed::membership(&factory).expect("in the organization").org;
+    let endpoint = claktory_link::Key(*backend.as_bytes());
+    let said_to = |heard: &Heard, relay: &str| {
+        let statements = heard.authorizations(backend);
+        for said in &statements {
+            let said = said.as_deref().expect("a statement at each connection");
+            let statement = claktory_link::door::verify_member_statement(said, relay, &endpoint).expect("it holds");
+            assert_eq!(statement.org, org);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("now").as_secs();
+            assert!(now.abs_diff(statement.time) < 60, "made at the connection: {} against {now}", statement.time);
+        }
+        assert!(!statements.is_empty());
+    };
+    said_to(&orgs_heard, &orgs.to_string());
+    // Passes that find nothing changed give the tunnel nothing: the same
+    // statement's config is the same config, so its relays aren't redialed.
+    let inserted = factory.tunnel_relays_inserted();
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    assert_eq!(factory.tunnel_relays_inserted(), inserted, "three passes with nothing changed");
     for (relay, heard) in [("Claktory's", &claktorys_heard), ("n0's", &n0s_heard), ("config.json's", &configured_heard)] {
         assert!(heard.from(backend).is_empty(), "never dialed {relay} relay");
     }
@@ -181,6 +231,23 @@ async fn a_claktory_in_an_organization_is_reached_only_as_its_directory_says() {
     // Its lookup is the organization's to set.
     let answer = client.request(set_lookup(Kind::N0(true))).await;
     assert!(matches!(&answer.body, Body::Error(_)), "{:?}", answer.body);
+
+    // A relay in the clear only on this machine, by its address; never one
+    // by a name, on another machine, or at a URL naming a user.
+    let port = plain.trim_end_matches('/').rsplit(':').next().expect("port").to_owned();
+    let dropped = [
+        format!("http://localhost:{port}/"),
+        format!("http://user@127.0.0.1:{port}/"),
+        format!("http://[::ffff:127.0.0.1]:{port}/"),
+        "http://10.0.0.4/".to_owned(),
+        "http://0.0.0.0/".to_owned(),
+    ];
+    let relays: Vec<String> = std::iter::once(plain.clone()).chain(dropped).collect();
+    let directory = serde_json::json!({"places": [], "relays": relays, "lookup": own.url.to_string()});
+    factoryd::feed::publish(&factory, "directory", Scope::Everyone, directory).expect("published");
+    until(|| (factory.tunnel_relays_for_tests() == [plain.clone()]).then_some(())).await;
+    until(|| (!plain_heard.from(backend).is_empty()).then_some(())).await;
+    said_to(&plain_heard, &plain);
 
     // A directory without a lookup: none at all, never n0's.
     let directory = serde_json::json!({"places": [], "relays": [orgs.to_string()]});

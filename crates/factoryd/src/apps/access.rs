@@ -53,7 +53,8 @@ CREATE TABLE app_access_proposals (
     card BLOB NOT NULL,
     digest TEXT NOT NULL,
     -- pending, granted, declined, failed, or cleared (/clear closed it
-    -- unseen; shown as declined)
+    -- unseen, or a newer one for the same app replaced it; shown as
+    -- declined)
     state TEXT NOT NULL,
     created INTEGER NOT NULL,
     decided INTEGER,
@@ -341,11 +342,15 @@ pub(crate) async fn set_access(factory: &Arc<Factory>, rivet: &str, args: SetArg
         }
     }
     let app = factory.lock().config.apps.iter().find(|installed| installed.id == app.id).cloned().unwrap_or(app);
-    let card = file(factory, rivet, &app, &manifest, &widen, &reason, &rules)?;
+    let (card, replaced) = file(factory, rivet, &app, &manifest, &widen, &reason, &rules)?;
     text.push_str(&format!(
         "What it gives needs {person}'s approval, so it's in a request in your conversation: {} You'll be told what they decide.",
         rules.join(" ")
     ));
+    if replaced > 0 {
+        let which = if replaced == 1 { "request" } else { "requests" };
+        text.push_str(&format!(" It replaces your earlier {which} for {}, which no longer waits and won't be answered.", manifest.name));
+    }
     details["app_access"] = json!(STANDARD.encode(card.encode_to_vec()));
     Ok(ToolResult::text(text, details))
 }
@@ -589,7 +594,9 @@ fn card_rules(factory: &Factory, manifest: &super::bundle::Manifest, widen: &Acc
 
 /// Keeps a card for the person to approve `widen` (Rivet's apps_set_access
 /// when a rule needs them): the sources it would add, and each agent with
-/// the scopes and events it would have.
+/// the scopes and events it would have. It replaces any of Rivet's still
+/// waiting for the same app, which close as withdrawn (`Closed::Replaced`):
+/// the card and how many it replaced.
 fn file(
     factory: &Arc<Factory>,
     rivet: &str,
@@ -598,7 +605,7 @@ fn file(
     widen: &Access,
     reason: &str,
     rules: &[String],
-) -> Result<v1::AppAccessProposal, String> {
+) -> Result<(v1::AppAccessProposal, usize), String> {
     let sources: Vec<v1::AppDataSource> = widen.sources.keys().filter_map(|id| super::data::offer(factory, manifest, id)).collect();
     let mut agents: Vec<v1::AppGrant> = Vec::new();
     let mut incarnations = std::collections::BTreeMap::new();
@@ -629,14 +636,31 @@ fn file(
     };
     card.digest = digest(&card, &app.version, &app.key, &incarnations);
     let db = factory.store.db();
+    // Those for this app don't count: this one takes their place.
     let waiting: i64 = db
-        .query_row("SELECT COUNT(*) FROM app_access_proposals WHERE agent = ?1 AND state = 'pending'", [rivet], |row| row.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM app_access_proposals WHERE agent = ?1 AND state = 'pending' AND app != ?2",
+            params![rivet, app.id],
+            |row| row.get(0),
+        )
         .map_err(|error| error.to_string())?;
     if waiting >= MAX_PENDING {
         return Err(format!(
             "{waiting} of your requests already wait for the person. Wait for them to decide before asking for more; what it takes away was applied."
         ));
     }
+    let replaced: Vec<String> = crate::store::query(
+        &db,
+        "SELECT id FROM app_access_proposals WHERE agent = ?1 AND app = ?2 AND state = 'pending'",
+        params![rivet, app.id],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())?;
+    db.execute(
+        "UPDATE app_access_proposals SET state = 'cleared', decided = ?3, closed = ?4 WHERE agent = ?1 AND app = ?2 AND state = 'pending'",
+        params![rivet, app.id, now_ms(), crate::extensions::ask::Closed::Replaced.as_str()],
+    )
+    .map_err(|error| format!("Couldn't replace the earlier request: {error}"))?;
     db.execute(
         &format!("INSERT INTO app_access_proposals ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, NULL, '', '', 0)"),
         params![
@@ -652,7 +676,14 @@ fn file(
         ],
     )
     .map_err(|error| format!("Couldn't keep the request: {error}"))?;
-    Ok(card)
+    drop(db);
+    // Shown closed where they were asked, and gone from Needs you.
+    for id in &replaced {
+        if let Some(row) = row(&factory.store, id) {
+            reshow(factory, &row);
+        }
+    }
+    Ok((card, replaced.len()))
 }
 
 /// apps_list: the installed apps (or one), as Claktory judges them: what
@@ -970,11 +1001,12 @@ pub(crate) fn pending_of(store: &Store, agent: &str) -> bool {
 }
 
 /// Rivet's conversation was cleared: its waiting proposals can't be seen
-/// any more, so they close as 'cleared' (shown as declined), without
+/// any more, so they close as 'cleared' (shown as declined; Needs
+/// you's history lists them withdrawn, saying why from `closed`), without
 /// telling it.
 pub(crate) fn cleared(store: &Store, agent: &str) -> rusqlite::Result<()> {
     store.db().execute(
-        "UPDATE app_access_proposals SET state = 'cleared', decided = ?2 WHERE agent = ?1 AND state = 'pending'",
+        "UPDATE app_access_proposals SET state = 'cleared', decided = ?2, closed = 'cleared' WHERE agent = ?1 AND state = 'pending'",
         params![agent, now_ms()],
     )?;
     Ok(())
@@ -984,7 +1016,7 @@ pub(crate) fn cleared(store: &Store, agent: &str) -> rusqlite::Result<()> {
 /// proposals made since then close as /clear's do.
 pub(crate) fn cleared_since(store: &Store, agent: &str, since: i64) -> rusqlite::Result<()> {
     store.db().execute(
-        "UPDATE app_access_proposals SET state = 'cleared', decided = ?3 WHERE agent = ?1 AND state = 'pending' AND created >= ?2",
+        "UPDATE app_access_proposals SET state = 'cleared', decided = ?3, closed = 'went_back' WHERE agent = ?1 AND state = 'pending' AND created >= ?2",
         params![agent, since, now_ms()],
     )?;
     Ok(())

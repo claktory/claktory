@@ -1,7 +1,9 @@
 // Pages' title bars at an iPad's largest text in a narrow window: What's
 // new, Usage and Marketplace cut their titles short
 // rather than spill past the window, Done kept at the end.
+import 'package:factory_app/ipad/workbench.dart';
 import 'package:factory_app/scope.dart' show AppPage;
+import 'package:factory_app/shell.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -23,8 +25,17 @@ void main() {
         asIPad();
         tester.platformDispatcher.textScaleFactorTestValue = TextFactor.ax5;
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final focus = WorkbenchFocus();
+        addTearDown(focus.dispose);
         final harness = Harness(messaging.workspace());
-        await harness.show(tester, size: Size(width, 1000));
+        await harness.show(
+          tester,
+          size: Size(width, 1000),
+          home: WorkbenchScope(
+            focus: focus,
+            child: const Shell(rail: SizedBox(width: 56)),
+          ),
+        );
         harness.page.value = page;
         await pumpFrames(tester);
         expect(tester.takeException(), isNull);

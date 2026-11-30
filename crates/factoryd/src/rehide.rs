@@ -270,8 +270,8 @@ async fn conversation(factory: &Factory, id: &str) -> Done {
     let held = factory.lock().agents.get(id).is_some_and(|runtime| runtime.transcript.is_some());
     let hide = factory.redaction_for(id).current();
     let started = std::time::Instant::now();
-    let (files, hiding) = (dir.clone(), hide.clone());
-    match tokio::task::spawn_blocking(move || crate::transcript::rewrite(&files, &hiding, !held)).await {
+    let (files, hiding, seals) = (dir.clone(), hide.clone(), factory.seals.clone());
+    match tokio::task::spawn_blocking(move || crate::transcript::rewrite(&files, &hiding, !held, &seals)).await {
         Ok(Ok(changed)) => {
             if changed > 0 {
                 tracing::info!(agent = %id, changed, took = ?started.elapsed(), "hid values the vault gained in a conversation's files");

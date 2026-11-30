@@ -47,7 +47,11 @@ static MANIFEST: Manifest = Manifest {
 
 const PROMPT: &str = "## Tasks
 
-Background tasks (bash with run_in_background) run until they end or are stopped, even across restarts. tasks_list shows your running ones, one line each (`all`: recently finished ones too); tasks_stop stops one, and you get the usual event when it ends. Stop servers and watchers once you no longer need them.
+Background tasks (bash with run_in_background) run until they end or are stopped, even across restarts. tasks_list shows your running ones, one line each (`all`: recently finished ones too), and where a heavy job waits for a build slot; tasks_stop stops one, and you get the usual event when it ends. Stop servers and watchers once you no longer need them.
+";
+
+/// For an agent that leads others: it can move their waiting heavy jobs.
+const LEADS: &str = "As a lead, you can move a heavy job of an agent you lead to the front of the queue for build slots with tasks_prioritize (`task`, `agent`), instead of asking others to wait.
 ";
 
 const SEE_ALL: &str = "You can see and stop every agent's tasks: `agent` (an id, or \"*\" for everyone) in tasks_list, and `agent` in tasks_stop. The owner of a task you stop is told who stopped it.
@@ -69,8 +73,14 @@ impl Extension for Tasks {
         &MANIFEST
     }
 
-    fn prompt(&self, _factory: &Factory, _inner: &Inner, agent: &AgentConfig) -> Vec<PromptSection> {
-        let text = if sees_all(agent) { format!("{PROMPT}{SEE_ALL}") } else { PROMPT.to_owned() };
+    fn prompt(&self, _factory: &Factory, inner: &Inner, agent: &AgentConfig) -> Vec<PromptSection> {
+        let mut text = PROMPT.to_owned();
+        if sees_all(agent) {
+            text.push_str(SEE_ALL);
+        }
+        if leads_any(&inner.config, agent) {
+            text.push_str(LEADS);
+        }
         vec![PromptSection::static_text(text)]
     }
 
@@ -87,9 +97,16 @@ impl Extension for Tasks {
             "properties": {"task": {"type": "string"}, "agent": {"type": "string"}},
             "additionalProperties": false,
         });
+        let prioritize = json!({
+            "type": "object",
+            "required": ["task", "agent"],
+            "properties": {"task": {"type": "string"}, "agent": {"type": "string"}},
+            "additionalProperties": false,
+        });
         vec![
             factory_tool(factory, agent, "tasks_list", "List tasks", LIST, list, run_list),
             factory_tool(factory, agent, "tasks_stop", "Stop task", STOP, stop, run_stop),
+            factory_tool(factory, agent, "tasks_prioritize", "Move task to the front", PRIORITIZE, prioritize, run_prioritize),
         ]
     }
 
@@ -105,7 +122,8 @@ impl Extension for Tasks {
         };
         let tasks = tasks
             .into_iter()
-            .map(|task| v1::BackgroundTask {
+            .map(|task| (waiting(factory, &task), task))
+            .map(|(waiting, task)| v1::BackgroundTask {
                 // The log on disk holds whatever the command printed. One
                 // on another computer is that computer's: never read here.
                 log_tail: match crate::computers::calls::runs_there(factory, &task.agent, &task.task) {
@@ -118,8 +136,9 @@ impl Extension for Tasks {
                 started: task.started,
                 ended: task.ended.unwrap_or_default(),
                 running: task.ended.is_none(),
-                status: task.status.unwrap_or_default(),
+                status: waiting.map(waiting_text).or(task.status).unwrap_or_default(),
                 log_path: task.log,
+                waiting_place: waiting.map_or(0, |place| u32::try_from(place).unwrap_or(u32::MAX)),
             })
             .collect();
         Some(v1::ExtensionView {
@@ -135,7 +154,8 @@ impl Extension for Tasks {
 /// cut; empty when it can't be read.
 fn log_tail(redactor: &factory_agent::Redactor, path: &str) -> String {
     let read = || -> std::io::Result<(Vec<u8>, bool)> {
-        let mut file = std::fs::File::open(path)?;
+        let path = std::path::Path::new(path);
+        let mut file = factory_agent::tools::task_logs::own_folder_of(path).open(path, factory_agent::own_files::How::Read)?;
         let length = file.seek(SeekFrom::End(0))?;
         let from = length.saturating_sub(TAIL_BYTES);
         file.seek(SeekFrom::Start(from))?;
@@ -178,6 +198,7 @@ pub(crate) fn refresh_view(factory: &Factory) {
 
 const LIST: &str = "Background tasks, one line each: your running ones; all: recently finished ones too. agent: another agent's id, or \"*\" for everyone's, if you can see all tasks.";
 const STOP: &str = "Stop a background task (its whole process group), e.g. task: \"task-3\". agent: whose, if not yours and you can see all tasks. You get the usual event when it ends.";
+const PRIORITIZE: &str = "Move a heavy job waiting for a build slot to the front of the queue, so it starts next: task, e.g. \"task-3\", and agent, whose (an agent you lead). Only a lead or the person can.";
 
 #[derive(Deserialize)]
 struct ListArgs {
@@ -203,6 +224,9 @@ fn run_list(factory: &Factory, asker: &str, args: serde_json::Value) -> Result<T
             if let Some(status) = &task.status {
                 shown["status"] = json!(status);
             }
+            if let Some(place) = waiting(factory, task) {
+                shown["waiting_place"] = json!(place);
+            }
             shown
         })
         .collect();
@@ -215,7 +239,30 @@ fn run_list(factory: &Factory, asker: &str, args: serde_json::Value) -> Result<T
         };
         return Ok(ToolResult::text(said, details));
     }
-    Ok(ToolResult::text(tasks.iter().map(|task| line(&redactor(task), task, now)).collect::<Vec<_>>().join("\n"), details))
+    Ok(ToolResult::text(tasks.iter().map(|task| line(&redactor(task), task, waiting(factory, task), now)).collect::<Vec<_>>().join("\n"), details))
+}
+
+/// Where a task of this computer's waits for a build slot (1 for the
+/// next), while it does.
+fn waiting(factory: &Factory, task: &TaskRow) -> Option<usize> {
+    (task.ended.is_none() && task.pid == 0).then(|| factory.heavy.place(&task.agent, &task.task)).flatten()
+}
+
+/// "waiting for a build slot (2nd in line)".
+fn waiting_text(place: usize) -> String {
+    let suffix = match (place % 10, place % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("waiting for a build slot ({place}{suffix} in line)")
+}
+
+/// Whether `agent` leads any other agent.
+fn leads_any(config: &Config, agent: &AgentConfig) -> bool {
+    config.agents.iter().any(|other| config.leads(agent, other))
 }
 
 /// Whose tasks `asker` asks about: Some(agent), or None for everyone's.
@@ -249,10 +296,12 @@ fn listed(factory: &Factory, agent: Option<&str>, all: bool, now: i64) -> Result
     Ok(tasks)
 }
 
-/// "task-3 builder: npm run dev — running 26h", or "— exit 0 after 4m".
-fn line(redactor: &factory_agent::Redactor, task: &TaskRow, now: i64) -> String {
-    let state = match (&task.status, task.ended) {
-        (Some(status), Some(ended)) => format!("{status} after {}", span(ended - task.started)),
+/// "task-3 builder: npm run dev — running 26h", "— exit 0 after 4m", or
+/// "— waiting for a build slot (2nd in line) for 3m".
+fn line(redactor: &factory_agent::Redactor, task: &TaskRow, waiting: Option<usize>, now: i64) -> String {
+    let state = match (&task.status, task.ended, waiting) {
+        (Some(status), Some(ended), _) => format!("{status} after {}", span(ended - task.started)),
+        (_, None, Some(place)) => format!("{} for {}", waiting_text(place), span(now - task.started)),
         _ => format!("running {}", span(now - task.started)),
     };
     format!("{} {}: {} — {state}", task.task, task.agent, short(redactor, &task.command))
@@ -313,9 +362,49 @@ pub(crate) fn stop(factory: &Factory, agent: &str, task: &str, by: &str) -> Resu
         factory.lock().stopping.insert((agent.to_owned(), task.to_owned()), by.to_owned());
         return Ok(());
     }
+    // A heavy job still waiting for its slot leaves the queue and never
+    // runs; one about to start can be stopped once it has.
+    if found.pid == 0 {
+        factory.lock().stopping.insert((agent.to_owned(), task.to_owned()), by.to_owned());
+        if !factory.heavy.cancel(agent, task) {
+            factory.lock().stopping.remove(&(agent.to_owned(), task.to_owned()));
+            return Err(format!("{agent}'s {task} is starting now; stop it again in a moment."));
+        }
+        return Ok(());
+    }
     factory.lock().stopping.insert((agent.to_owned(), task.to_owned()), by.to_owned());
     factory_agent::tools::bash::stop_group(found.pid);
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct PrioritizeArgs {
+    task: String,
+    agent: String,
+}
+
+fn run_prioritize(factory: &Factory, asker: &str, args: serde_json::Value) -> Result<ToolResult, String> {
+    let args: PrioritizeArgs = serde_json::from_value(args).map_err(|error| error.to_string())?;
+    let task = args.task.trim();
+    let owner = {
+        let inner = factory.lock();
+        let me = super::caller(&inner.config, asker)?;
+        let owner = find_agent(&inner.config, args.agent.trim())?;
+        if !inner.config.leads(me, owner) {
+            return Err(format!(
+                "Only {}'s lead or {} can move its heavy jobs to the front of the queue.",
+                owner.name,
+                inner.config.person()
+            ));
+        }
+        (owner.id.clone(), owner.name.clone())
+    };
+    if !factory.heavy.prioritize(&owner.0, task) {
+        return Err(format!("{}'s {task} isn't waiting for a build slot.", owner.1));
+    }
+    refresh_view(factory);
+    let said = format!("Moved {}'s {task} to the front of the queue for build slots: it starts next.", owner.1);
+    Ok(ToolResult::text(said, json!({"task": task, "agent": owner.0})))
 }
 
 /// Tells admin agents of tasks that have run long, once each, for as long
@@ -478,9 +567,10 @@ mod tests {
             status: None,
         };
         let redactor = factory_agent::Redactor::default();
-        assert_eq!(line(&redactor, &task, 26 * 3_600_000), "task-3 builder: npm run dev… — running 26h");
+        assert_eq!(line(&redactor, &task, None, 26 * 3_600_000), "task-3 builder: npm run dev… — running 26h");
+        assert_eq!(line(&redactor, &task, Some(2), 3 * 60_000), "task-3 builder: npm run dev… — waiting for a build slot (2nd in line) for 3m");
         let done = TaskRow { ended: Some(4 * 60_000), status: Some("exit 0".into()), command: "cargo test".into(), ..task };
-        assert_eq!(line(&redactor, &done, 0), "task-3 builder: cargo test — exit 0 after 4m");
+        assert_eq!(line(&redactor, &done, None, 0), "task-3 builder: cargo test — exit 0 after 4m");
     }
 
     #[test]

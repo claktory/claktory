@@ -176,10 +176,10 @@ String roomProblemText(RoomRefusal refusal) => switch (refusal.code) {
   _ => "Couldn't do that. Try again in a moment.",
 };
 
-/// The host can't be reached: "Can't reach Acme's messages. Trying
+/// The host can't be reached: "Can't reach Acme's groups. Trying
 /// again…".
 String unreachableText(Rooms rooms) => switch (rooms.org) {
-  final org? => "Can't reach $org's messages. Trying again…",
+  final org? => "Can't reach $org's groups. Trying again…",
   null => "Can't reach your groups. Trying again…",
 };
 

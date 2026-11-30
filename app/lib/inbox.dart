@@ -25,7 +25,16 @@ import 'account_join.dart'
         joinWords,
         joinsWaiting,
         watchJoins;
+import 'account_page_approval.dart'
+    show
+        AccountPageCard,
+        PageRequestWatch,
+        pageRequestLine,
+        pageRequestTitle,
+        pageRequestsWaiting,
+        watchPageRequests;
 import 'app_access_card.dart' show AppAccessCard, appAccessSummary;
+import 'org/create_card.dart' show OrgCreateCard, orgCreateSummary;
 import 'computer_request_card.dart'
     show ComputerRequestCard, computerRequestSummary;
 import 'provider_request_card.dart'
@@ -74,6 +83,13 @@ import 'held_answers.dart';
 import 'needs_you_focus.dart' show focusUrgent, heldCopy, openFocusMode;
 import 'needs_you_hold.dart';
 import 'needs_you_history.dart' show NeedsYouHistoryList, NeedsYouTabs;
+import 'org_request_card.dart'
+    show
+        OrgRequestCard,
+        orgNameOf,
+        orgRequestGlyph,
+        orgRequestOf,
+        orgRequestTitle;
 import 'pairing.dart' show AllowDeviceCard, deviceCallingItself;
 import 'pairing_card.dart' show DevicePairingCard;
 import 'pipe_start.dart' show PipeStartCard, pipeStartSummary;
@@ -196,6 +212,12 @@ enum NeedsYouKind {
   /// (account_join.dart) and has Decline and Approve.
   join,
 
+  /// Something done on the account page (claktory.com/account) waits for
+  /// a device's approval (ClaktoryAccount.page_approvals_waiting): its card
+  /// fetches the request from the account service
+  /// (account_page_approval.dart) and has Don't allow and the action.
+  accountPage,
+
   /// An alert an agent (or Claktory) sent, kept until the person reads it
   /// (Workspace.alerts; Lucy's needs-you-cards.md §3.9): nothing to
   /// decide, so a light row of its own (needs_you_alerts.dart).
@@ -204,6 +226,11 @@ enum NeedsYouKind {
   /// Three or more alerts from one agent (or Claktory), none urgent,
   /// folded into one row ([alertFoldAt]).
   alertGroup,
+
+  /// The org Claktory's request to its admin (Workspace.org_requests): a
+  /// device waiting, one signed in with another Google account, the door's
+  /// notice, or someone who joined (org_request_card.dart).
+  orgRequest,
 }
 
 /// One thing that waits for the person's answer.
@@ -392,9 +419,31 @@ class NeedsYouItem {
       seq = 0,
       conversationId = '';
 
+  /// The request's id is its [sessionId].
+  const NeedsYouItem.accountPage(this.sessionId)
+    : kind = NeedsYouKind.accountPage,
+      agentId = '',
+      chatId = '',
+      pipeId = '',
+      providerId = '',
+      accountId = '',
+      seq = 0,
+      conversationId = '';
+
   /// The waiting device's id is its [sessionId].
   const NeedsYouItem.device(this.sessionId)
     : kind = NeedsYouKind.device,
+      agentId = '',
+      chatId = '',
+      pipeId = '',
+      providerId = '',
+      accountId = '',
+      seq = 0,
+      conversationId = '';
+
+  /// The org request's id is its [sessionId].
+  const NeedsYouItem.orgRequest(this.sessionId)
+    : kind = NeedsYouKind.orgRequest,
       agentId = '',
       chatId = '',
       pipeId = '',
@@ -452,8 +501,10 @@ class NeedsYouItem {
     NeedsYouKind.macBrowserOffer => 'macBrowserOffer',
     NeedsYouKind.protectedPlace => 'protected:$sessionId',
     NeedsYouKind.join => 'join:$sessionId',
+    NeedsYouKind.accountPage => 'accountPage:$sessionId',
     NeedsYouKind.alert => 'alert:$sessionId',
     NeedsYouKind.alertGroup => 'alerts:$agentId',
+    NeedsYouKind.orgRequest => 'org:$sessionId',
   };
 
   /// An alert, or a fold of them: a row of its own, read rather than
@@ -544,6 +595,10 @@ List<NeedsYouItem> _allNeedsYouItems(Workspace workspace) {
     // A computer asking to join the account: the Claktory only rings the
     // bell; the request itself comes from the account service.
     for (final id in joinsWaiting(workspace)) NeedsYouItem.join(id),
+    // Something on the account page waiting for a device's approval: the
+    // same, the request from the account service.
+    for (final request in pageRequestsWaiting(workspace))
+      NeedsYouItem.accountPage(request.id),
     // Also floating over the window on every device (MoveGate).
     if (workspace.hasMove() && moveStatusOf(workspace.move).awaitsPerson)
       const NeedsYouItem.move(),
@@ -571,6 +626,9 @@ List<NeedsYouItem> _allNeedsYouItems(Workspace workspace) {
     // Devices waiting to be allowed, one item each.
     for (final device in workspace.remote.pendingDevices)
       NeedsYouItem.device(device.deviceId),
+    // The org Claktory's requests to its admin, one item each.
+    for (final request in workspace.orgRequests)
+      NeedsYouItem.orgRequest(request.id),
     // Alerts, urgent ones first: urgent ones alone, the rest folded by who
     // sent them from three on (§3.9). Where each goes in a list is the
     // list's (urgent above the cards, the rest under them).
@@ -719,6 +777,8 @@ int claktoryItemSince(
   NeedsYouKind.backendService => workspace.backendService.byHandSinceMs.toInt(),
   NeedsYouKind.protectedPlace =>
     protectedPlaceAt(workspace, item.sessionId)?.needsYouSinceMs.toInt() ?? 0,
+  NeedsYouKind.orgRequest =>
+    orgRequestOf(workspace, item.sessionId)?.sinceMs.toInt() ?? 0,
   _ => 0,
 };
 
@@ -736,6 +796,16 @@ int needsYouCount(Workspace workspace) =>
 String needsYouLabel(int count) => count == 1
     ? 'Something is waiting for your answer'
     : '$count things are waiting for your answer';
+
+/// Needs you on History, what the person already decided: the sidebar's
+/// row with nothing waiting, and Search's History. A Needs you already
+/// showing switches to it where it is.
+void openNeedsYouHistory(BuildContext context) {
+  AppScope.of(context).needsYouHistoryNow.value = true;
+  if (!AppScope.pageShown(context, AppPage.inbox)) {
+    AppScope.openPage(context, AppPage.inbox);
+  }
+}
 
 /// The Needs you page: on a Mac a pane beside the conversation (or the
 /// agent view's place, with no agent), on a phone a page of its own.
@@ -758,23 +828,46 @@ class _InboxViewState extends State<InboxView> {
 
   @override
   void dispose() {
+    _following?.needsYouHistoryNow.removeListener(_toHistory);
     _refresh.dispose();
     super.dispose();
   }
 
-  /// Whether it shows History, what the person already decided, in place
-  /// of what waits. Each opening starts at what waits, unless the person
-  /// just opened a History row (Backend.needsYouHistoryNext).
   /// The phone's title, where VoiceOver goes once the last request is
   /// answered.
   final _title = GlobalKey();
 
+  /// Whether it shows History, what the person already decided, in place
+  /// of what waits. Each opening starts at what waits, unless the person
+  /// just opened a History row (Backend.needsYouHistoryNext) or asked for
+  /// History ([openNeedsYouHistory]).
   late var _history = () {
     final backend = AppScope.of(context);
-    final next = backend.needsYouHistoryNext;
+    final next =
+        backend.needsYouHistoryNext || backend.needsYouHistoryNow.value;
     backend.needsYouHistoryNext = false;
+    backend.needsYouHistoryNow.value = false;
     return next;
   }();
+
+  /// The Claktory whose [Backend.needsYouHistoryNow] it follows.
+  Backend? _following;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final backend = AppScope.of(context);
+    if (backend == _following) return;
+    _following?.needsYouHistoryNow.removeListener(_toHistory);
+    _following = backend..needsYouHistoryNow.addListener(_toHistory);
+  }
+
+  void _toHistory() {
+    final asked = _following?.needsYouHistoryNow;
+    if (asked == null || !asked.value) return;
+    asked.value = false;
+    setState(() => _history = true);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1041,6 +1134,7 @@ class _NeedsYouListState extends State<NeedsYouList> {
 
   /// The joins of this Claktory's account, once listened to.
   JoinWatch? _joins;
+  PageRequestWatch? _pageRequests;
 
   /// The alert row just opened from its notification, standing out a
   /// moment ([NeedsYouEntries.revealAlert]).
@@ -1212,6 +1306,8 @@ class _NeedsYouListState extends State<NeedsYouList> {
       _store.revealAlert.addListener(_reveal);
       // A computer asking to join: fetched for its row, counting down.
       _joins = watchJoins(context, _backend)..addListener(_rebuild);
+      _pageRequests = watchPageRequests(context, _backend)
+        ..addListener(_rebuild);
       setState(() {});
       _reveal();
     });
@@ -1234,6 +1330,7 @@ class _NeedsYouListState extends State<NeedsYouList> {
     final runs = _runs;
     WidgetsBinding.instance.addPostFrameCallback((_) => runs.clear());
     _joins?.removeListener(_rebuild);
+    _pageRequests?.removeListener(_rebuild);
     for (final key in _kept.keys) {
       _store.release(key);
     }
@@ -1945,7 +2042,7 @@ class _NeedsYouListState extends State<NeedsYouList> {
       if (unasked)
         headed(
           'unasked-heading',
-          const UnaskedFold(),
+          UnaskedFold(open: nothingWaits),
           _shown.isEmpty && urgent.isEmpty && !nothingWaits,
         ),
       if (lateAlerts.isNotEmpty) ...[
@@ -2107,7 +2204,7 @@ class _NeedsYouListState extends State<NeedsYouList> {
         // Over once no one waits: its answer is that they carry on.
         NeedsYouKind.providerWait => false,
         // Answered here: how it ended stays on its card.
-        NeedsYouKind.device => true,
+        NeedsYouKind.device || NeedsYouKind.orgRequest => true,
         // Answered here: it stays, saying what the Mac does now.
         NeedsYouKind.keepAwake => workspace.keepAwake.available,
         // Restored: the backend that comes back runs as installed.
@@ -2121,7 +2218,7 @@ class _NeedsYouListState extends State<NeedsYouList> {
         NeedsYouKind.protectedPlace => true,
         // Answered here or elsewhere, or out of time: it stays, saying how
         // it ended.
-        NeedsYouKind.join => true,
+        NeedsYouKind.join || NeedsYouKind.accountPage => true,
         // Read here: it stays, marked Read.
         NeedsYouKind.alert || NeedsYouKind.alertGroup => true,
         _ => workspace.pipes.any((pipe) => pipe.id == item.pipeId),
@@ -2188,6 +2285,8 @@ class _Bubble extends StatelessWidget with _ItemParts {
     // title keeps only its time left.
     final what = open && item.kind == NeedsYouKind.join
         ? joinOpenLine(backend, item.sessionId)
+        : open && item.kind == NeedsYouKind.accountPage
+        ? ''
         : said;
     final named = needsYouWho(workspace, item, who);
     final large = largeText(context);
@@ -2277,7 +2376,7 @@ class _Bubble extends StatelessWidget with _ItemParts {
             ExcludeSemantics(
               child: Button(
                 key: const ValueKey('needs-you-act'),
-                label: needsYouActionLabel(item),
+                label: needsYouActionLabel(item, workspace),
                 filled: true,
                 onPressed: () => actOnNeedsYouItem(context, item),
               ),
@@ -2420,10 +2519,23 @@ class _Bubble extends StatelessWidget with _ItemParts {
                               )
                             : item.kind == NeedsYouKind.protectedPlace ||
                                   item.kind == NeedsYouKind.join ||
-                                  item.kind == NeedsYouKind.macBrowserOffer
+                                  item.kind == NeedsYouKind.accountPage ||
+                                  item.kind == NeedsYouKind.macBrowserOffer ||
+                                  item.kind == NeedsYouKind.orgRequest
                             ? ExtensionGlyph(
                                 icon: switch (item.kind) {
                                   NeedsYouKind.join => 'server',
+                                  NeedsYouKind.accountPage => 'shield-alert',
+                                  NeedsYouKind.orgRequest =>
+                                    switch (orgRequestOf(
+                                      workspace,
+                                      item.sessionId,
+                                    )) {
+                                      final request? => orgRequestGlyph(
+                                        request,
+                                      ),
+                                      null => 'users',
+                                    },
                                   NeedsYouKind.macBrowserOffer => 'monitor',
                                   _ => 'folder-lock',
                                 },
@@ -2640,7 +2752,8 @@ class _Bubble extends StatelessWidget with _ItemParts {
         return Semantics(
           container: true,
           button: true,
-          label: '${needsYouActionLabel(item).replaceAll('…', '')}. $what',
+          label:
+              '${needsYouActionLabel(item, workspace).replaceAll('…', '')}. $what',
           onTap: () => actOnNeedsYouItem(context, item),
           excludeSemantics: true,
           child: row,
@@ -2871,7 +2984,8 @@ mixin _ItemParts {
     NeedsYouKind.pipeLoop ||
     NeedsYouKind.pipeHeld ||
     NeedsYouKind.pipeUnanswered ||
-    NeedsYouKind.device => true,
+    NeedsYouKind.device ||
+    NeedsYouKind.orgRequest => true,
     _ => false,
   };
 
@@ -2957,9 +3071,11 @@ mixin _ItemParts {
         : item.kind == NeedsYouKind.vault
         ? 'Secrets'
         : item.kind == NeedsYouKind.recoveryKey
-        ? 'Recovery key'
+        ? recoveryKeyHead(workspace)
         : item.kind == NeedsYouKind.device
         ? 'Allow a new device?'
+        : item.kind == NeedsYouKind.orgRequest
+        ? orgNameOf(workspace)
         : item.kind == NeedsYouKind.keepAwake ||
               item.kind == NeedsYouKind.backendService ||
               item.kind == NeedsYouKind.lidStuck
@@ -2971,6 +3087,14 @@ mixin _ItemParts {
         ? "Claktory's browser"
         : item.kind == NeedsYouKind.join
         ? joinWords(backend, item.sessionId).who
+        : item.kind == NeedsYouKind.accountPage
+        ? pageRequestTitle(
+            workspace.account.pageApprovalsWaiting
+                    .where((request) => request.id == item.sessionId)
+                    .firstOrNull
+                    ?.action ??
+                '',
+          )
         : item.isAlert
         ? switch (alertsOf(workspace.alerts, item)) {
             [final latest, ...] when item.kind == NeedsYouKind.alertGroup =>
@@ -3034,9 +3158,10 @@ mixin _ItemParts {
       case NeedsYouKind.recoveryKey:
         // Never shown or saved on Windows (approve_elsewhere.dart): the
         // row says where.
+        final line = recoveryKeyWhy(workspace);
         return approvesElsewhere
-            ? '$recoveryKeyLine To save it, use your phone, tablet or Mac.'
-            : recoveryKeyLine;
+            ? '$line To save it, use your phone, tablet or Mac.'
+            : line;
       case NeedsYouKind.dmSend:
         return dmSendSummary(workspace, item);
       case NeedsYouKind.providerWait:
@@ -3047,6 +3172,11 @@ mixin _ItemParts {
         return device == null
             ? 'No longer waiting'
             : '${deviceCallingItself(device)} wants to connect';
+      case NeedsYouKind.orgRequest:
+        final request = orgRequestOf(workspace, item.sessionId);
+        return request == null
+            ? 'No longer waiting'
+            : orgRequestTitle(workspace, request);
       // Under its head, the question once; opened, the card says the rest.
       case NeedsYouKind.keepAwake:
         final keep = workspace.keepAwake;
@@ -3068,6 +3198,8 @@ mixin _ItemParts {
             : protectedPlaceSummary(place);
       case NeedsYouKind.join:
         return joinWords(backend, item.sessionId).what;
+      case NeedsYouKind.accountPage:
+        return pageRequestLine(backend, item.sessionId);
       case NeedsYouKind.browser:
         final session = browserSessionOf(workspace, item);
         if (session == null) return 'No longer needs you';
@@ -3104,6 +3236,32 @@ String needsYouRole(Workspace workspace, NeedsYouItem item) =>
 
 /// What the recovery key is for, on its row.
 const recoveryKeyLine = "It opens your secrets if you ever can't.";
+
+/// Whether [workspace] is its organization's own Claktory, whose vault
+/// only its recovery key opens once its disk is lost; a member's opens
+/// with what the organization keeps for it.
+bool isOrgClaktory(Workspace workspace) =>
+    workspace.hasOrg() && workspace.org.role == 'org';
+
+/// The recovery key request's head: the organization's on its own
+/// Claktory, which its admin saves.
+String recoveryKeyHead(Workspace workspace) => isOrgClaktory(workspace)
+    ? 'Save ${_orgOwning(workspace)} recovery key'
+    : 'Recovery key';
+
+/// What the recovery key request says it's for: on the organization's own
+/// Claktory, restoring it from a backup.
+String recoveryKeyWhy(Workspace workspace) => isOrgClaktory(workspace)
+    ? "If the server's disk is lost, this key is the only way to restore "
+          '${_orgOwning(workspace)} Claktory from a backup. Keep it in a '
+          'password manager.'
+    : recoveryKeyLine;
+
+/// "Acme's", or "your organization's" before it names itself.
+String _orgOwning(Workspace workspace) {
+  final name = workspace.org.orgName.trim();
+  return name.isEmpty ? "your organization's" : "${nameInText(name)}'s";
+}
 
 /// Who asks for this computer's own requests (keep it awake, the
 /// background service, the lid): this Mac, or the Claktory's name when
@@ -3328,6 +3486,9 @@ class NeedsYouCard extends StatelessWidget with _ItemParts {
       case NeedsYouKind.join:
         // It says how it ended itself.
         return AccountJoinCard(id: item.sessionId);
+      case NeedsYouKind.accountPage:
+        // The same.
+        return AccountPageCard(id: item.sessionId);
       case NeedsYouKind.move:
         final move = _move;
         if (!MoveConfirmCard.shows(move)) {
@@ -3377,6 +3538,12 @@ class NeedsYouCard extends StatelessWidget with _ItemParts {
         return AllowDeviceCard(
           key: ValueKey(item.key),
           device: pendingDeviceOf(workspace, item),
+        );
+      case NeedsYouKind.orgRequest:
+        // Keyed by the request, so how it ended stays once it's gone.
+        return OrgRequestCard(
+          key: ValueKey(item.key),
+          request: orgRequestOf(workspace, item.sessionId),
         );
       case NeedsYouKind.browser:
         final session = browserSessionOf(workspace, item);
@@ -3435,11 +3602,13 @@ class NeedsYouCard extends StatelessWidget with _ItemParts {
 }
 
 /// What an action item's button says ([NeedsYouItem.isAction]).
-String needsYouActionLabel(NeedsYouItem item) => switch (item.kind) {
-  NeedsYouKind.signIn => 'Sign in again',
-  NeedsYouKind.vault => 'Unlock secrets…',
-  _ => 'Save recovery key…',
-};
+String needsYouActionLabel(NeedsYouItem item, Workspace workspace) =>
+    switch (item.kind) {
+      NeedsYouKind.signIn => 'Sign in again',
+      NeedsYouKind.vault => 'Unlock secrets…',
+      _ when isOrgClaktory(workspace) => 'Save the key…',
+      _ => 'Save recovery key…',
+    };
 
 /// Does what an action item asks, with no card to open first: signs in
 /// again (Settings → Providers shows how it goes), or opens the form that
@@ -3631,6 +3800,7 @@ String _waitingLine(Entry entry, Backend backend, {String? agentId}) =>
         entry.computerRequest,
         backend.workspace.workspace,
       ),
+      Entry_Kind.orgCreateRequest => orgCreateSummary(entry.orgCreateRequest),
       Entry_Kind.updateRequest => updateRequestSummary(entry.updateRequest),
       Entry_Kind.providerRequest => providerRequestSummary(
         entry.providerRequest,
@@ -3703,6 +3873,12 @@ Widget? waitingCard(
   Entry_Kind.computerRequest => ComputerRequestCard(
     key: ValueKey(entry.computerRequest.id),
     entry.computerRequest,
+    agentId: agentId,
+    seq: entry.seq.toInt(),
+  ),
+  Entry_Kind.orgCreateRequest => OrgCreateCard(
+    key: ValueKey(entry.orgCreateRequest.id),
+    entry.orgCreateRequest,
     agentId: agentId,
     seq: entry.seq.toInt(),
   ),

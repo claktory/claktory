@@ -3,20 +3,30 @@ import 'package:flutter/widgets.dart';
 import 'agent_menu.dart' show panelCount;
 import 'extensions.dart';
 import 'checklist.dart'
-    show ChecklistHelpButton, addGoal, checklistHelpTitle, showChecklistHelp;
+    show
+        ChecklistHelpButton,
+        addGoal,
+        checklistHelpTitle,
+        showChecklistHelp,
+        showsTeam,
+        teamLeft;
 import 'pane_chrome.dart' show PaneAction, PaneScaffold;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 
-/// What a panel's pane header says after its name: Checklist's "4 left",
-/// Tasks' "1 running", else the title the extension's view gives itself
-/// when it says more than its name.
+/// What a panel's pane header says after its name: Checklist's "4 left"
+/// ([team]'s count while it shows a lead's whole team), Tasks' "1
+/// running", else the title the extension's view gives itself when it
+/// says more than its name.
 String extensionPaneDetails(
   Extension extension,
   Agent agent,
-  ExtensionView? view,
-) {
-  final count = panelCount(agent, extension.id);
+  ExtensionView? view, {
+  TeamCounts? team,
+}) {
+  final count = extension.id == 'checklist' && team != null
+      ? teamLeft(team)
+      : panelCount(agent, extension.id);
   switch (extension.id) {
     case 'checklist':
       return count == 0 ? '' : '$count left';
@@ -42,7 +52,12 @@ class ExtensionPane extends StatelessWidget {
   Widget build(BuildContext context) {
     final backend = AppScope.of(context);
     return ListenableBuilder(
-      listenable: Listenable.merge([backend.workspace, backend.extensionView]),
+      listenable: Listenable.merge([
+        backend.workspace,
+        backend.extensionView,
+        backend.presentation,
+        backend.teamCounts,
+      ]),
       builder: (context, _) {
         final workspace = backend.workspace.workspace;
         final agent = backend.workspace.agent(agentId);
@@ -60,6 +75,9 @@ class ExtensionPane extends StatelessWidget {
             extension,
             agent,
             backend.extensionView.of(extension.id, agent.id),
+            team: showsTeam(backend, agent.id)
+                ? backend.teamCounts.value[agent.id]
+                : null,
           ),
           controls: [
             if (extension.id == 'checklist')

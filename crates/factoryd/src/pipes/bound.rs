@@ -115,11 +115,11 @@ pub(crate) fn delete_with(factory: &Arc<Factory>, record: &Record) {
         return;
     }
     let (id, from) = (record.bound.clone(), factory.home.agent_dir(&record.bound));
-    let to = folder(factory, record).map(|folder| folder.join("conversation"));
+    let to = folder(factory, record).map(|folder| folder.join("conversation")).zip(super::project_files(factory, record));
     let factory = factory.clone();
     tokio::spawn(async move {
-        if let Some(to) = to
-            && let Err(error) = keep(&from, &to)
+        if let Some((to, project)) = to
+            && let Err(error) = keep(&factory_agent::own_files::OwnFolder::new(&from), &from, &project, &to)
         {
             tracing::warn!(agent = %id, %error, "could not keep a pipe's liaison's conversation");
         }
@@ -129,17 +129,29 @@ pub(crate) fn delete_with(factory: &Arc<Factory>, record: &Record) {
     });
 }
 
-/// Copies `from` into `to`, files and folders, never through a link.
-fn keep(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
+/// Copies `from`, in the agent's folder `own`, into `to`, in the project's
+/// folder `project`, files and folders, never through a link either side;
+/// a file with another name is left out.
+fn keep(
+    own: &factory_agent::own_files::OwnFolder,
+    from: &Path,
+    project: &factory_agent::own_files::OwnFolder,
+    to: &Path,
+) -> std::io::Result<()> {
+    project.create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         let target = to.join(entry.file_name());
         if kind.is_dir() {
-            keep(&entry.path(), &target)?;
+            keep(own, &entry.path(), project, &target)?;
         } else if kind.is_file() {
-            std::fs::copy(entry.path(), &target)?;
+            let mut file = match own.open(&entry.path(), factory_agent::own_files::How::Read) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => continue,
+                Err(error) => return Err(error),
+            };
+            project.replace_with(&target, None, |out| std::io::copy(&mut file, out).map(drop))?;
         }
     }
     Ok(())
