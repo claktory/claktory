@@ -1,6 +1,10 @@
 This license covers the Claktory binaries released at https://download.claktory.com and https://github.com/claktory/claktory/releases: the apps, installers, packages and container images published there, which are the software these terms apply to. Claktory's source code isn't licensed under these terms.
 
+Three apps that Copium Labs Ltd publishes as publisher "claktory" are carved out of these terms: the apps with ids "org" and "member" (both shown as "Organization") and "clack" (shown as "Clack"), from versions org 0.2.239, member 0.3.10 and clack 0.1.143 on (first published in Claktory v0.1.43), wherever they're published, on their own or inside an installer, package or container image. Earlier versions, including every copy in Claktory v0.1.42 and before, stay under these terms for good. Each carved-out app is under the PolyForm Small Business License 1.0.0 (https://polyformproject.org/licenses/small-business/1.0.0) instead, as the LICENSE in its archive says. In short, and the license's own text governs: it's free for a company that, with the organizations it controls, is controlled by or shares control with, has fewer than 100 employees and contractors and less than 1,000,000 USD (2019, adjusted for inflation) of revenue in the prior tax year. A larger company needs a separate paid license from Copium Labs Ltd (https://claktory.com/pricing). Each app's LICENSE also lets an individual use it for personal purposes that aren't for the benefit of any company. Third-party components in any of these binaries stay under their own licenses, listed in tools/LICENSES. Everything else published there, Claktory itself and its other apps, is under these terms.
+
 Required Notice: Copyright Copium Labs Ltd (https://claktory.com)
+
+Licensor: Copium Labs Ltd, company number 15778277, registered in England and Wales
 
 Licensor Line of Business: Claktory, software for people and organizations to run AI agents (https://claktory.com)
 

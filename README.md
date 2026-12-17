@@ -2,7 +2,7 @@
 
 Claktory is an app on your own computer where AI agents work for you as a team and reach you on your phone when they need you. Rivet, the first agent in every Claktory, builds your team from one message. Each agent has a name, a role and a model, and keeps its conversation across days.
 
-Claktory is free. Your agents use your Claude, ChatGPT or Grok plan, or an API key. Your conversations, files and keys stay on your own computer.
+Claktory is free. Your agents use your Claude, ChatGPT, Google AI or Grok plan, or an API key. Your conversations, files and keys stay on your own computer.
 
 Claktory is made by Copium Labs Ltd, London (company number 15778277). Website: https://claktory.com
 
@@ -29,8 +29,8 @@ Claktory is made by Copium Labs Ltd, London (company number 15778277). Website: 
 
 ## This repository
 
-This repository keeps past Claktory releases available to download.
+Download Claktory from https://claktory.com/download. New releases are published at `download.claktory.com`, and Claktory updates itself from there.
 
-New releases (v0.1.38 and later) are published at https://download.claktory.com, and Claktory updates itself from there. This repository keeps v0.1.36 and earlier.
+Releases v0.1.36 and earlier here hold the full apps and installers. Releases from v0.1.38 on hold only install.sh, latest.json and its signature: the signed pointer that sends Claktories installed from GitHub to `download.claktory.com` for their updates.
 
-Claktory is free to use under the PolyForm Shield License 1.0.0 in [LICENSE.md](LICENSE.md), which covers the released apps, installers and packages. Claktory's source code isn't public. If your organization would like to inspect it, email us at hello@claktory.com.
+Claktory's released binaries are under the PolyForm Shield License 1.0.0, except the Organization and Clack apps, which are under the PolyForm Small Business License 1.0.0. The full terms are at https://claktory.com/license. Claktory's source code isn't public. If your organization would like to inspect it, email us at hello@claktory.com.
