@@ -10,7 +10,7 @@ Claktory is made by Copium Labs Ltd, London (company number 15778277). Website: 
 
 - **Mac** (M1 or newer, macOS 12 or later): download it from https://claktory.com/download, open Claktory.dmg and drag Claktory into Applications.
 - **Windows 11 PC** (x64): download Claktory-Setup.exe from https://claktory.com/download. The installer isn't code-signed yet; https://claktory.com/docs/install-windows says how to keep it.
-- **Linux server** (x86_64 or aarch64, with systemd): run this as your own user, then approve the new Claktory in Needs you on your phone, iPad or Mac.
+- **Linux server** (x86_64, with systemd): run this as your own user, then approve the new Claktory in Needs you on your phone, iPad or Mac.
 
   ```
   curl -fsSL https://claktory.com/install.sh | bash -s -- --email you@example.com
